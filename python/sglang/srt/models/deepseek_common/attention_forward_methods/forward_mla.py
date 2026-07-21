@@ -493,6 +493,15 @@ class DeepseekMLAForwardMixin:
         if q_replicate_active:
             # force standard absorb so the full-head w_kc bmm runs
             fuse_bmm_attention = False
+        if isinstance(hidden_states, tuple):
+            q_len = hidden_states[0].shape[0]
+            q_input = torch.empty([q_len, self.num_local_heads, self.kv_lora_rank + self.qk_rope_head_dim],
+                                dtype=torch.bfloat16, device=hidden_states[0].device)
+        else:
+            q_len = hidden_states.shape[0]
+            q_input = hidden_states.new_empty(
+                q_len, self.num_local_heads, self.kv_lora_rank + self.qk_rope_head_dim
+            )
         q_lora = None
         topk_indices = None
         q_nope = None

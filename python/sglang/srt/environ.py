@@ -910,9 +910,40 @@ class Envs:
     # PD disaggregation optimization (Metax)
     # ===================================================================
     MX_ENABLE_FUSE_RMSNORM_QUANT = EnvBool(False)
+    MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL = EnvBool(False)
     MX_ENABLE_FUSE_SILUMUL_QUANT = EnvBool(False)
     MX_ENABLE_DEQUANT_BF16 = EnvBool(False)
     MX_DEEPEP_DISPATCH_PACK_ALIGN_SIZE = EnvInt(256)
+    # Guarded TileLang Split-KV sparse-attention kernels (MACA, BF16,
+    # H64/D512/TopK2112, no-LSE path only); falls back to the original
+    # v1/v2 kernels when off or shapes are unsupported.
+    MX_ENABLE_TILELANG_SPLITKV = EnvBool(False)
+    # GLM5.3 KDA: reuse CPU-side extend_seq_lens to derive the logical token
+    # count and skip a GPU scalar read; guarded to plain target-EXTEND without
+    # mamba tracking. Opt-in: combining with projection fusion regressed with
+    # Triton MoE.
+    MX_ENABLE_TILELANG_INT8_MQA_LOGITS = EnvStr("triton")
+    MX_ENABLE_FLASH_MLA_METADATA_CACHE = EnvBool(False)
+    MX_ENABLE_DSA_INDEXER_GEMM_BF16 = EnvBool(False)
+    MX_USE_INDEXER_LOGITS_OPT = EnvBool(True)
+    MX_ENABLE_KDA_CPU_TOKENS = EnvBool(False)
+    # GLM5.3 KDA (MACA): use mcoplib fused_sigmoid_gating_delta_rule_update
+    # (recurrent/verify) and chunk_gated_delta_rule_fwd_h (chunk-H) kernels.
+    # Off falls back to the native sglang Triton kernels; requires a recent
+    # mcoplib build.
+    MX_USE_MCOPLIB_KDA = EnvBool(False)
+    # DSA sparse attention via mcoplib's tilelang_sparse_fwd instead of the
+    # in-tree tilelang kernels (MACA).
+    MX_ENABLE_MCOPLIB_TILELANG_DSA = EnvBool(False)
+    # GLM5.3 MoE router (n_group=1, topk<=8): mcoplib._moe_C.grouped_topk.
+    MX_USE_MCOPLIB_GROUPED_TOPK = EnvBool(False)
+    # GLM5.3 MoE (MACA): mcoplib persistent silu_mul_quant_varlen for the
+    # masked experts activation+quant.
+    MX_USE_MCOPLIB_SILU_MUL_QUANT_VARLEN = EnvBool(False)
+    # FP8 weight/activation scale layout switched to column-major so a later
+    # scale.T.contiguous() becomes a no-op. Affects all FP8 models when on;
+    # PD decode with this on is known to trap, keep off by default.
+    MX_TRANS_FP8_SCALE_LAYOUT = EnvBool(False)
     MX_ENABLE_SBO_OVERLAP_DISPATCH = EnvBool(False)
     MX_ENABLE_DSV4_SBO_MOE_SEPARATE_STREAM = EnvBool(False)
     MX_ENABLE_WARMUP_OUTPUT = EnvBool(True)
@@ -922,7 +953,6 @@ class Envs:
     MX_OPT_MHC_PRE = EnvBool(True)
     MX_OPT_MHC_POST = EnvBool(True)
     MX_ENABLE_FUSE_ACT_FP8_QUANT = EnvBool(False)
-    MX_TRANS_FP8_SCALE_LAYOUT = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

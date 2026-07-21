@@ -20,7 +20,7 @@
 """Inference-only DeepseekV2 model."""
 
 from __future__ import annotations
-
+import os
 import logging
 from contextlib import contextmanager, nullcontext
 from functools import cached_property
@@ -103,7 +103,7 @@ from sglang.srt.layers.layer_boundary import (
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant
 from sglang.srt.layers.layer_boundary.residual import access as residual_access
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
-from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.layernorm import RMSNorm, mx_can_use_group_fp8_quant
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     LinearParallelGroup,
@@ -1170,6 +1170,8 @@ class DeepseekV2MoE(nn.Module):
         if use_vision_topk and _is_hip:
             use_vision_topk = _hip_moe.batch_has_images(forward_batch)
         if not self._enable_a2a_moe:
+            if isinstance(hidden_states, tuple):
+                hidden_states = hidden_states[1]
             if self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
                 if leave_output_sum:
@@ -2222,7 +2224,14 @@ class DeepseekV2AttentionMLA(
                 quant_config=quant_config,
                 prefix=add_prefix("fused_qkv_a_proj_with_mqa", prefix),
             )
-            self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
+            self.q_a_layernorm = RMSNorm(
+                self.q_lora_rank,
+                eps=config.rms_norm_eps,
+                return_quant_tuple=mx_can_use_group_fp8_quant(
+                    self._get_q_b_proj_quant_config(quant_config)
+                ) or envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get() or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get(),
+                fused_quant=envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get() or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get(),
+            )
             self.q_b_proj = ColumnParallelLinear(
                 q_lora_rank,
                 self.num_heads * self.qk_head_dim,
@@ -2873,7 +2882,17 @@ class DeepseekV2DecoderLayer(nn.Module):
 
         packed_quant = True if self.is_layer_sparse else False
         fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # Keep the RMSNorm/quantization contract aligned with glm5_next:
+        # attention input can use the prefill-specific fused quant path, while
+        # sparse MLP input additionally carries the padded/packed tensor needed
+        # by the DeepEP/DeepGEMM MoE path.
+        fused_quant_pd = fused_quant or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+        self.input_layernorm = RMSNorm(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            fused_quant=fused_quant_pd,
+            return_quant_tuple=fused_quant_pd or mx_can_use_group_fp8_quant(quant_config),
+        )
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
@@ -3181,6 +3200,9 @@ class DeepseekV2Model(nn.Module):
             )
             else None
         )
+
+        if "USE_SINGLE_STREAM_DISPATCH_OVERLAP" in os.environ:
+            self.alt_stream = None
 
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
