@@ -126,6 +126,8 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
 _IS_GFX95 = is_gfx95_supported()
+from sglang.srt.utils import is_cuda, is_hip, is_sm100_supported, get_bool_env_var
+from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -263,6 +265,9 @@ def _to_2d_context_lens(seqlens_32: torch.Tensor, batch_size: int) -> torch.Tens
         seqlens_32 = seqlens_32.reshape(-1)
     return seqlens_32.contiguous().view(-1, 1)
 
+def _create_flashmla_metadata():
+    import flash_mla
+    return flash_mla.get_mla_metadata()[0]
 
 def _trim_trtllm_decode_dp_padding(
     q_all: torch.Tensor,
@@ -358,6 +363,7 @@ class DSAMetadata:
     dsa_max_seqlen_q: Literal[1] = 1  # always 1 for decode, variable for extend
 
     flashmla_metadata: Optional[DSAFlashMLAMetadata] = None
+    flashmla_sched_metadata: Optional[FlashMLASchedMeta] = None
     # DeepGEMM schedule metadata for paged MQA logits (decode/target_verify/draft_extend only).
     # Precomputed once per forward batch and reused across layers.
     paged_mqa_schedule_metadata: Optional[torch.Tensor] = None
@@ -1505,6 +1511,7 @@ class DeepseekSparseAttnBackend(
                 and not self._use_triton_flashmla_kv
                 else None
             ),
+            flashmla_sched_metadata=_create_flashmla_metadata(),
             paged_mqa_schedule_metadata=paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=paged_mqa_ctx_lens_2d,
             dsa_cache_seqlens_int32=dsa_cache_seqlens_int32,
@@ -1902,6 +1909,7 @@ class DeepseekSparseAttnBackend(
             cu_seqlens_k=cu_seqlens_k,
             page_table_1=page_table_1,
             flashmla_metadata=flashmla_metadata,
+            flashmla_sched_metadata=_create_flashmla_metadata(),
             paged_mqa_schedule_metadata=paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=paged_mqa_ctx_lens_2d,
             dsa_cache_seqlens_int32=dsa_cache_seqlens_int32,
@@ -3470,7 +3478,24 @@ class DeepseekSparseAttnBackend(
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         from flash_mla import flash_mla_with_kvcache, get_mla_metadata
 
-        sched_meta, _ = get_mla_metadata()
+        cache_seqlens = metadata.dsa_cache_seqlens_int32
+
+        if metadata.flashmla_sched_metadata.tile_scheduler_metadata is None or not envs.MX_ENABLE_FLASH_MLA_METADATA_CACHE.get():
+            sched_meta = _create_flashmla_metadata()
+        else:
+            sched_meta = metadata.flashmla_sched_metadata
+
+        # FP8 KV store on a device without FP8-MMA support (MACA C500/C600):
+        # dequantize the selected KV rows to bf16, mirroring the
+        # flashmla_sparse decode branch.
+        kv_cache_is_fp8 = self.dsa_kv_cache_store_fp8
+        if kv_cache_is_fp8 and not _support_fp8_mma(torch.cuda.current_device()):
+            kv_cache, page_table_1 = _dequantize_selected_kv_cache_for_flashmla_kv(
+                kv_cache, page_table_1, self.real_page_size
+            )
+            kv_cache_is_fp8 = False
+
+        # TODO the 2nd dim is seq_len_q, need to be >1 when MTP
         q_all = q_all.view(-1, 1, layer.tp_q_head_num, layer.head_dim)
         # if self.dsa_kv_cache_is_quantized:
         #     # MACA's packed FP8/INT8 decode consumes the absorbed NoPE query.
@@ -3647,6 +3672,13 @@ class DeepseekSparseAttnBackend(
             is_fp8_kvcache=True,
             kv_format=self.flashmla_kv_format,
         )
+
+
+        if metadata.flashmla_sched_metadata.tile_scheduler_metadata is None:
+            metadata.flashmla_sched_metadata.tile_scheduler_metadata = sched_meta.tile_scheduler_metadata
+            metadata.flashmla_sched_metadata.num_splits = sched_meta.num_splits
+            metadata.flashmla_sched_metadata.config = sched_meta.config
+            metadata.flashmla_sched_metadata.have_initialized = sched_meta.have_initialized
 
         if target_q_heads != num_q_heads:
             o = o[:, :, :num_q_heads, :]
@@ -4386,6 +4418,10 @@ class DeepseekSparseAttnBackend(
         else:
             topk_transform_method = TopkTransformMethod.PAGED
         return topk_transform_method
+
+    def on_after_cuda_graph_warmup(self):
+        metadata = self.forward_metadata
+        metadata.flashmla_sched_metadata.tile_scheduler_metadata = None
 
     def get_indexer_metadata(
         self, layer_id: int, forward_batch: ForwardBatch

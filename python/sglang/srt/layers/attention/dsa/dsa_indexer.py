@@ -505,6 +505,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             num_init_tokens=self.num_init_tokens,
             num_local_tokens=self.num_local_tokens,
         )
+        self.int8_mqa_logits_backend = (
+            envs.MX_ENABLE_TILELANG_INT8_MQA_LOGITS.get().strip().lower()
+        )
         # The fused GEMV pre-merges [wk ; weights_proj] into one bf16 weight,
         # so both must be bf16; a checkpoint that quantises one of them cannot
         # take this path. Resolve every module defensively: use_dsa_indexer_fusion
@@ -640,8 +643,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             x = x[2]
         if _is_cuda:
             if is_maca() or self.bf16_head_gate:
-                # return torch.mm(x.float(), self.weights_proj.weight.t().float())
-                return torch.mm(x, self.weights_proj.weight.t())
+                if envs.MX_ENABLE_DSA_INDEXER_GEMM_BF16.get():
+                    return torch.mm(x, self.weights_proj.weight.t(), out_dtype=torch.float32)
+                else:
+                    return torch.mm(x.float(), self.weights_proj.weight.t().float())
             return torch.mm(x, self.weights_proj.weight.t(), out_dtype=torch.float32)
 
         weights, _ = self.weights_proj(x)
@@ -681,7 +686,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights = weights * self.n_heads**-0.5
         return weights
 
-    @torch.compile(dynamic=True)
+    # @torch.compile(dynamic=True)
     def _get_logits_head_gate_fp32(
         self,
         x: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
@@ -1476,6 +1481,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             mqa_schedule_metadata: torch.Tensor,
             max_len: int,
             clean_logits: bool = False,
+            **kwargs,
         ) -> torch.Tensor:
             batch_size, chunk_next_n = q.shape[:2]
             if batch_size == 0:
@@ -1490,6 +1496,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     mqa_schedule_metadata,
                     max_len,
                     clean_logits=clean_logits,
+                    **kwargs,
                 )
             logits_chunks = []
             for start in range(0, batch_size, self.sm_count):
@@ -1508,6 +1515,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         chunk_schedule_metadata,
                         max_len,
                         clean_logits=clean_logits,
+                        **kwargs,
                     )
                 )
             return torch.cat(logits_chunks, dim=0)
@@ -1567,6 +1575,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 get_paged_mqa_logits_metadata_fn=resolve_paged_mqa_logits_metadata_fn(),
             )
         elif use_dg_native:
+            kernel_kwargs = (
+                {"backend": self.int8_mqa_logits_backend}
+                if self.int8_cache
+                else {}
+            )
             logits = deepgemm_paged_mqa_logits_native(
                 _chunked_fp8_paged_mqa_logits,
                 q_fp8,
@@ -1579,11 +1592,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q_offset=q_offset,
                 B=B,
                 next_n=next_n,
+                **kernel_kwargs,
             )
         else:
             # DeepGEMM's paged kernels require q=[batch, next_n, heads, dim].
             # This split path represents every flattened query token as a
             # one-token batch and keeps its matching expanded context length.
+            kernel_kwargs = (
+                {"backend": self.int8_mqa_logits_backend}
+                if self.int8_cache
+                else {}
+            )
             logits = deepgemm_paged_mqa_logits_split(
                 _chunked_fp8_paged_mqa_logits,
                 q_fp8,
@@ -1594,6 +1613,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 schedule_metadata,
                 max_seq_len,
                 q_offset=q_offset,
+                **kernel_kwargs,
             )
 
         if dcp_size > 1:
@@ -1813,6 +1833,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                             ks,
                             ke,
                             clean_logits=False,
+                            backend=self.int8_mqa_logits_backend,
                         )
                     else:
                         assert q_fp8.dtype is torch.bfloat16
@@ -1903,6 +1924,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                             ks[start:end],
                             ke[start:end],
                             clean_logits=False,
+                            backend=self.int8_mqa_logits_backend,
                         )
                     else:
                         assert q_fp8.dtype is torch.bfloat16
@@ -2402,6 +2424,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         act_quant = self._get_index_cache_quantizer()
 
+        if isinstance(x, tuple):
+            x = x[-1]
+        if isinstance(q_lora, tuple):
+            q_lora_shape0 = q_lora[0].shape[0]
+        else:
+            q_lora_shape0 = q_lora.shape[0]
+
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
 
@@ -2423,8 +2452,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         enable_dual_stream = (
             self.alt_stream is not None
             and get_is_capture_mode()
-            and q_lora.shape[0] > 0
-            and q_lora.shape[0] <= DUAL_STREAM_TOKEN_THRESHOLD
+            and q_lora_shape0 > 0
+            and q_lora_shape0 <= DUAL_STREAM_TOKEN_THRESHOLD
         )
 
         # Determine if should skip topk based on sequence length

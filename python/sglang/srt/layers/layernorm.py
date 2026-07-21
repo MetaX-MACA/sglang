@@ -482,6 +482,18 @@ def _fp8_static_input_scale(linear) -> Optional[torch.Tensor]:
     return input_scale
 
 
+def mx_can_use_group_fp8_quant(quant_config) -> bool:
+    """The producer must match a group-128 block-FP8 consumer."""
+    from sglang.srt.layers import deep_gemm_wrapper
+
+    return (
+        quant_config is not None
+        and getattr(quant_config, "weight_block_size", None) == [128, 128]
+        and quant_config.get_name() == "fp8"
+        and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+    )
+
+
 def _is_static_per_tensor_fp8_linear(quant_method, linear) -> bool:
     try:
         from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
@@ -528,7 +540,8 @@ class RMSNorm(BaseFusedOp):
         force_native: bool = False,
         fused_quant: bool = False,
         packed_quant: bool = False,
-        packed_size: int = 3840
+        packed_size: int = 3840,
+        return_quant_tuple: bool = False,
     ) -> None:
         super().__init__()
         self.has_weight = has_weight
@@ -569,6 +582,7 @@ class RMSNorm(BaseFusedOp):
         self.fused_quant = fused_quant
         self.packed_quant = packed_quant
         self.packed_size = packed_size
+        self.return_quant_tuple = return_quant_tuple
 
     def fuse_input_quant(self, linear: nn.Module) -> None:
         """Fuse the static per-tensor FP8 input quantization of ``linear``, the

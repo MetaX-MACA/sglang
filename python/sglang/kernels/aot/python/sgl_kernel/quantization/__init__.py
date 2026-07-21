@@ -7,4 +7,9 @@ from .gguf import (
     ggml_mul_mat_a8,
     ggml_mul_mat_vec_a8,
 )
-from .quantization import scaled_int8_quant
+
+from .quantization import (
+    fused_silu_mul_dq_quant,
+    mx_awq_dequantize,
+    scaled_int8_quant,
+)
