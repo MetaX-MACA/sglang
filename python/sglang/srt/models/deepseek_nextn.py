@@ -119,6 +119,12 @@ class DeepseekModelNextN(nn.Module):
             else None
         )
 
+        if (
+            "USE_SINGLE_STREAM" in os.environ
+            or "USE_SINGLE_STREAM_DISPATCH_OVERLAP" in os.environ
+        ):
+            self.alt_stream = None
+
         layer_name = "decoder"
         if _is_npu and (
             get_spec().speculative_draft_model_path == get_model().model_path

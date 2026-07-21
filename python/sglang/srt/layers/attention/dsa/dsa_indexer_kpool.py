@@ -1815,11 +1815,14 @@ class IndexerKPool(MultiPlatformOp):
 
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
 
+        q_lora_shape0 = (
+            q_lora[0].shape[0] if isinstance(q_lora, tuple) else q_lora.shape[0]
+        )
         enable_dual_stream = (
             self.alt_stream is not None
             and get_is_capture_mode()
-            and q_lora.shape[0] > 0
-            and q_lora.shape[0] <= DUAL_STREAM_TOKEN_THRESHOLD
+            and q_lora_shape0 > 0
+            and q_lora_shape0 <= DUAL_STREAM_TOKEN_THRESHOLD
             # The BCG eager break must finish its indexer work before starting
             # the next capture segment; keep its projections on one stream.
             and not (

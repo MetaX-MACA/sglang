@@ -8,5 +8,7 @@ from .gguf import (
 )
 
 from .quantization import (
-    scaled_int8_quant
+    fused_silu_mul_dq_quant,
+    mx_awq_dequantize,
+    scaled_int8_quant,
 )

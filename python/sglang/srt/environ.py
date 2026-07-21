@@ -749,6 +749,7 @@ class Envs:
     # mamba tracking. Opt-in: combining with projection fusion regressed with
     # Triton MoE.
     MX_ENABLE_TILELANG_INT8_MQA_LOGITS = EnvStr("triton")
+    MX_ENABLE_FLASH_MLA_METADATA_CACHE = EnvBool(False)
     MX_ENABLE_DSA_INDEXER_GEMM_BF16 = EnvBool(False)
     MX_USE_INDEXER_LOGITS_OPT = EnvBool(True)
     MX_ENABLE_KDA_CPU_TOKENS = EnvBool(False)

@@ -1041,6 +1041,8 @@ class DeepseekV2MoE(nn.Module):
             else None
         )
         if not self._enable_a2a_moe:
+            if isinstance(hidden_states, tuple):
+                hidden_states = hidden_states[1]
             if self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
                 return dsv2_flashinfer_moe_dual_stream_graph(
@@ -2244,7 +2246,10 @@ class DeepseekV2AttentionMLA(
                 eps=config.rms_norm_eps,
                 return_quant_tuple=mx_can_use_group_fp8_quant(
                     self._get_q_b_proj_quant_config(quant_config)
-                ),
+                ) or get_bool_env_var("FUSED_RMSNORM_QUANT", default="false")
+                or get_bool_env_var("FUSED_RMSNORM_QUANT_PREFILL", default="false"),
+                fused_quant=get_bool_env_var("FUSED_RMSNORM_QUANT", default="false")
+                or get_bool_env_var("FUSED_RMSNORM_QUANT_PREFILL", default="false"),
             )
             self.q_b_proj = ColumnParallelLinear(
                 q_lora_rank,
@@ -2858,10 +2863,15 @@ class DeepseekV2DecoderLayer(nn.Module):
             config.hidden_size,
             eps=config.rms_norm_eps,
             fused_quant=fused_quant_pd,
-            return_quant_tuple=mx_can_use_group_fp8_quant(quant_config),
+            return_quant_tuple=fused_quant_pd or mx_can_use_group_fp8_quant(quant_config),
         )
         self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps, fused_quant=fused_quant, packed_quant=packed_quant, packed_size=align_packed_tensor_size(config.hidden_size))
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            fused_quant=fused_quant,
+            packed_quant=packed_quant,
+            packed_size=align_packed_tensor_size(config.hidden_size),
+        )
 
         self._gfx95_quant_format = self._detect_gfx95_quant_format()
 
@@ -3123,6 +3133,12 @@ class DeepseekV2Model(nn.Module):
             )
             else None
         )
+
+        if (
+            "USE_SINGLE_STREAM" in os.environ
+            or "USE_SINGLE_STREAM_DISPATCH_OVERLAP" in os.environ
+        ):
+            self.alt_stream = None
 
         self.layers, self.start_layer, self.end_layer = make_layers(
             config.num_hidden_layers,
