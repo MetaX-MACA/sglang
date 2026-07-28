@@ -77,7 +77,7 @@ from sglang.srt.server_args import (
     ServerArgs,
 )
 from sglang.srt.utils import numa_utils
-from sglang.srt.utils.common import TypeBasedDispatcher
+from sglang.srt.utils.common import TypeBasedDispatcher, unpack_room_id
 from sglang.srt.utils.device import maybe_reindex_device_id
 from sglang.srt.utils.log_utils import configure_logger
 from sglang.srt.utils.network import (
@@ -106,6 +106,9 @@ class LoadBalanceMethod(Enum):
     """Load balance method."""
 
     ROUND_ROBIN = auto()
+    DECODE_ROUND_ROBIN = auto()
+    SHORTEST_QUEUE = auto()
+    MINIMUM_TOKENS = auto()
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
@@ -188,6 +191,9 @@ class DataParallelController:
         self.health_round_robin_counter = 0
         dispatch_lookup = {
             LoadBalanceMethod.ROUND_ROBIN: self.round_robin_scheduler,
+            LoadBalanceMethod.DECODE_ROUND_ROBIN: self.decode_round_robin_scheduler,
+            LoadBalanceMethod.SHORTEST_QUEUE: self.shortest_queue_scheduler,
+            LoadBalanceMethod.MINIMUM_TOKENS: self.minimum_tokens_scheduler,
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
@@ -884,6 +890,55 @@ class DataParallelController:
         self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
         logger.debug(f"Choose worker {slot}")
         sock_send(self.workers[slot], req)
+
+    def decode_round_robin_scheduler(self, req: Req):
+        if self.maybe_external_dp_rank_routing(req):
+            return
+
+        if self.server_args.disaggregation_mode == "decode":
+            self.workers[self.round_robin_counter].send_pyobj(req)
+            self.round_robin_counter = (self.round_robin_counter + 1) % len(
+                self.workers
+            )
+            return
+        self.round_robin_scheduler(req)
+
+    def shortest_queue_scheduler(self, req):
+        if self.maybe_external_dp_rank_routing(req):
+            return
+        if self.server_args.disaggregation_mode == "null":
+            # Non-PD mode: use dp_budget for load-based dispatch
+            target_worker = self.dp_budget.dispatch()
+            if target_worker is None:
+                self.round_robin_scheduler(req)
+            else:
+                self.workers[target_worker].send_pyobj(req)
+        elif self.server_args.disaggregation_mode == "decode":
+            assert (
+                req.bootstrap_room is not None
+            ), "req.bootstrap_room should not be None when shortest_queue is enabled in decode mode"
+            room_id_prefill, room_id_decode = unpack_room_id(req.bootstrap_room)
+            self.workers[room_id_decode % len(self.workers)].send_pyobj(req)
+        elif self.server_args.disaggregation_mode == "prefill":
+            assert (
+                req.bootstrap_room is not None
+            ), "req.bootstrap_room should not be None when shortest_queue is enabled in prefill mode"
+            room_id_prefill, room_id_decode = unpack_room_id(req.bootstrap_room)
+            self.workers[room_id_prefill % len(self.workers)].send_pyobj(req)
+        else:
+            raise NotImplementedError(
+                f"shortest_queue does not support disaggregation_mode={self.server_args.disaggregation_mode!r}"
+            )
+
+    def minimum_tokens_scheduler(self, req):
+        if self.maybe_external_dp_rank_routing(req):
+            return
+
+        logger.warning(
+            "The 'minimum_tokens' load balancing method is deprecated for now and will introduced later."
+            "Fall back to 'round_robin_scheduler'"
+        )
+        self.round_robin_scheduler(req)
 
     def follow_bootstrap_room_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
