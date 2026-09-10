@@ -217,6 +217,8 @@ def inplace_fused_experts(
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
     w2_block_shape: Optional[List[int]] = None,
+    use_int4_w4a8: bool = False,
+    is_fp4_experts: bool = False,
 ) -> None:
     fused_experts_impl(
         hidden_states,
@@ -252,6 +254,8 @@ def inplace_fused_experts(
         a1_q=a1_q,
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
         w2_block_shape=w2_block_shape,
+        use_int4_w4a8=use_int4_w4a8,
+        is_fp4_experts=is_fp4_experts,
     )
 
 
@@ -328,6 +332,8 @@ def outplace_fused_experts(
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
         no_combine_keep_router_weight=no_combine_keep_router_weight,
         w2_block_shape=w2_block_shape,
+        use_int4_w4a8=use_int4_w4a8,
+        is_fp4_experts=is_fp4_experts,
     )
 
 
@@ -354,6 +360,8 @@ def fused_experts(
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
     w2_block_shape: Optional[List[int]] = None,
+    use_int4_w4a8: bool = False,
+    is_fp4_experts: bool = False,
 ):
     topk_weights, topk_ids, _ = topk_output
     filter_expert = (
@@ -394,6 +402,8 @@ def fused_experts(
             a1_q=a1_q,
             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
             w2_block_shape=w2_block_shape,
+            use_int4_w4a8=use_int4_w4a8,
+            is_fp4_experts=is_fp4_experts,
         )
         return hidden_states
     else:
@@ -431,6 +441,8 @@ def fused_experts(
             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
             no_combine_keep_router_weight=moe_runner_config.no_combine_keep_router_weight,
             w2_block_shape=w2_block_shape,
+            use_int4_w4a8=use_int4_w4a8,
+            is_fp4_experts=is_fp4_experts,
         )
 
 
@@ -608,6 +620,8 @@ def _fused_moe_kernel_sequence(
     defer_sum: bool = False,
     no_combine_keep_router_weight: bool = False,
     w2_block_shape: Optional[List[int]] = None,
+    use_int4_w4a8: bool = False,
+    is_fp4_experts: bool = False,
 ) -> torch.Tensor:
     """Run the MoE kernel/activation/kernel/combine sequence in a single shot.
 
@@ -1362,6 +1376,8 @@ def fused_experts_impl(
     defer_sum: bool = False,
     no_combine_keep_router_weight: bool = False,
     w2_block_shape: Optional[List[int]] = None,
+    use_int4_w4a8: bool = False,
+    is_fp4_experts: bool = False,
 ):
     padded_size = padding_size
     if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
@@ -1446,6 +1462,8 @@ def fused_experts_impl(
         defer_sum=defer_sum,
         no_combine_keep_router_weight=no_combine_keep_router_weight,
         w2_block_shape=w2_block_shape,
+        use_int4_w4a8=use_int4_w4a8,
+        is_fp4_experts=is_fp4_experts,
     )
 
 

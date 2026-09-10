@@ -2540,6 +2540,20 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 layer.w13_weight.data = layer.w13_weight.data.view(fp4_weight_dtype)
                 layer.w2_weight.data = layer.w2_weight.data.view(fp4_weight_dtype)
 
+                # fp4 masked_grouped_gemm need for perf
+                layer.w13_weight_scale_inv.data = (
+                    layer.w13_weight_scale_inv.data.to(torch.float8_e8m0fnu)
+                    .view(torch.uint8)
+                    .transpose(-1, -2)
+                    .contiguous()
+                )
+                layer.w2_weight_scale_inv.data = (
+                    layer.w2_weight_scale_inv.data.to(torch.float8_e8m0fnu)
+                    .view(torch.uint8)
+                    .transpose(-1, -2)
+                    .contiguous()
+                )
+
                 if get_moe_a2a_backend().is_megamoe():
                     from sglang.srt.layers.moe.mega_moe import (
                         build_mega_moe_experts_weights,
@@ -3356,7 +3370,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             b13=getattr(layer, "w13_weight_bias", None),
             b2=getattr(layer, "w2_weight_bias", None),
             use_mxfp8=use_rocm_mxfp8,
-            use_fp8_w8a8=not use_rocm_mxfp8,
+            use_fp8_w8a8=not use_rocm_mxfp8 and not self.is_fp4_expert,
             w13_scale=(
                 layer.w13_weight_scale_inv
                 if self.block_quant
@@ -3367,8 +3381,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             ),
             a13_scale=layer.w13_input_scale,
             a2_scale=layer.w2_input_scale,
-            block_shape=self.weight_block_size,
+            block_shape=([0, 32] if self.is_fp4_expert else self.weight_block_size),
             w2_block_shape=self.w2_weight_block_size,
+            is_fp4_experts=self.is_fp4_expert,
         )
 
     def apply(

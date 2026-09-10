@@ -70,6 +70,7 @@ class TritonMoeQuantInfo(MoeQuantInfo):
     # The down projection's scale block when it differs from block_shape: a TP
     # shard that splits checkpoint blocks refines only the split dimension.
     w2_block_shape: Optional[List[int]] = None
+    is_fp4_experts: bool = False
     # w13 rows were permuted to interleave gate/up at load, so the activation
     # must be applied by the fused up-GEMM epilogue (see fused_moe_kernel).
     fuse_swiglu_interleaved: bool = False
@@ -176,6 +177,7 @@ class TritonRunnerCore(MoeRunnerCore):
             swiglu_limit=self.config.swiglu_limit,
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
             w2_block_shape=quant_info.w2_block_shape,
+            is_fp4_experts=quant_info.is_fp4_experts,
         )
 
         return TritonRunnerOutput(hidden_states=out)
@@ -263,6 +265,7 @@ def fused_experts_none_to_triton(
             a1_q=a1_q,
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
             w2_block_shape=quant_info.w2_block_shape,
+            is_fp4_experts=quant_info.is_fp4_experts,
         )
 
     return StandardCombineInput(
