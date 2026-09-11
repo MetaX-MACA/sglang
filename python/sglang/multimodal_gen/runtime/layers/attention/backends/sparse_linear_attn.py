@@ -31,6 +31,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_maca
 
 logger = init_logger(__name__)
 
@@ -244,7 +245,9 @@ class _attention(torch.autograd.Function):
             BLOCK_M,
             BLOCK_N,
             num_warps=4 if q.shape[-1] == 64 else 8,
-            num_stages=3,
+            # MetaX devices expose a 64 KiB per-block shared-memory limit.
+            # Three pipeline stages require 114688 bytes for this kernel.
+            num_stages=1 if is_maca() else 3,
         )
 
         ctx.save_for_backward(q, k, v, k_block_id, lut, lse, o_s)
@@ -385,7 +388,9 @@ class SageSparseLinearAttentionImpl(AttentionImpl, nn.Module):
         # Determine block sizes based on GPU architecture
         arch = _get_cuda_arch(q.device.index)
 
-        if arch == "sm90":
+        if is_maca():
+            BLKQ = BLKK = 64
+        elif arch == "sm90":
             BLKQ = 64
             BLKK = 128
         else:

@@ -42,6 +42,7 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding.utils import rope_pos
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER
 from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
+from sglang.srt.utils import is_maca
 from sglang.srt.utils.custom_op import register_custom_op
 
 # An opaque op to torch.compile, as srt.models.utils registers it: a bare JIT
@@ -49,6 +50,7 @@ from sglang.srt.utils.custom_op import register_custom_op
 fused_inplace_qknorm = register_custom_op(fused_inplace_qknorm, mutates_args=["q", "k"])
 
 _is_cuda = current_platform.is_cuda()
+_is_maca = is_maca()
 _is_rocm = current_platform.is_rocm()
 _is_npu = current_platform.is_npu()
 _is_musa = current_platform.is_musa()
@@ -57,7 +59,14 @@ _is_xpu = current_platform.is_xpu()
 _use_rocm_flydsl = get_bool_env_var("SGLANG_USE_ROCM_FLYDSL")
 _has_attentions = False
 
-if _is_cuda or _is_xpu:
+if _is_maca:
+    from sgl_kernel import fused_add_rmsnorm
+
+    try:
+        from flashinfer import rmsnorm
+    except ImportError:
+        from sgl_kernel import rmsnorm
+elif _is_cuda or _is_xpu:
     from sgl_kernel import fused_add_rmsnorm, rmsnorm
 
 if _is_npu:
@@ -671,7 +680,7 @@ class _ScaleResidualNormScaleShift(CustomOp):
         shift: torch.Tensor,
         scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if residual.numel() == 0 or x.numel() == 0:
+        if _is_maca or residual.numel() == 0 or x.numel() == 0:
             return self.forward_native(residual, x, gate, shift, scale)
 
         if x.shape[-1] % 256 != 0 or x.shape[-1] > 8192:
@@ -935,6 +944,8 @@ class _NormScaleShift(CustomOp):
     def forward_cuda(
         self, x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor
     ) -> torch.Tensor:
+        if _is_maca:
+            return self.forward_native(x, shift, scale)
         if x.shape[-1] % 256 != 0 or x.shape[-1] > 8192:
             import warnings
 

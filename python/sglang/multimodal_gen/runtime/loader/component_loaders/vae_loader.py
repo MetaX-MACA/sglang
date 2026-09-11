@@ -54,6 +54,7 @@ from sglang.multimodal_gen.runtime.weights.source import (
 from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
 )
+from sglang.srt.utils import is_maca
 
 logger = init_logger(__name__)
 VAE_CHANNELS_LAST_3D_ENV = "SGLANG_DIFFUSION_VAE_CHANNELS_LAST_3D"
@@ -151,7 +152,8 @@ def _should_use_channels_last_3d(
     if _channels_last_3d_overridden():
         return get_bool_env_var(VAE_CHANNELS_LAST_3D_ENV)
 
-    if server_args is None:
+    # MACA uses NCDHW unless the user explicitly requests conversion.
+    if server_args is None or (current_platform.is_cuda() and is_maca()):
         return False
 
     pipeline_config = server_args.pipeline_config

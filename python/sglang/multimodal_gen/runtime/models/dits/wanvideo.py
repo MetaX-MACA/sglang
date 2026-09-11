@@ -88,13 +88,23 @@ from sglang.srt.utils import is_device_stream_capturing
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
 
-if _is_cuda:
+if _is_cuda and not current_platform.is_maca():
     from sglang.kernels.ops.diffusion import (
         can_use_fused_rmsnorm_interleaved_rope,
         fused_rmsnorm_interleaved_rope_,
         fused_rmsnorm_interleaved_rope_into_blocks,
         rmsnorm_interleaved_rope_block_cols,
     )
+else:
+    # MetaX: the fused CuTe-DSL kernel needs flashinfer >= 0.3 (norm as a
+    # package); the MACA build ships 0.2.6 where norm is a module. Fall back
+    # to the eager qk-norm + RoPE path by never advertising the fused path.
+    def can_use_fused_rmsnorm_interleaved_rope(*args, **kwargs):
+        return False
+
+    fused_rmsnorm_interleaved_rope_ = None
+    fused_rmsnorm_interleaved_rope_into_blocks = None
+    rmsnorm_interleaved_rope_block_cols = None
 
 if USE_AITER:
     from aiter.ops.rope import rope_cached_2c_fwd_inplace

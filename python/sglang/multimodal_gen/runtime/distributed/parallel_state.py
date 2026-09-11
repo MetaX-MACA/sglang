@@ -44,6 +44,7 @@ from torch.distributed import ProcessGroup
 
 import sglang.multimodal_gen.envs as envs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_maca
 
 from .group_coordinator import (
     GroupCoordinator,
@@ -248,7 +249,9 @@ def init_parallel_group_coordinator(
             local_rank=local_rank,
             torch_distributed_backend=backend,
             use_device_communicator=parallel_mode != "tensor",
-            use_srt_custom_allreduce=parallel_mode == "tensor",
+            # CUDA-compatible runtimes such as MetaX do not ship SGLang's
+            # custom all-reduce extension.
+            use_srt_custom_allreduce=parallel_mode == "tensor" and not is_maca(),
             group_name=group_name,
         )
 

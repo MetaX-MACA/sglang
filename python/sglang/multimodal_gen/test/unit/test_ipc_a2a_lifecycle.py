@@ -82,6 +82,7 @@ def test_ipc_transport_reinitializes_only_for_a_different_rank_pair(new_ranks):
 
     with (
         patch(f"{_IPC}.IPC_A2A", state),
+        patch(f"{_IPC}.is_maca", return_value=False),
         patch(f"{_IPC}.envs.SGLANG_DIFFUSION_IPC_A2A", True),
         patch(f"{_IPC}.dist.get_process_group_ranks", return_value=new_ranks),
         patch(
@@ -101,6 +102,16 @@ def test_ipc_transport_reinitializes_only_for_a_different_rank_pair(new_ranks):
     assert init.called == replaced
     assert state.group is (new_group if replaced else old_group)
     assert state.calls == (0 if replaced else 7)
+
+
+def test_maca_bypasses_cuda_ipc_initialization():
+    with (
+        patch(f"{_IPC}.is_maca", return_value=True),
+        patch(f"{_IPC}.envs.SGLANG_DIFFUSION_IPC_A2A", True),
+        patch(f"{_IPC}.IPC_A2A.init") as init,
+    ):
+        assert not ipc_a2a_ready(object())
+        init.assert_not_called()
 
 
 def test_peer_cuda_device_uses_the_ulysses_group_mapping():
