@@ -229,6 +229,7 @@ from sglang.srt.utils import (
     is_gfx1250_supported,
     log_info_on_rank0,
 )
+from sglang.srt.utils.common import align_packed_tensor_size
 from sglang.srt.utils.custom_op import register_custom_op
 
 # NPU-only: bind torch_npu here so _compute_q_b / _forward_prepare can call
@@ -1130,7 +1131,10 @@ class MqaAttentionBase(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("wkv", prefix),
             )
-        self.q_norm = RMSNorm(self.q_lora_rank, eps=self.eps)
+        self.fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+        self.q_norm = RMSNorm(
+            self.q_lora_rank, eps=self.eps, fused_quant=self.fused_quant
+        )
         self.wq_b = ColumnParallelLinear(
             self.q_lora_rank,
             self.n_heads * self.head_dim,
@@ -1806,6 +1810,8 @@ class MQALayer(MqaAttentionBase):
                 )
                 return y, Mxfp8SwizzledInput(quant, scale)
         q = self.q_norm(q)
+        if isinstance(q, tuple):
+            return q[2], (q[0], q[1])
         return q, q
 
     def _compute_q_a(
@@ -3289,9 +3295,18 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             # V4.1 runs its FP4 routed experts on MXFP8 activations
             self.mlp.experts.fp8_activations = config.model_type == "deepseek_v41"
 
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+        self.input_layernorm = RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, fused_quant=self.fused_quant
+        )
         self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            fused_quant=self.fused_quant,
+            packed_quant=True,
+            packed_size=align_packed_tensor_size(
+                config.hidden_size, envs.MX_DEEPEP_DISPATCH_PACK_ALIGN_SIZE.get()
+            ),
         )
 
         self.hc_mult = hc_mult = config.hc_mult
@@ -3466,7 +3481,10 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                 coefficients,
                 _fused_rmsnorm_fp8_quant,
             )
-        return self.input_layernorm(hidden_states), None
+        normalized = self.input_layernorm(hidden_states)
+        if isinstance(normalized, tuple):
+            return normalized[2], (normalized[0], normalized[1])
+        return normalized, None
 
     def hc_pre(
         self,
@@ -3954,7 +3972,7 @@ class DeepseekV4Model(nn.Module):
         num_alt_streams = 5 if (_is_cuda or _is_npu) else 2
         self.alt_streams = (
             [device_module.Stream() for _ in range(num_alt_streams)]
-            if use_stream_pool
+            if use_stream_pool and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             else None
         )
         # Routed-MoE input pre-quant, separate from the attention/indexer and

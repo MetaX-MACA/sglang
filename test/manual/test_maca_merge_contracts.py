@@ -961,6 +961,42 @@ class TestMacaMergeContracts(CustomTestCase):
                 exec(code, ns)
                 self.assertEqual(metadata.scheduled, expected)
 
+    def test_clipped_mlp_preserves_specialized_platform_output(self):
+        """HIP/NPU results must reach down-projection without generic re-execution."""
+        for platform in ("hip", "npu"):
+            with self.subTest(platform=platform):
+                source = NS(shape=(2, 8))
+                activated = object()
+
+                def unexpected(*args, **kwargs):
+                    raise AssertionError("specialized activation was overwritten")
+
+                backend = NS(
+                    is_replicated=False,
+                    swiglu_limit=1.0,
+                    allow_fused_down=False,
+                    use_fused_clamp_act_mul=False,
+                    fused_quant=False,
+                    gate_up_proj=lambda x: (source, None),
+                    down_proj=lambda x: (x, None),
+                    act_fn=unexpected,
+                )
+                fn = load(
+                    "python/sglang/srt/models/deepseek_v2.py",
+                    "forward",
+                    {
+                        "_is_hip": platform == "hip",
+                        "_is_npu": platform == "npu",
+                        "_hip_act": NS(silu_and_mul_clamp=lambda *args: activated),
+                        "torch": NS(
+                            ops=NS(npu=NS(npu_clipped_swiglu=lambda *a, **k: activated))
+                        ),
+                        "silu_and_mul_clamp": unexpected,
+                    },
+                    owner="DeepseekV2MLP",
+                )
+                self.assertIs(fn(backend, source), activated)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -64,6 +64,7 @@ else:
         gelu_tanh_and_mul,
         gemma_fused_add_rmsnorm,
         gemma_rmsnorm,
+        rms_norm_dynamic_per_token_quant_custom,
         rmsnorm,
         rotary_embedding,
         silu_and_mul,

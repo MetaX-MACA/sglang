@@ -237,6 +237,11 @@ class HcReadCall(HcRead):
             )
             hc = layer.attn_hc if self.attention else layer.ffn_hc
             x = mhc.combine(hc, residual, quantized)
+            if self.attention and isinstance(x, tuple):
+                if quantized is None:
+                    quantized = []
+                quantized.append((x[0], x[1]))
+                x = x[2]
             stats = residual.stats
             residual.release()
             return x, ReadState(
@@ -252,7 +257,7 @@ class HcReadCall(HcRead):
             fn,
             scale,
             base,
-            norm=norm if layer.boundary_mhc_fusions else None,
+            norm=norm if layer.boundary_mhc_fusions and not norm.fused_quant else None,
             forward_batch=self.batch,
         )
         quantized = None
@@ -508,7 +513,10 @@ class AttentionTransport(ComputeTransport):
 
 class MoeTransport(MoeRowTransport):
     def __init__(self, layer, hidden_states, forward_batch, call, rows):
-        self.source_rows = hidden_states.shape[0]
+        rows_tensor = (
+            hidden_states[1] if isinstance(hidden_states, tuple) else hidden_states
+        )
+        self.source_rows = rows_tensor.shape[0]
         self.rows = rows
         if (rows.group is None) != (not get_moe_a2a_backend().is_none()):
             raise ValueError("MoE backend does not match its transport output contract")
@@ -531,7 +539,7 @@ class MoeTransport(MoeRowTransport):
             layer.boundary_mhc_fusions
             and layer.boundary_pre_from_prev
             and layer._can_fuse_ffn_mhc
-            and can_fuse_all_reduce(self.input.shape[0], layer.hc_cfg.hidden)
+            and can_fuse_all_reduce(self.source_rows, layer.hc_cfg.hidden)
             and not self._use_cp
             and not self._use_tp_moe_gather
             and not self._use_tp_attn_a2a_scatter

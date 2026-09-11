@@ -823,3 +823,8 @@ def __getattr__(name: str):
 
         return getattr(dp_attention, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def align_packed_tensor_size(k: int, align_size: int = 256) -> int:
+    """BF16 storage units for k INT8 values, an FP32 scale and aligned padding."""
+    return ceil_align(ceil_div(k, 2) + 2, align_size)

@@ -109,6 +109,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 from sglang.srt.utils import LazyValue, ceil_align
+from sglang.srt.utils.common import align_packed_tensor_size
 
 MiMoV2Config = None
 
@@ -364,8 +365,10 @@ class MiMoV2MLP(nn.Module):
         x,
         forward_batch: ForwardBatch = None,
     ):
-        if self.is_replicated and x.shape[0] == 0:
-            return x
+        if self.tp_size == 1:
+            target = x[0] if isinstance(x, tuple) else x
+            if target.shape[0] == 0:
+                return x
 
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
@@ -431,6 +434,7 @@ class MiMoV2MoE(nn.Module):
     ):
         super().__init__()
         self.tp_size = get_parallel().tp_size
+        self.use_fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
 
         self.config = config
         self.layer_id = layer_id
@@ -596,6 +600,20 @@ class MiMoV2MoE(nn.Module):
     def forward_deepep(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        # tensor_scale_tuple = None
+        if isinstance(hidden_states, tuple):
+            packed_hidden = hidden_states[0]
+            # tensor_scale_tuple = hidden_states[2]
+            hidden_states = hidden_states[1]
+        else:
+            packed_hidden = hidden_states
+            if self.use_fused_quant and packed_hidden.shape[0] == 0:
+                packed_hidden = torch.empty(
+                    (0, align_packed_tensor_size(packed_hidden.shape[-1])),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states)
@@ -607,7 +625,7 @@ class MiMoV2MoE(nn.Module):
             topk_output = self.topk.empty_topk_output(hidden_states.device)
 
         final_hidden_states = self.experts(
-            hidden_states=hidden_states, topk_output=topk_output
+            hidden_states=packed_hidden, topk_output=topk_output
         )
 
         return final_hidden_states
@@ -962,9 +980,15 @@ class MiMoV2DecoderLayer(nn.Module):
                 reduce_results=False,
             )
 
+        packed_quant = True if self.is_layer_sparse else False
+        fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.layernorm_epsilon)
         self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.layernorm_epsilon
+            config.hidden_size,
+            eps=config.layernorm_epsilon,
+            fused_quant=fused_quant,
+            packed_quant=packed_quant,
+            packed_size=align_packed_tensor_size(config.hidden_size),
         )
 
         attn, ffn = self.stage_facts(config, layer_id)
@@ -1005,12 +1029,20 @@ class MiMoV2DecoderLayer(nn.Module):
             capture_gathered=captured_last_layer_outputs,
         )
 
-        if hidden_states.shape[0] != 0:
-            hidden_states = self.self_attn(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-            )
+        if isinstance(hidden_states, tuple):
+            if hidden_states[0].shape[0] != 0:
+                hidden_states = self.self_attn(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+        else:
+            if hidden_states.shape[0] != 0:
+                hidden_states = self.self_attn(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)

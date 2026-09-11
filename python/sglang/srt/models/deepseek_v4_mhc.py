@@ -311,7 +311,8 @@ def make_boundary(
         norm=norm,
         accepts_mxfp8=accepts_mxfp8,
         norm_fusable=(
-            not norm.cast_x_before_out_mul
+            not norm.fused_quant
+            and not norm.cast_x_before_out_mul
             and norm.variance_size_override is None
             and norm.weight.dtype == torch.bfloat16
             # TODO: support other norm shape
@@ -554,6 +555,7 @@ def _combine(
         and norm.weight.dtype == torch.bfloat16
         and not norm.cast_x_before_out_mul
         and norm.variance_size_override is None
+        and not norm.fused_quant
     ):
         # One fused form for every row count. Each row's reduction order is
         # fixed regardless of the grid split, so this holds under

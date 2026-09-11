@@ -69,6 +69,11 @@ def _every_row_routed(forward_batch, num_rows: int):
 
 
 def _mask_dp_pad_rows(local_hidden_states, forward_batch) -> None:
+    if isinstance(local_hidden_states, tuple):
+        packed, bf16, (quant, scale) = local_hidden_states
+        for tensor in (packed, bf16, quant, scale):
+            _mask_dp_pad_rows(tensor, forward_batch)
+        return
     n_real = forward_batch.num_token_non_padded
     num_rows = local_hidden_states.shape[0]
     if n_real is None or num_rows == 0:
@@ -163,6 +168,13 @@ class MoeRowTransport(ComputeTransport):
         # its output is added after returning the routed experts' local slice.
         _shared_local = None
         do_shared_local = _use_tp_moe_gather and shared_expert_runs_locally(moe)
+        if isinstance(hidden_states, tuple) and (
+            _use_tp_moe_gather or (_use_cp and get_moe_a2a_backend().is_none())
+        ):
+            # The packed BF16 payload contains integer bits. DP gather may sum
+            # floating-point rows, so gather the actual normalized BF16 operand;
+            # the no-A2A MoE runner performs its own activation quantization.
+            hidden_states = hidden_states[1]
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
             if moe_a2a_backend.is_none():
@@ -195,8 +207,20 @@ class MoeRowTransport(ComputeTransport):
         _a2a_scatter_chunks = None
         if _use_tp_attn_a2a_scatter:
             s, r = get_parallel().attn_tp_size, get_parallel().attn_tp_rank
-            _a2a_scatter_chunks = list(hidden_states.tensor_split(s))
-            hidden_states = _a2a_scatter_chunks[r].contiguous()
+            if isinstance(hidden_states, tuple):
+                packed, bf16, (quant, scale) = hidden_states
+                _a2a_scatter_chunks = list(bf16.tensor_split(s))
+                hidden_states = (
+                    packed.tensor_split(s)[r].contiguous(),
+                    _a2a_scatter_chunks[r].contiguous(),
+                    (
+                        quant.tensor_split(s)[r].contiguous(),
+                        scale.tensor_split(s)[r].contiguous(),
+                    ),
+                )
+            else:
+                _a2a_scatter_chunks = list(hidden_states.tensor_split(s))
+                hidden_states = _a2a_scatter_chunks[r].contiguous()
             # DSpark next-token layers are not hash-routed and intentionally do not
             # carry token IDs. Only split IDs for callers that actually provide them.
             if input_ids is not None:
@@ -204,7 +228,14 @@ class MoeRowTransport(ComputeTransport):
             if input_ids_global is not None:
                 input_ids_global = input_ids_global.tensor_split(s)[r].contiguous()
         gathered_rows = (
-            _every_row_routed(forward_batch, hidden_states.shape[0])
+            _every_row_routed(
+                forward_batch,
+                (
+                    hidden_states[1]
+                    if isinstance(hidden_states, tuple)
+                    else hidden_states
+                ).shape[0],
+            )
             if _use_cp and get_moe_a2a_backend().is_none()
             else nullcontext()
         )

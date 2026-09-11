@@ -94,6 +94,10 @@ class EPLBManager:
             yield from self.rebalance()
 
     def rebalance(self):
+        if envs.SGLANG_STATIC_EPLB.get():
+            logger.info("[EPLBManager] rebalance skip for ENV:[SGLANG_STATIC_EPLB] on")
+            return
+
         if self._rebalance_disabled_reason is not None:
             if not self._rebalance_disabled_logged:
                 logger.debug(

@@ -75,6 +75,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     parse_dspark_draft_config,
 )
 from sglang.srt.utils import is_gfx1250_supported, is_npu
+from sglang.srt.utils.device import is_maca
 
 logger = logging.getLogger(__name__)
 
@@ -646,6 +647,13 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
     ):
         if forward_batch.forward_mode.is_idle():
             return hidden_states
+        if (
+            is_maca()
+            and isinstance(quantized, tuple)
+            and isinstance(quantized[0], torch.Tensor)
+            and quantized[0].dtype == torch.int8
+        ):
+            hidden_states = (quantized[0], quantized[1], hidden_states)
         return self.self_attn(
             positions, hidden_states, forward_batch, defer_all_reduce=True
         )

@@ -44,6 +44,7 @@ from sglang.srt.layers.utils import pad_or_narrow_weight
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_npu
+from sglang.srt.utils.device import is_maca
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -384,7 +385,18 @@ class ReplicatedLinear(LinearBase):
         )
         param.data.copy_(loaded_weight)
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        out_dtype: Optional[torch.dtype] = torch.bfloat16,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if (
+            is_maca()
+            and isinstance(x, tuple)
+            and isinstance(x[0], torch.Tensor)
+            and x[0].dtype == torch.int8
+        ):
+            x = (out_dtype, x[0], x[1])
         bias = self.bias if not self.skip_bias_add else None
         assert self.quant_method is not None
         output = self.quant_method.apply(self, x, bias)
@@ -615,7 +627,19 @@ class ColumnParallelLinear(LinearBase):
                 # Fallback for parameters that don't accept additional args
                 param.load_column_parallel_weight(loaded_weight)
 
-    def forward(self, input_):
+    def forward(
+        self,
+        input_,
+        out_dtype: Optional[torch.dtype] = torch.bfloat16,
+    ):
+        if (
+            is_maca()
+            and isinstance(input_, tuple)
+            and isinstance(input_[0], torch.Tensor)
+            and input_[0].dtype == torch.int8
+        ):
+            input_ = (out_dtype, input_[0], input_[1])
+
         bias = self.bias if not self.skip_bias_add else None
 
         # Megatron SP "g": the input is this rank's [M_pad/tp, K] sequence shard;
@@ -1768,8 +1792,16 @@ class RowParallelLinear(LinearBase):
         skip_all_reduce=False,
         forward_batch=None,
         output_tensor=None,
+        out_dtype: Optional[torch.dtype] = torch.bfloat16,
     ):
         tp_rank, tp_size = get_group_rank_size(self.tp_group)
+        if (
+            is_maca()
+            and isinstance(input_, tuple)
+            and isinstance(input_[0], torch.Tensor)
+            and input_[0].dtype == torch.int8
+        ):
+            input_ = (out_dtype, input_[0], input_[1])
         if self.input_is_parallel:
             input_parallel = input_
         else:

@@ -879,7 +879,13 @@ class Envs:
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
 
+    # ===================================================================
+    # PD disaggregation optimization (Metax)
+    # ===================================================================
+    MX_ENABLE_FUSE_RMSNORM_QUANT = EnvBool(False)
+    MX_ENABLE_FUSE_SILUMUL_QUANT = EnvBool(False)
     MX_ENABLE_DEQUANT_BF16 = EnvBool(False)
+    MX_DEEPEP_DISPATCH_PACK_ALIGN_SIZE = EnvInt(256)
 
     # ===================================================================
     # Distributed and model-parallel runtime
@@ -1542,6 +1548,7 @@ class Envs:
     SGLANG_LOG_EXPERT_LOCATION_METADATA = EnvBool(False)
     SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR = EnvStr("/tmp")
     SGLANG_EPLB_HEATMAP_COLLECTION_INTERVAL = EnvInt(0)
+    SGLANG_STATIC_EPLB = EnvBool(False)
     # Chunk size for the rebalance expert-weight P2P exchange; set
     # >= num_physical_experts to submit a single batch_isend_irecv.
     SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE = EnvInt(32)
@@ -1549,7 +1556,7 @@ class Envs:
     # ===================================================================
     # DeepGEMM
     # ===================================================================
-    SGLANG_ENABLE_JIT_DEEPGEMM = EnvBool(True)
+    SGLANG_ENABLE_JIT_DEEPGEMM = EnvBool(False)
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT = EnvBool(False)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
