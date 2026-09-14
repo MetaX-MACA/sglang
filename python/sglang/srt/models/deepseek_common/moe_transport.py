@@ -209,15 +209,15 @@ class MoeRowTransport(ComputeTransport):
             s, r = get_parallel().attn_tp_size, get_parallel().attn_tp_rank
             if isinstance(hidden_states, tuple):
                 packed, bf16, (quant, scale) = hidden_states
+                packed_chunks = list(packed.tensor_split(s))
                 _a2a_scatter_chunks = list(bf16.tensor_split(s))
-                hidden_states = (
-                    packed.tensor_split(s)[r].contiguous(),
-                    _a2a_scatter_chunks[r].contiguous(),
-                    (
-                        quant.tensor_split(s)[r].contiguous(),
-                        scale.tensor_split(s)[r].contiguous(),
-                    ),
-                )
+                quant_chunks = list(quant.tensor_split(s))
+                scale_chunks = list(scale.tensor_split(s))
+                packed = packed_chunks[r].contiguous()
+                bf16 = _a2a_scatter_chunks[r].contiguous()
+                quant = quant_chunks[r].contiguous()
+                scale = scale_chunks[r].contiguous()
+                hidden_states = (packed, bf16, (quant, scale))
             else:
                 _a2a_scatter_chunks = list(hidden_states.tensor_split(s))
                 hidden_states = _a2a_scatter_chunks[r].contiguous()

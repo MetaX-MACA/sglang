@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A8Int8MoEMethod,
 )
@@ -165,14 +166,29 @@ class CompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEScheme):
         self.runner = MoeRunner(runner_backend, moe_runner_config)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # Fused normalization already packs non-Kimi activations. Otherwise
+        # dispatch must pack them before the masked W4A8 GEMM.
+        from sglang.srt.configs.model_config import is_kimi_k3
+
         if self.runner.runner_backend.is_deep_gemm() and hasattr(layer, "dispatcher"):
-            layer.dispatcher.set_quant_config(
-                {
-                    "bf16_dispatch": True,
-                    "per_token_quant_int8_pack": True,
-                    "dispatcher_output_dtype": "bf16",
-                }
-            )
+            if is_kimi_k3((self.quant_config.config or {}).get("hf_config")) or not (
+                envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+            ):
+                layer.dispatcher.set_quant_config(
+                    {
+                        "bf16_dispatch": True,
+                        "dispatcher_output_dtype": "bf16",
+                        "per_token_quant_int8_pack": True,
+                    }
+                )
+            else:
+                layer.dispatcher.set_quant_config(
+                    {
+                        "bf16_dispatch": True,
+                        "dispatcher_output_dtype": "bf16",
+                        "per_token_quant_int8_pack": False,
+                    }
+                )
 
     def apply_weights(
         self,

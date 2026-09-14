@@ -252,10 +252,19 @@ class DSparkAttention(MqaAttentionBase):
         *,
         defer_all_reduce: bool = False,
     ) -> torch.Tensor:
-        # Idle ranks have no draft KV rows or attention metadata, but still
-        # participate in the shared MoE forward later in the draft stage.
+        # Packed normalization carries BF16 rows at index1, nonpacked at index2.
+        hidden_states_bf16 = (
+            (
+                hidden_states[1]
+                if isinstance(hidden_states[2], tuple)
+                else hidden_states[2]
+            )
+            if isinstance(hidden_states, tuple)
+            else hidden_states
+        )
+        # Idle ranks still participate in the draft MoE after skipping attention.
         if forward_batch.forward_mode.is_idle():
-            return torch.zeros_like(hidden_states)
+            return torch.zeros_like(hidden_states_bf16)
 
         from sglang.srt.model_executor.forward_context import get_attn_backend
 
@@ -266,7 +275,7 @@ class DSparkAttention(MqaAttentionBase):
         enable_multi_stream = (
             self.alt_streams is not None
             and get_is_capture_mode()
-            and hidden_states.shape[0] <= self._multi_stream_bs_limit
+            and hidden_states_bf16.shape[0] <= self._multi_stream_bs_limit
         )
 
         q_padded: Optional[torch.Tensor] = None
@@ -277,13 +286,13 @@ class DSparkAttention(MqaAttentionBase):
             and self.n_local_heads in (8, 16, 32, 64, 128)
         ):
             q_out = torch.empty(
-                (hidden_states.shape[0], self.n_local_heads, self.head_dim),
+                (hidden_states_bf16.shape[0], self.n_local_heads, self.head_dim),
                 dtype=torch.float8_e4m3fn,
-                device=hidden_states.device,
+                device=hidden_states_bf16.device,
             )
         elif self.n_local_heads < _PAD_NUM_HEADS:
-            q_padded = hidden_states.new_empty(
-                hidden_states.shape[0], _PAD_NUM_HEADS, self.head_dim
+            q_padded = hidden_states_bf16.new_empty(
+                hidden_states_bf16.shape[0], _PAD_NUM_HEADS, self.head_dim
             )
             q_out = q_padded[:, : self.n_local_heads, :]
 
@@ -832,23 +841,26 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             )
         elif self.uses_own_vocab_modules:
             self.pp_group = get_parallel().pp_group
+            # embed
             if self.pp_group.is_first_rank:
                 self.embed_tokens = VocabParallelEmbedding(
-                    config.vocab_size,
-                    config.hidden_size,
+                    self.config.vocab_size,
+                    self.config.hidden_size,
                     enable_tp=not is_dp_attention_enabled(),
                     prefix=self.separate_emb_name,
                 )
             else:
                 self.embed_tokens = PPMissingLayer()
+
+            # lm_head
             if self.pp_group.is_last_rank:
-                if self.pp_group.world_size == 1 and config.tie_word_embeddings:
+                if self.pp_group.world_size == 1 and self.config.tie_word_embeddings:
                     self.lm_head = self.embed_tokens
                 else:
                     self.lm_head = ParallelLMHead(
-                        config.vocab_size,
-                        config.hidden_size,
-                        quant_config=quant_config,
+                        self.config.vocab_size,
+                        self.config.hidden_size,
+                        quant_config=self.quant_config,
                         prefix=self.separate_lmhead_name,
                         use_attn_tp_group=get_parallel().enable_dp_lm_head,
                     )
@@ -872,6 +884,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if not self.uses_own_vocab_modules:
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
+        else:
+            assert self.embed_tokens is not None
+            assert self.lm_head is not None
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
 
     def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
@@ -1222,6 +1237,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def _remap_dspark_weight_name(self, name: str) -> Optional[str]:
         if name.startswith(("embed.", "embed_tokens.", "head.", "lm_head.")):
             return None
+
         if "rotary_emb.inv_freq" in name:
             return None
 
