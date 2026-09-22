@@ -27,6 +27,7 @@ def _engram_gather_peer_kernel(
     LOG2_WORLD: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
     MXFP4: tl.constexpr,
+    USE_INT8: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
@@ -52,6 +53,7 @@ def _engram_gather_peer_kernel(
         BLK,
         E8M0_ZERO,
         MXFP4,
+        USE_INT8,
     )
     # -0 becomes +0, as the zero-fill + sum of the sharded lookup leaves it, so the
     # two lookups agree bit for bit.
@@ -69,6 +71,7 @@ def engram_gather_peer(
     dim: int,
     block_size: int,
     mxfp4: bool = False,
+    use_int8: bool = False,
 ) -> torch.Tensor:
     """Gather ``ids`` ([T, C] int, unit column stride) into ``out`` ([T, C, dim]
     bf16, contiguous), reading each id from the shard that owns it.
@@ -102,6 +105,7 @@ def engram_gather_peer(
             LOG2_WORLD=world.bit_length() - 1,
             E8M0_ZERO=_E8M0_ZERO,
             MXFP4=mxfp4,
+            USE_INT8=use_int8,
             num_warps=4,
         )
     return out

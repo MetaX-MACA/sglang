@@ -40,7 +40,10 @@ from sglang.kernels.ops.embeddings.engram_hash import (
     engram_hash_ids,
     engram_hash_ids_and_commit,
 )
-from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
+from sglang.kernels.ops.quantization.fp4_fake_quant import (
+    FP8_BLOCK_SIZE,
+    INT8_BLOCK_SIZE,
+)
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
@@ -874,7 +877,16 @@ class _PeerShards:
     process.
     """
 
-    def __init__(self, rows: int, dim: int, group, *, mxfp4: bool = False, prop=None):
+    def __init__(
+        self,
+        rows: int,
+        dim: int,
+        group,
+        *,
+        mxfp4: bool = False,
+        use_int8: bool = False,
+        prop=None,
+    ):
         from sglang.srt.utils.cuda_vmm_utils import (
             VmmReservation,
             align_up,
@@ -885,10 +897,14 @@ class _PeerShards:
         self.rows = rows
         self.dim = dim
         self.mxfp4 = mxfp4
+        self.use_int8 = use_int8
+        self.quant_block_size, self.scale_dtype = _table_scale_format(use_int8)
         self.row_bytes = _table_row_bytes(dim, mxfp4)
         self.group = group
         self.device_id = torch.cuda.current_device()
-        nbytes = rows * (self.row_bytes + dim // FP8_BLOCK_SIZE)
+        nbytes = rows * (
+            self.row_bytes + dim // self.quant_block_size * self.scale_dtype.itemsize
+        )
         if prop is None:
             prop = make_device_allocation_prop(self.device_id)
         gran = get_allocation_granularity(prop)
@@ -904,7 +920,7 @@ class _PeerShards:
         from sglang.srt.utils.cuda_vmm_utils import tensor_from_pointer
 
         raw = tensor_from_pointer(self.base, self.size, device_id=self.device_id)
-        return _table_views(raw, self.rows, self.dim, self.mxfp4)
+        return _table_views(raw, self.rows, self.dim, self.mxfp4, self.use_int8)
 
     @property
     def ready(self) -> bool:
@@ -971,7 +987,7 @@ class _PeerShards:
         padded = 1 << max(0, (world - 1).bit_length())
         int64_max = torch.iinfo(torch.int64).max
         starts, w_bias, s_bias = [], [], []
-        n_scales = self.dim // FP8_BLOCK_SIZE
+        n_scales = self.dim // self.quant_block_size * self.scale_dtype.itemsize
         for r in range(padded):
             if r < world:
                 start, rows = shards[r]
@@ -1003,8 +1019,9 @@ class _PeerShards:
             self.s_bias,
             self.starts,
             self.dim,
-            FP8_BLOCK_SIZE,
+            self.quant_block_size,
             mxfp4=self.mxfp4,
+            use_int8=self.use_int8,
         )
         return out.view(*indices.shape, self.dim)
 
@@ -1024,6 +1041,7 @@ class _GroupShards(_PeerShards):
         layer_id: int,
         *,
         mxfp4: bool,
+        use_int8: bool,
         host: bool,
         group_size: int,
         group_store: str,
@@ -1038,6 +1056,8 @@ class _GroupShards(_PeerShards):
         drv = _get_cuda_driver()
         self.world = group_size
         self.layout = dict(num_embeddings=num_embeddings, dim=dim, mxfp4=mxfp4)
+        if use_int8:
+            self.layout["use_int8"] = True
         store = group_store
         if _group_slot is None:
             _group_slot = _claim_group_slot(store, self.world)
@@ -1065,7 +1085,14 @@ class _GroupShards(_PeerShards):
                     "host NUMA node"
                 )
             prop.location.id = numa
-        super().__init__(rows, dim, get_parallel().tp_group, mxfp4=mxfp4, prop=prop)
+        super().__init__(
+            rows,
+            dim,
+            get_parallel().tp_group,
+            mxfp4=mxfp4,
+            use_int8=use_int8,
+            prop=prop,
+        )
         self.kind = "host" if host else "HBM"
         handle = check_drv(
             drv.cuMemExportToShareableHandle(self.handle, fabric, 0),
@@ -1258,9 +1285,17 @@ def shard_range(
     )
 
 
-def _table_dtype(mxfp4: bool) -> torch.dtype:
+def _table_dtype(mxfp4: bool, use_int8: bool = False) -> torch.dtype:
     # torch has no 4-bit dtype: MXFP4 rows are raw bytes.
-    return torch.uint8 if mxfp4 else torch.float8_e4m3fn
+    return torch.int8 if use_int8 else (torch.uint8 if mxfp4 else torch.float8_e4m3fn)
+
+
+def _table_scale_format(use_int8: bool) -> tuple[int, torch.dtype]:
+    return (
+        (INT8_BLOCK_SIZE, torch.bfloat16)
+        if use_int8
+        else (FP8_BLOCK_SIZE, torch.float8_e8m0fnu)
+    )
 
 
 def _table_row_bytes(dim: int, mxfp4: bool) -> int:
@@ -1268,17 +1303,18 @@ def _table_row_bytes(dim: int, mxfp4: bool) -> int:
 
 
 def _table_views(
-    raw: torch.Tensor, rows: int, dim: int, mxfp4: bool
+    raw: torch.Tensor, rows: int, dim: int, mxfp4: bool, use_int8: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The [rows, row bytes] table and its [rows, dim // FP8_BLOCK_SIZE] e8m0
     scales, laid out back to back at the start of the byte buffer `raw`."""
     row_bytes = _table_row_bytes(dim, mxfp4)
-    n_scales = dim // FP8_BLOCK_SIZE
+    block_size, scale_dtype = _table_scale_format(use_int8)
+    n_scales = dim // block_size
     w_bytes = rows * row_bytes
-    weight = raw[:w_bytes].view(_table_dtype(mxfp4)).view(rows, row_bytes)
+    weight = raw[:w_bytes].view(_table_dtype(mxfp4, use_int8)).view(rows, row_bytes)
     scale = (
-        raw[w_bytes : w_bytes + rows * n_scales]
-        .view(torch.float8_e8m0fnu)
+        raw[w_bytes : w_bytes + rows * n_scales * scale_dtype.itemsize]
+        .view(scale_dtype)
         .view(rows, n_scales)
     )
     return weight, scale
@@ -1316,10 +1352,14 @@ class EngramEmbedding(nn.Module):
         column_bounds: tuple[int, ...],
         *,
         mxfp4: bool = False,
+        use_int8: bool = False,
     ):
         super().__init__()
+        assert not (mxfp4 and use_int8)
         self.dim = dim
         self.mxfp4 = mxfp4
+        self.use_int8 = use_int8
+        self.quant_block_size, self.scale_dtype = _table_scale_format(use_int8)
         self.row_bytes = _table_row_bytes(dim, mxfp4)
         self.tp_size = get_parallel().tp_size
         tp_rank = get_parallel().tp_rank
@@ -1340,6 +1380,7 @@ class EngramEmbedding(nn.Module):
                 dim,
                 layer_id,
                 mxfp4=mxfp4,
+                use_int8=use_int8,
                 host=config.placement == EngramPlacement.CPU,
                 group_size=config.group_size,
                 group_store=config.group_store,
@@ -1354,7 +1395,7 @@ class EngramEmbedding(nn.Module):
             self.scale = nn.Parameter(scale, requires_grad=False)
         elif config.lookup == EngramLookup.PEER_READ and self.tp_size > 1:
             self.peer = _PeerShards(
-                self.rows, dim, get_parallel().tp_group, mxfp4=mxfp4
+                self.rows, dim, get_parallel().tp_group, mxfp4=mxfp4, use_int8=use_int8
             )
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
@@ -1363,12 +1404,14 @@ class EngramEmbedding(nn.Module):
             self._init_host_table(num_embeddings, dim, layer_id, config.replication)
         else:
             self.weight = nn.Parameter(
-                torch.empty(self.rows, self.row_bytes, dtype=_table_dtype(mxfp4)),
+                torch.empty(
+                    self.rows, self.row_bytes, dtype=_table_dtype(mxfp4, use_int8)
+                ),
                 requires_grad=False,
             )
             self.scale = nn.Parameter(
                 torch.empty(
-                    self.rows, dim // FP8_BLOCK_SIZE, dtype=torch.float8_e8m0fnu
+                    self.rows, dim // self.quant_block_size, dtype=self.scale_dtype
                 ),
                 requires_grad=False,
             )
@@ -1381,14 +1424,16 @@ class EngramEmbedding(nn.Module):
         per_node = replication == EngramReplication.PER_NODE
         n = num_embeddings if per_node else self.rows
         w_bytes = n * self.row_bytes
-        s_bytes = n * (dim // FP8_BLOCK_SIZE)
+        s_bytes = n * (dim // self.quant_block_size) * self.scale_dtype.itemsize
         self.host_table = _HostTable(
             replication,
             max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.
             f"sglang_engram_{layer_id}",
             get_parallel().tp_group,
         )
-        weight, scale = _table_views(self.host_table.bytes, n, dim, self.mxfp4)
+        weight, scale = _table_views(
+            self.host_table.bytes, n, dim, self.mxfp4, self.use_int8
+        )
         self.weight = nn.Parameter(weight, requires_grad=False)
         self.scale = nn.Parameter(scale, requires_grad=False)
         device_ptr = self.host_table.device_ptr
@@ -1462,9 +1507,10 @@ class EngramEmbedding(nn.Module):
                 indices.reshape(-1),
                 out.view(-1, self.dim),
                 self.dim,
-                FP8_BLOCK_SIZE,
+                self.quant_block_size,
                 sort_ids=self._sort_host_reads,
                 mxfp4=self.mxfp4,
+                use_int8=self.use_int8,
             )
             return out
         if cp_all_tokens and self.tp_size > 1:
@@ -1506,9 +1552,10 @@ class EngramEmbedding(nn.Module):
             torch.arange(flat.shape[0], dtype=torch.int32, device=rows.device),
             flat,
             self.dim,
-            FP8_BLOCK_SIZE,
+            self.quant_block_size,
             row_hi=rows.shape[0],
             mxfp4=self.mxfp4,
+            use_int8=self.use_int8,
         )
         return out
 
@@ -1548,7 +1595,7 @@ class EngramEmbedding(nn.Module):
             rows = self.weight[local]
             if self.mxfp4:
                 rows = unpack_mxfp4_rows(rows)
-            rows = rows.float().unflatten(-1, (-1, FP8_BLOCK_SIZE))
+            rows = rows.float().unflatten(-1, (-1, self.quant_block_size))
             values = (rows * self.scale[local].float().unsqueeze(-1)).flatten(-2)
             return values.to(torch.bfloat16).masked_fill(~owned.unsqueeze(-1), 0)
         out = self.new_rows(indices)
@@ -1557,11 +1604,12 @@ class EngramEmbedding(nn.Module):
             indices.reshape(-1),
             out.view(-1, self.dim),
             self.dim,
-            FP8_BLOCK_SIZE,
+            self.quant_block_size,
             row_lo=self.row_start,
             row_hi=self.row_start + self.rows,
             sort_ids=self._sort_host_reads,
             mxfp4=self.mxfp4,
+            use_int8=self.use_int8,
         )
         return out
 
@@ -1796,6 +1844,8 @@ class Engram(nn.Module):
             layer_id,
             column_bounds=layout.column_bounds(self.layer_hash_index),
             mxfp4=_engram_table_is_mxfp4(config),
+            use_int8=quant_config is not None
+            and quant_config.get_name() == "w8a8_int8",
         )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self.wkv = ReplicatedLinear(

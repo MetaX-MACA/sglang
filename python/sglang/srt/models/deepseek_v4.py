@@ -5441,6 +5441,8 @@ class DeepseekV4ForCausalLM(
             name = name.removesuffix(".scale") + ".weight_scale_inv"
         if ".engram.wkv." in name and name.endswith(".scale"):
             name = name.removesuffix(".scale") + ".weight_scale_inv"
+        if name.endswith(".engram.embed.weight_scale"):
+            name = name.removesuffix(".weight_scale") + ".scale"
 
         name = name.replace(".gate.tid2eid", ".topk.tid2eid")
         name = name.replace(".gate.bias", ".gate.e_score_correction_bias")

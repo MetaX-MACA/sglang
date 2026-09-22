@@ -28,7 +28,20 @@ def _dequant_rows(
     BLK: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
     MXFP4: tl.constexpr,
+    USE_INT8: tl.constexpr = False,
 ):
+    if USE_INT8:
+        vals = tl.load(
+            w_base.to(tl.pointer_type(tl.int8)) + row * DIM + offs,
+            mask=mask,
+            other=0,
+        ).to(tl.float32)
+        scale = tl.load(
+            s_base.to(tl.pointer_type(tl.bfloat16)) + row * (DIM // BLK) + offs // BLK,
+            mask=mask,
+            other=0,
+        ).to(tl.float32)
+        return vals * scale
     # Dequantized fp32 values at columns `offs` of table rows `row`, whose payload
     # and e8m0 scales start at byte addresses `w_base` and `s_base`. MXFP4 rows
     # hold two E2M1 values per byte, the even column in the low nibble.
@@ -88,6 +101,7 @@ def _engram_gather_kernel(
     E8M0_ZERO: tl.constexpr,
     HAS_DST: tl.constexpr,
     MXFP4: tl.constexpr,
+    USE_INT8: tl.constexpr = False,
 ):
     # ROWS rows per program, so the dependent loads of a row (id, payload,
     # scales) overlap with those of the program's other rows.
@@ -110,6 +124,7 @@ def _engram_gather_kernel(
         BLK,
         E8M0_ZERO,
         MXFP4,
+        USE_INT8,
     )
     out = tl.where(owned[:, None], vals, 0.0)
     tl.store(
@@ -137,6 +152,7 @@ def engram_gather(
     row_hi: int = 2**62,
     sort_ids: bool = False,
     mxfp4: bool = False,
+    use_int8: bool = False,
 ) -> torch.Tensor:
     """Gather rows ``ids`` ([N] int) into ``out`` ([N, dim] bf16, contiguous).
 
@@ -178,6 +194,7 @@ def engram_gather(
             E8M0_ZERO=_E8M0_ZERO,
             HAS_DST=dst is not None,
             MXFP4=mxfp4,
+            USE_INT8=use_int8,
         )
     return out
 
