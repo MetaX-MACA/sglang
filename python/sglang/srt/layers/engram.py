@@ -87,9 +87,25 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_serving,
 )
-from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_maca
 
 logger = logging.getLogger(__name__)
+# MADV_HUGEPAGE is part of the Linux userspace ABI (value 14), but some Python
+# builds do not expose the symbolic constant even when mmap.madvise is present.
+_MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", 14)
+_is_maca = is_maca()
+
+
+def _create_memfd(name: str) -> int:
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name, 0)
+    # Some Linux Python builds omit the wrapper even when libc exports it.
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.memfd_create(os.fsencode(name), ctypes.c_uint(0))
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), name)
+    return fd
 
 
 _MILLER_RABIN_WITNESSES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
@@ -695,18 +711,23 @@ def _sorted_host_reads(device: int) -> bool:
     every row; with ATS the host page tables serve the reads and order costs."""
     if _is_hip:
         return False
-    from cuda.bindings import driver
+    from cuda.bindings import runtime
 
-    attr = driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES
-    err, uses_host_page_tables = driver.cuDeviceGetAttribute(attr, device)
-    return err == driver.CUresult.CUDA_SUCCESS and uses_host_page_tables == 0
+    attr = runtime.cudaDeviceAttr.cudaDevAttrPageableMemoryAccessUsesHostPageTables
+    err, uses_host_page_tables = runtime.cudaDeviceGetAttribute(attr, device)
+    return err == runtime.cudaError_t.cudaSuccess and uses_host_page_tables == 0
 
 
-def _registered_device_ptr(host_ptr: int) -> int:
+def _registered_device_ptr(tensor: torch.Tensor) -> int:
     """
     Address kernels must use for registered host memory.
     UVA makes it the host address on CUDA; HIP may map it elsewhere.
     """
+    if _is_maca:
+        from sglang.srt.mem_cache.pool_host.common import registered_host_device_ptr
+
+        return registered_host_device_ptr(tensor, torch.cuda.current_device())
+    host_ptr = tensor.data_ptr()
     if not _is_hip:
         return host_ptr
     device_ptr = ctypes.c_void_p()
@@ -720,8 +741,7 @@ class _HostTable:
     """Host-memory backing for one engram table: one shard per rank, or with
     replication per_node one whole table shared by the TP group.
 
-    Lives for the whole process: the mapping, the memfd and the cudaHostRegister
-    pin are never released because the table is read by every forward.
+    The mapping and its cudaHostRegister pin live for the serving process.
     """
 
     def __init__(self, replication: str, nbytes: int, name: str, group):
@@ -731,15 +751,8 @@ class _HostTable:
         self.dirty = False
         per_node = replication == EngramReplication.PER_NODE
         if per_node:
-            self.fd = self._open_shared_fd(nbytes, name)
-            self.mm = mmap.mmap(
-                self.fd,
-                nbytes,
-                flags=mmap.MAP_SHARED,
-                prot=mmap.PROT_READ | mmap.PROT_WRITE,
-            )
+            self.mm = self._map_shared(nbytes, name)
         else:
-            self.fd = None
             self.mm = mmap.mmap(
                 -1,
                 nbytes,
@@ -747,38 +760,49 @@ class _HostTable:
                 prot=mmap.PROT_READ | mmap.PROT_WRITE,
             )
         # Advisory before the first touch: pages are allocated huge at fault time.
-        self.mm.madvise(mmap.MADV_HUGEPAGE)
+        try:
+            self.mm.madvise(_MADV_HUGEPAGE)
+        except (AttributeError, OSError, ValueError):
+            logger.warning(
+                "Engram host table: MADV_HUGEPAGE unavailable, continuing without huge-page advice"
+            )
         self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
         if not per_node:
             # Cached checkpoint pages, left by a previous server or by the loader,
             # make the 512 MiB huge-page faults fall back, so empty them first.
             _drop_page_cache_once("before pre-faulting the per-rank shard")
             np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
-        if per_node:
-            # Every rank holds the fd before rank 0 continues; the /proc path only
-            # resolves while rank 0 keeps its descriptor.
-            group.barrier()
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
-        self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
-
-    def _open_shared_fd(self, nbytes: int, name: str) -> int:
-        owner = None
-        if self.group.rank_in_group == 0:
-            fd = os.memfd_create(name, 0)
-            os.ftruncate(fd, nbytes)
-            owner = (os.getpid(), fd)
-        pid, owner_fd = self.group.broadcast_object(owner, src=0)
-        if self.group.rank_in_group == 0:
-            return fd
         try:
-            return os.open(f"/proc/{pid}/fd/{owner_fd}", os.O_RDWR)
-        except OSError as e:
-            raise RuntimeError(
-                "engram host table: cannot open rank 0's memfd through /proc; the "
-                "TP ranks must share a PID namespace"
-            ) from e
+            self.device_ptr = _registered_device_ptr(self.bytes)
+        except BaseException:
+            torch.cuda.cudart().cudaHostUnregister(self.bytes.data_ptr())
+            raise
+
+    def _map_shared(self, nbytes: int, name: str) -> mmap.mmap:
+        fd = None
+        try:
+            owner = None
+            if self.group.rank_in_group == 0:
+                fd = _create_memfd(name)
+                os.ftruncate(fd, nbytes)
+                owner = (os.getpid(), fd)
+            pid, owner_fd = self.group.broadcast_object(owner, src=0)
+            if fd is None:
+                try:
+                    fd = os.open(f"/proc/{pid}/fd/{owner_fd}", os.O_RDWR)
+                except OSError as exc:
+                    raise RuntimeError(
+                        "Engram TP ranks must share a PID namespace to open rank 0's memfd"
+                    ) from exc
+            # Every rank must open the file before rank 0 closes the published fd.
+            self.group.barrier()
+            return mmap.mmap(fd, nbytes, flags=mmap.MAP_SHARED)
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def _collapse(self, tries: int = 3) -> None:
         """Synchronously fold whatever is still on base pages into huge pages.

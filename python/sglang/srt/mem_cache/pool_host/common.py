@@ -622,6 +622,11 @@ def _resolve_device_accessible_ptr_fn():
     return get_device_accessible_ptr
 
 
+def registered_host_device_ptr(tensor: torch.Tensor, device_index: int) -> int:
+    resolve = _resolve_device_accessible_ptr_fn()
+    return tensor.data_ptr() if resolve is None else resolve(tensor, device_index)
+
+
 def make_kernel_ptr_table(
     tensors: list[torch.Tensor],
     target_device: torch.device | str,
@@ -629,18 +634,12 @@ def make_kernel_ptr_table(
     host_memory_registered: bool,
 ) -> torch.Tensor:
     device = torch.device(target_device)
-    get_device_accessible_ptr = (
-        _resolve_device_accessible_ptr_fn()
-        if host_memory_registered and device.type == "cuda"
-        else None
-    )
-    if get_device_accessible_ptr is not None:
-        if device.index is None:
-            device_index = torch.cuda.current_device()
-        else:
-            device_index = device.index
+    if host_memory_registered and device.type == "cuda":
+        device_index = (
+            torch.cuda.current_device() if device.index is None else device.index
+        )
         pointers = [
-            get_device_accessible_ptr(tensor, device_index) for tensor in tensors
+            registered_host_device_ptr(tensor, device_index) for tensor in tensors
         ]
     else:
         pointers = [tensor.data_ptr() for tensor in tensors]
