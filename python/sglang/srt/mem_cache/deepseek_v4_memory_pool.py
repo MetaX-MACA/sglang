@@ -767,6 +767,12 @@ class DeepSeekV4IndexerPool(KVCache):
         int8 layout returns (payload int8 [n, 128], scales float32 [n]) from
         [page_size * 128 payload | page_size * 4 scale]."""
         buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
+        if buf.is_cuda:
+            from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+                gather_fp4_index_k,
+            )
+
+            return gather_fp4_index_k(buf, slots, page_size=self.page_size)
         slots = slots.to(torch.int64)
         p = self.page_size
         page, off = (slots // p).unsqueeze(-1), slots % p
