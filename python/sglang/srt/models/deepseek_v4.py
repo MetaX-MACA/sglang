@@ -186,6 +186,9 @@ from sglang.srt.models.deepseek_common.moe_transport import (
     OverlappedMoeTransport,
     _tbo_run_moe,
 )
+from sglang.srt.models.deepseek_common.online_rotation import (
+    check_online_rotation_weights,
+)
 from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_hip,
@@ -5879,6 +5882,7 @@ class DeepseekV4ForCausalLM(
                 + ", ".join(f"{k}={v}" for k, v in sorted(skipped_by_group.items())),
             )
         unloaded_params = params_dict.keys() - loaded_params
+        check_online_rotation_weights(self, loaded_params)
 
         skipped_checking_patterns = [
             "attn_mqa.k_scale",
