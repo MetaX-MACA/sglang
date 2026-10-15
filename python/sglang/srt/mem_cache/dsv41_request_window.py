@@ -5,6 +5,7 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.attention.dsv4.request_window_copy import copy_packed_rows
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 
 
@@ -127,30 +128,7 @@ def copy_packed_tokens(src, dst, src_loc, dst_loc, *, page_size, layout=KVLayout
     """Move tokens between paged buffers of ``layout``: a data row and a scale row."""
     if not src_loc.numel():
         return
-    src_loc, dst_loc = src_loc.long(), dst_loc.long()
-    # The layout counts bytes, the buffers index elements. A bf16 pool packs one
-    # plain 512-wide row per token and keeps no scale rows, so read its row width
-    # from the buffer itself instead of the quantized layout's byte counts.
-    step = src.element_size()
-    if src.dtype is torch.bfloat16:
-        data_width = src.shape[1] // page_size
-        scale_width = 0
-    else:
-        data_width = layout.data_bytes // step
-        scale_width = layout.scale_bytes // step
-    for width, base in (
-        (data_width, 0),
-        (scale_width, page_size * data_width),
-    ):
-        cols = torch.arange(width, device=src.device)
-        values = src[
-            src_loc[:, None] // page_size,
-            base + (src_loc[:, None] % page_size) * width + cols,
-        ]
-        dst[
-            dst_loc[:, None] // page_size,
-            base + (dst_loc[:, None] % page_size) * width + cols,
-        ] = values
+    copy_packed_rows(src, dst, src_loc, dst_loc, page_size=page_size, layout=layout)
 
 
 def _capturing() -> bool:
