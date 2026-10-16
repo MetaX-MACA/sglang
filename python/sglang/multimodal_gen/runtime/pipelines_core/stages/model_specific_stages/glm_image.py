@@ -169,13 +169,18 @@ def center_crop_glm_image_output(
     ].contiguous()
 
 
-def pooled_image_features_to_tensor(image_features) -> torch.Tensor:
+def _prepare_image_features(image_features) -> torch.Tensor | list[torch.Tensor]:
     pooler_output = getattr(image_features, "pooler_output", None)
     if pooler_output is not None:
         image_features = pooler_output
     if isinstance(image_features, torch.Tensor):
         return image_features
-    return torch.cat(tuple(image_features), dim=0)
+    # GLM-Image tokenizers consume either packed [tokens, hidden] rows or
+    # one [C, H, W] feature map per image.
+    features = list(image_features)
+    if features and features[0].ndim == 3:
+        return features
+    return torch.cat(features, dim=0)
 
 
 def _num_outputs_per_prompt(batch: Req) -> int:
@@ -443,16 +448,56 @@ class GlmImageAR(PipelineStage):
         content.append({"type": "text", "text": prompt})
         messages = [{"role": "user", "content": content}]
 
-        inputs = self.processor.apply_chat_template(
-            messages,
-            tokenize=True,
-            target_h=height,
-            target_w=width,
-            return_dict=True,
-            return_tensors="pt",
-        ).to(device)
+        if is_text_to_image:
+            inputs = self.processor.apply_chat_template(
+                messages,
+                tokenize=True,
+                target_h=height,
+                target_w=width,
+                return_dict=True,
+                return_tensors="pt",
+            ).to(device)
+        else:
+            # transformers 5.16.x GlmImageProcessor counts image tokens with
+            # `text[i].count(image_token)`. When `text` is a single prompt string
+            # that indexes a character, so the source-image count becomes 0 and
+            # the processor drops the source grids (only the target grid is
+            # kept). Render the template first and pass a batched text list so
+            # the count, image_grid_thw and images_per_sample stay correct.
+            rendered_prompt = self.processor.apply_chat_template(
+                messages, tokenize=False
+            )
+            inputs = self.processor(
+                images=list(image),
+                text=[rendered_prompt],
+                target_h=height,
+                target_w=width,
+                return_tensors="pt",
+                add_special_tokens=False,
+            ).to(device)
 
         image_grid_thw = inputs.get("image_grid_thw")
+        if not is_text_to_image and image_grid_thw is not None:
+            expected_rows = len(image) + 1  # source grids + one target grid
+            if image_grid_thw.shape[0] != expected_rows:
+                # Defensive fallback for processor versions that still drop the
+                # source grids: recover them from the image processor and keep
+                # the trailing target grid.
+                source_inputs = self.processor.image_processor(
+                    images=list(image), return_tensors="pt"
+                )
+                source_grids = source_inputs["image_grid_thw"].to(
+                    image_grid_thw.device
+                )
+                image_grid_thw = torch.cat(
+                    [source_grids, image_grid_thw[-1:]], dim=0
+                )
+                inputs["image_grid_thw"] = image_grid_thw
+                inputs["images_per_sample"] = torch.tensor(
+                    [expected_rows],
+                    dtype=torch.long,
+                    device=image_grid_thw.device,
+                )
         max_new_tokens, large_image_offset, token_h, token_w = (
             self._compute_generation_params(
                 image_grid_thw=image_grid_thw, is_text_to_image=is_text_to_image
@@ -485,7 +530,7 @@ class GlmImageAR(PipelineStage):
         else:
             if image is not None:
                 source_grids = image_grid_thw[:-1]
-                prior_token_image_embed = pooled_image_features_to_tensor(
+                prior_token_image_embed = _prepare_image_features(
                     self.vision_language_encoder.get_image_features(
                         inputs["pixel_values"], source_grids
                     )
