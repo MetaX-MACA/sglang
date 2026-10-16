@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
@@ -24,10 +25,12 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     moe_sum_reduce_triton,
     support_tensor_descriptor,
 )
+from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.utils import (
@@ -46,6 +49,7 @@ from sglang.srt.utils import (
     is_xpu,
 )
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_maca
 
 from .fused_moe_triton_config import get_config_dtype_str, try_get_optimal_moe_config
 from .moe_align_block_size import moe_align_block_size
@@ -107,6 +111,19 @@ if not _is_cuda and not _is_hip and not _is_xpu:
 padding_size = get_moe_padding_size(_use_aiter)
 
 logger = logging.getLogger(__name__)
+
+
+enable_mctlass_fused_moe = (
+    is_maca() and os.getenv("ENABLE_MCTLASS_FUSED_MOE", "0") == "1"
+)
+enable_mctlass_fused_moe_python_api = is_maca() and (
+    os.getenv("ENABLE_MCTLASS_FUSED_MOE_PYTHON_API", "1") == "1"
+)
+
+if enable_mctlass_fused_moe_python_api:
+    from mctlassEx import FusedMoeGEMM
+
+    gemm = FusedMoeGEMM()
 
 
 def _validate_fused_swiglu_interleaved(
@@ -273,6 +290,8 @@ def outplace_fused_experts(
     fuse_swiglu_interleaved: bool = False,
     no_combine_keep_router_weight: bool = False,
     w2_block_shape: Optional[List[int]] = None,
+    use_int4_w4a8: bool = False,
+    is_fp4_experts: bool = False,
 ) -> torch.Tensor:
     return fused_experts_impl(
         hidden_states,
@@ -695,6 +714,177 @@ def _fused_moe_kernel_sequence(
             (total_tokens, N),
             device=hidden_states.device,
             dtype=hidden_states.dtype,
+        )
+
+    down_config = down_config or config
+    E = w1.shape[0]
+
+    stage1_config = dict(config["stage1"] if "stage1" in config else config)
+    stage2_config = dict(
+        down_config["stage2"] if "stage2" in down_config else down_config
+    )
+    #  and envs.MACA_VLLM_ENABLE_MCTLASS_FUSED_MOE
+    if use_int4_w4a8:
+        assert enable_mctlass_fused_moe_python_api, (
+            "int4_w4a8 only support enable_mctlass_fused_moe_python_api now"
+        )
+        K = w2.shape[1]
+        w1_view = w1.view(dtype=torch.quint4x2)
+        qcurr_hidden_states, _ = per_token_quant_int8(hidden_states)
+        kernel_m = gemm.get_kernel_m(
+            qcurr_hidden_states,
+            w1_view,
+            intermediate_cache1,
+            w1_view.size(0),
+            qcurr_hidden_states.size(0),
+            N,
+            K,
+            topk_ids.shape[1],
+            mul_weight=False,
+        )
+
+        assert kernel_m > 0, (
+            "cutlass_fused_moe_w4a8 BLOCK_SIZE_M must greater than zero."
+        )
+        # override kernel_m to config["BLOCK_SIZE_M"]
+        stage1_config["BLOCK_SIZE_M"] = kernel_m
+        stage2_config["BLOCK_SIZE_M"] = kernel_m
+
+    elif (
+        use_int8_w8a8
+        and enable_mctlass_fused_moe
+        and enable_mctlass_fused_moe_python_api
+        and hidden_states.dtype == torch.bfloat16
+    ):
+        # call mctlass gemm_kernel_mnk to calculate kernel_m
+        kernel_m = gemm.get_kernel_m(
+            hidden_states.view(torch.int8),
+            w1,
+            intermediate_cache1,
+            w1.shape[0],
+            hidden_states.shape[0],
+            w1.shape[1],
+            hidden_states.shape[1],
+            topk_ids.shape[1],
+        )
+        assert kernel_m > 0, "cutlass_moe_w8a8 BLOCK_SIZE_M must greater than zero."
+        # override kernel_m to config["BLOCK_SIZE_M"]
+        stage1_config["BLOCK_SIZE_M"] = kernel_m
+        stage2_config["BLOCK_SIZE_M"] = kernel_m
+
+    elif (
+        enable_mctlass_fused_moe_python_api
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and b1 is None
+        and b2 is None
+        and (
+            is_fp4_experts
+            or (
+                envs.ENABLE_MACA_SGLANG_FUSED_MOE_MCTLASS_W4A16.get()
+                and use_int4_w4a16
+                and w1_zp is None
+                and w2_zp is None
+                and block_shape is not None
+                and block_shape[0] == 0
+                and block_shape[1] == 32
+            )
+        )
+    ):
+        kernel_m = gemm.get_kernel_m(
+            hidden_states,
+            w1.view(dtype=torch.quint4x2),
+            intermediate_cache1,
+            E,
+            num_tokens,
+            N,
+            hidden_states.shape[1],
+            topk,
+            is_blockwise=True,
+            group_size=32,
+            mul_weight=apply_router_weight_on_input,
+            is_scale_ue8m0=is_fp4_experts,
+            is_b_e2m1fp4x2=is_fp4_experts,
+        )
+        assert kernel_m > 0, "FusedMoeGEMM.get_kernel_m must return a positive tile"
+        stage1_config["BLOCK_SIZE_M"] = kernel_m
+        stage2_config["BLOCK_SIZE_M"] = kernel_m
+
+    elif (
+        use_fp8_w8a8
+        and enable_mctlass_fused_moe_python_api
+        and block_shape is not None
+        and block_shape[0] == block_shape[1]
+    ):
+        hidden_states_fp8 = torch.empty_strided(
+            hidden_states.shape,
+            hidden_states.stride(),
+            dtype=torch.float8_e4m3fn,
+            device=hidden_states.device,
+        )
+        kernel_m_kwargs = {"use_fp8": True}
+        if block_shape is not None:
+            kernel_m_kwargs.update(
+                is_blockwise=True,
+                group_size=block_shape[0],
+            )
+        kernel_m = gemm.get_kernel_m(
+            hidden_states_fp8,
+            w1,
+            intermediate_cache1,
+            w1.shape[0],
+            hidden_states_fp8.shape[0],
+            w1.shape[1],
+            hidden_states_fp8.shape[1],
+            topk_ids.shape[1],
+            **kernel_m_kwargs,
+        )
+        assert kernel_m > 0, (
+            "fp8_w8a8 FusedMoeGEMM.get_kernel_m kernel_m must greater than zero."
+        )
+        stage1_config["BLOCK_SIZE_M"] = kernel_m
+        stage2_config["BLOCK_SIZE_M"] = kernel_m
+        del hidden_states_fp8
+
+    elif (
+        enable_mctlass_fused_moe_python_api
+        and hidden_states.dtype == torch.bfloat16
+        and not any(
+            (
+                use_fp8_w8a8,
+                use_int8_w8a8,
+                use_int8_w8a16,
+                use_int4_w4a16,
+                is_fp4_experts,
+            )
+        )
+        and b1 is None
+        and b2 is None
+        and not fuse_swiglu_interleaved
+    ):
+        kernel_m = gemm.get_kernel_m(
+            hidden_states,
+            w1,
+            intermediate_cache1,
+            w1.shape[0],
+            hidden_states.shape[0],
+            w1.shape[1],
+            hidden_states.shape[1],
+            topk_ids.shape[1],
+        )
+        assert kernel_m > 0, (
+            "cutlass_fused_moe_bf16 BLOCK_SIZE_M must greater than zero."
+        )
+        stage1_config["BLOCK_SIZE_M"] = kernel_m
+        stage2_config["BLOCK_SIZE_M"] = kernel_m
+
+    # A mctlass tile override changes the row blocking; re-align. Without an
+    # override the caller-provided alignment (same BLOCK_SIZE_M) is correct.
+    if (
+        stage1_config["BLOCK_SIZE_M"]
+        != (config["stage1"] if "stage1" in config else config)["BLOCK_SIZE_M"]
+    ):
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            topk_ids, stage1_config["BLOCK_SIZE_M"], E
         )
 
     invoke_fused_moe_kernel(
