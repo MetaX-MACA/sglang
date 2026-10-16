@@ -67,7 +67,6 @@ class _FakeNonCudaArch:
 def _clear_gate_caches():
     indexer.is_sm100.cache_clear()
     indexer.is_sm100_or_newer.cache_clear()
-    indexer._use_deep_gemm_prefill.cache_clear()
     indexer._use_sm90_prefill_scores.cache_clear()
     indexer.has_dense_fp4_indexer.cache_clear()
     index_logits.index_logits_dtype.cache_clear()
@@ -83,6 +82,7 @@ class TestV41IndexerArchGates(CustomTestCase):
     def _route(self, arch, *, deep_gemm_present=True):
         """Patch the arch (and deep_gemm presence) and reset the gate caches."""
         stack = ExitStack()
+        stack.enter_context(mock.patch.object(indexer, "is_maca", return_value=False))
         stack.enter_context(
             mock.patch.object(indexer, "current_arch", return_value=arch)
         )

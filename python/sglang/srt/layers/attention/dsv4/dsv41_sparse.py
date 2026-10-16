@@ -22,6 +22,7 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import (
 )
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
 from sglang.srt.utils import is_gfx95_supported
@@ -252,16 +253,29 @@ class DeepseekV41Indexer(nn.Module):
             self.n_heads, config.hidden_size
         )
         if self.owns_k:
-            self.wk = nn.Linear(
-                head_dim, self.index_head_dim, bias=False, dtype=torch.bfloat16
+            # Native FP8 checkpoints keep wk in BF16; W8A8 checkpoints quantize it.
+            wk_quant_config = quant_config
+            if quant_config is not None and quant_config.get_name() == "fp8":
+                wk_quant_config = None
+            self.wk = ReplicatedLinear(
+                head_dim,
+                self.index_head_dim,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=wk_quant_config,
+                prefix=add_prefix("wk", prefix),
             )
             self.k_norm = RMSNorm(self.index_head_dim, config.rms_norm_eps)
             self.wk_small_max_m = _tiny_gemm_max_m(self.index_head_dim, head_dim)
 
     def forward_wk(self, latent: torch.Tensor) -> torch.Tensor:
-        if 0 < latent.shape[0] <= self.wk_small_max_m:
+        if (
+            isinstance(self.wk.quant_method, UnquantizedLinearMethod)
+            and 0 < latent.shape[0] <= self.wk_small_max_m
+        ):
             return tiny_gemm_bf16(latent, self.wk.weight)
-        return self.wk(latent)
+        output, _ = self.wk(latent)
+        return output
 
     def index_keys(self, latent: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
         """Pre-RoPE latents [n, D] -> fp4-rounded index keys [n, index_head_dim]."""

@@ -5,6 +5,7 @@ DeepGEMM sparse table (``sparse_table``) or dense block ids (``dense_blocks``)."
 from __future__ import annotations
 
 import functools
+import logging
 from typing import TYPE_CHECKING, Tuple
 
 import torch
@@ -17,6 +18,8 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     index_weights_dtype,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
+from sglang.srt.utils.device import is_maca
 
 from .full_topk import FullTopKIndexer
 from .types import (
@@ -28,6 +31,8 @@ from .types import (
     PrefillInputs,
     RowShard,
 )
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -77,9 +82,21 @@ def has_dense_fp4_indexer() -> bool:
     return hasattr(deep_gemm, "fp8_fp4_mqa_logits")
 
 
-@functools.cache
 def _use_deep_gemm_prefill() -> bool:
-    return is_sm100_or_newer() and has_dense_fp4_indexer()
+    from sglang.srt.runtime_context import get_parallel
+
+    # The ratio-1/2 pools supply packed FP4 keys, independently of the C4 cache.
+    return (
+        (
+            is_sm100_or_newer()
+            or (is_maca() and envs.SGLANG_DSV41_FORCE_DEEPGEMM_INDEXER.get())
+        )
+        and has_dense_fp4_indexer()
+        and (
+            not envs.SGLANG_DSV41_TORCH_PREFILL_INDEXER.get()
+            or get_parallel().attn_cp_size > 1
+        )
+    )
 
 
 @functools.cache
@@ -146,13 +163,17 @@ def make_candidate_indexer(
     # paged sparse mqa-logits, whose kernels assert arch == 10, so widening
     # this gate would only turn the dense-blocks fallback into a startup
     # RuntimeError on SM120 (see #49173).
-    if not is_sm100() or candidate_topk_blocks <= 0:
+    if (not is_sm100() and not is_maca()) or candidate_topk_blocks <= 0:
         return dense_blocks, dense_blocks
 
     from sglang.srt.layers.deep_gemm_wrapper.configurer import (
         DEEPGEMM_PAGED_SPARSE_MQA_LOGITS,
     )
 
+    if is_maca() and (
+        dsv4_index_cache_kind().is_int8 or not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS
+    ):
+        return dense_blocks, dense_blocks
     if not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
         raise RuntimeError(
             "the candidate indexer needs DeepGEMM's paged sparse MQA logits "
@@ -169,5 +190,7 @@ def make_candidate_indexer(
     # A CP rank's rows are an interleaved subset of the batch, and without the dense
     # fp4 indexer prefill scores on torch: both keep the sparse table on decode only.
     if not use_deep_gemm_prefill or get_parallel().attn_cp_size > 1:
+        logger.info(f"candidate indexer: prefill=dense_blocks decode=sparse_table")
         return dense_blocks, sparse_table
+    logger.info(f"candidate indexer: prefill=sparse_table decode=sparse_table")
     return sparse_table, sparse_table
