@@ -22,6 +22,7 @@ from sglang.kernels.ops.attention.dsv4 import (
     fused_norm_rope_inplace,
     fused_store_cache,
 )
+from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
 from sglang.kernels.ops.attention.dsv4.kv_layout import (
     KVLayout,
     is_valid_kv_layout_pair,
@@ -1962,6 +1963,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             for ratio, config in configs.items()
             if config.indexer_size is not None
         }
+        
+        index_k_fp4 = dsv4_index_cache_kind().is_fp4
         for ratio, sources in low_ratio_sources.items():
             # Reserved FULL page 0 pushes real slots past full_size, and one index
             # padding page is too small to cover that gap.
@@ -1975,7 +1978,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 enable_memory_saver,
                 # The c1/c2 writers and scorers require the packed FP4 layout,
                 # independently of the main KV and c4 index-cache dtypes.
-                force_fp4=True,
+                force_fp4=index_k_fp4,
                 # only the candidate consumers (ratio 1) score a subset of blocks
                 index_k_page8=ratio == 1 and index_k_page8,
             )

@@ -20,6 +20,7 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import (
     fake_quant_compressed_kv,
     fake_quant_fp4,
 )
+from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -217,6 +218,11 @@ class DeepseekV41Indexer(nn.Module):
         prefix: str,
     ):
         super().__init__()
+        if dsv4_index_cache_kind().is_fp8:
+            raise ValueError(
+                "the DeepSeek-V4.1 ratio-1/2 indexer stores fp4 or int8 slots; "
+                "an fp8 index cache belongs to the c4 indexer"
+            )
         self.n_heads = config.index_n_heads
         self.n_local_heads = self.n_heads
         self.index_head_dim = config.index_head_dim
