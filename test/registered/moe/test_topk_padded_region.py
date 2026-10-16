@@ -96,11 +96,13 @@ class TestTopkPaddedRegion(CustomTestCase):
             (37, 9, torch.float32, 0.0, _zero_topk_weights_padded_region),
             (256, 8, torch.float32, 0.0, _zero_topk_weights_padded_region),
             (1, 9, torch.float32, 0.0, _zero_topk_weights_padded_region),
+            (0, 8, torch.float32, 0.0, _zero_topk_weights_padded_region),
+            (0, 8, torch.int32, -1, _mask_topk_ids_padded_region),
             (37, 9, torch.int32, -1, _mask_topk_ids_padded_region),
             (512, 16, torch.int32, -1, _mask_topk_ids_padded_region),
         ]
         for n, k, dtype, fill, helper in configs:
-            for n_valid in (0, 1, 5, n - 1, n):
+            for n_valid in (0,) if n == 0 else (0, 1, 5, n - 1, n):
                 with self.subTest(n=n, k=k, dtype=dtype, n_valid=n_valid):
                     if dtype.is_floating_point:
                         x = torch.rand((n, k), device=self.DEVICE, dtype=dtype) + 0.5

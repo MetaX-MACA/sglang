@@ -81,6 +81,9 @@ def _jit_silu_mul_quant_varlen_module(
 
 
 def mask_topk_ids(topk_ids: torch.Tensor, num_token_non_padded: torch.Tensor):
+    # Idle DP ranks have no rows; launching the mask would use a zero-size grid.
+    if topk_ids.numel() == 0:
+        return
     return _jit_mask_topk_module().run(topk_ids, num_token_non_padded)
 
 

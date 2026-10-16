@@ -971,20 +971,6 @@ def eagle_sample(
                 target_predict=target_predict,
             )
 
-        if _is_hip:
-            # On ROCm, the per-rank draft tokens can differ, so ranks accept a
-            # different number of drafts, desynchronize the committed seq_lens, and
-            # deadlock the next TP collective. Broadcast from rank 0 to ensure
-            # consistency, the same way the sampling branch below does.
-            tp_group = (
-                get_parallel().attn_tp_group
-                if is_dp_attention_enabled()
-                else get_parallel().tp_group
-            )
-            if tp_group.world_size > 1:
-                tp_group.broadcast(predict, src=0)
-                tp_group.broadcast(accept_index, src=0)
-                tp_group.broadcast(num_correct_drafts, src=0)
     elif vocab_shard is not None:
         # temperature-only rows: a Gumbel-max target sample per row, then the greedy
         # check against it (exact for a topk-1 chain, whose drafts are deterministic)
@@ -1050,18 +1036,6 @@ def eagle_sample(
                 target_predict=target_predict,
             )
 
-        tp_group = (
-            get_parallel().attn_tp_group
-            if is_dp_attention_enabled()
-            else get_parallel().tp_group
-        )
-        if tp_group.world_size > 1:
-            if verify_out is not None:
-                tp_group.broadcast(verify_out, src=0)
-            else:
-                tp_group.broadcast(predict, src=0)
-                tp_group.broadcast(accept_index, src=0)
-                tp_group.broadcast(num_correct_drafts, src=0)
     else:
         if use_rejection_sampling:
             sampling_fn = chain_speculative_sampling_triton
@@ -1131,22 +1105,27 @@ def eagle_sample(
             coins_for_final_sampling,
         )
 
-        # Sync sampling results across TP ranks: different GPUs may
-        # produce slightly different target_probs due to floating-point
-        # non-determinism in softmax/top_k/top_p, causing different
-        # sampled tokens. Broadcast from rank 0 to ensure consistency.
-        tp_group = (
-            get_parallel().attn_tp_group
-            if is_dp_attention_enabled()
-            else get_parallel().tp_group
-        )
-        if tp_group.world_size > 1:
-            if verify_out is not None:
-                tp_group.broadcast(verify_out, src=0)
-            else:
-                tp_group.broadcast(predict, src=0)
+    # Sync verification results across TP ranks, including greedy acceptance:
+    # per-rank floating-point differences can otherwise diverge the next step.
+    tp_group = (
+        get_parallel().attn_tp_group
+        if is_dp_attention_enabled()
+        else get_parallel().tp_group
+    )
+    if tp_group.world_size > 1:
+        if verify_out is not None:
+            tp_group.broadcast(verify_out, src=0)
+            if accept_lens is not None and SIMULATE_ACC_LEN > 0:
+                # Fused simulated acceptance returns an index buffer outside
+                # verify_out; its other outputs are still packed views.
                 tp_group.broadcast(accept_index, src=0)
-                tp_group.broadcast(num_correct_drafts, src=0)
+        else:
+            tp_group.broadcast(predict, src=0)
+            tp_group.broadcast(accept_index, src=0)
+            tp_group.broadcast(num_correct_drafts, src=0)
+        if accept_lens is not None:
+            # The fused greedy kernel produced this before the broadcast.
+            accept_lens = num_correct_drafts + 1
 
     if SIMULATE_ACC_LEN > 0 and accept_lens is None:
         # Do simulation. The helper builds (and returns) a replacement

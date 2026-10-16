@@ -3726,6 +3726,8 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
     def _run_boundary_attention(
         self, hidden_states, positions, forward_batch, quantized
     ):
+        if forward_batch.forward_mode.is_idle():
+            return hidden_states
         return self.self_attn(
             x=hidden_states,
             positions=positions,
