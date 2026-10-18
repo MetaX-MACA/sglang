@@ -61,9 +61,9 @@ def run_encoder_swa_replay(worker, batch):
         hasher = runner.model.model.engram_hasher
         if hasher is not None:
             n = hasher.max_ngram_size - 1
-            ids = list(req.full_untruncated_fill_ids[max(0, start - n) : start])
+            ids = req.full_untruncated_fill_ids[max(0, start - n) : start]
             replay.engram_history = torch.tensor(
-                [[0] * (n - len(ids)) + ids],
+                [hasher.history_row(ids)],
                 dtype=torch.int32,
                 device=runner.device,
             )
