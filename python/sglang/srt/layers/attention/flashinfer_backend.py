@@ -15,9 +15,10 @@ Each backend supports two operators: extend (i.e. prefill with cached prefix) an
 """
 
 import logging
+import re
 from dataclasses import dataclass
 from enum import Enum, auto
-from functools import partial
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Union
 
 import torch
@@ -207,6 +208,19 @@ def _verify_plan_uniform_q_len(spec_info) -> Optional[int]:
     return int(spec_info.num_tokens_per_req)
 
 
+@lru_cache(maxsize=1)
+def _plan_supports_uniform_q_len() -> bool:
+    """Check the public Python signature independently of the JIT plan ABI."""
+    import inspect
+
+    from flashinfer import BatchPrefillWithPagedKVCacheWrapper
+
+    return (
+        "uniform_q_len"
+        in inspect.signature(BatchPrefillWithPagedKVCacheWrapper.plan).parameters
+    )
+
+
 def fast_prefill_plan(
     self,
     qo_indptr: torch.Tensor,
@@ -350,7 +364,22 @@ def fast_prefill_plan(
         uniform_q_len,
         False,  # fixed_uniform_q_len
     ]
-    self._plan_info = self._cached_module.plan(*args)
+    plan = self._cached_module.plan
+    argc = getattr(self, "_jit_plan_argc", len(args))
+    try:
+        self._plan_info = plan(*args[:argc])
+    except TypeError as exc:
+        # TVM checks the positional count before entering the operator. Retry
+        # only that error, trimming the optional tail to the reported ABI.
+        msg = str(exc)
+        match = re.search(r"Expected (\d+) but got (\d+) arguments$", msg)
+        if not msg.startswith("Mismatched number of arguments") or match is None:
+            raise
+        expected, received = map(int, match.groups())
+        if received != argc or not len(args) - 2 <= expected < argc:
+            raise
+        self._plan_info = plan(*args[:expected])
+        self._jit_plan_argc = expected
 
 
 class FlashInferAttnBackend(AttentionBackend):
@@ -466,6 +495,10 @@ class FlashInferAttnBackend(AttentionBackend):
             or "Qwen3VLForConditionalGeneration"
             in model_runner.model_config.hf_config.architectures
             or "Qwen3VLMoeForConditionalGeneration"
+            in model_runner.model_config.hf_config.architectures
+            or "Qwen3_5MoeForConditionalGeneration"
+            in model_runner.model_config.hf_config.architectures
+            or "Qwen3_5ForConditionalGeneration"
             in model_runner.model_config.hf_config.architectures
         ):
             envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.set(512 * 1024 * 1024)
@@ -2602,7 +2635,7 @@ class FlashInferIndicesUpdaterPrefill:
         # A captured kernel keeps the tile size FlashInfer picked from this hint,
         # so every replay must pass the same hint, including fast_prefill_plan.
         uniform_q_len = _verify_plan_uniform_q_len(spec_info)
-        if uniform_q_len is not None:
+        if uniform_q_len is not None and _plan_supports_uniform_q_len():
             paged_plan_kwargs["uniform_q_len"] = uniform_q_len
 
         wrapper_paged.begin_forward(
