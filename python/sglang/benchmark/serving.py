@@ -1058,6 +1058,7 @@ class BenchmarkMetrics:
     mean_ttft_ms: float
     median_ttft_ms: float
     std_ttft_ms: float
+    p50_ttft_ms: float
     p90_ttft_ms: float
     p95_ttft_ms: float
     p99_ttft_ms: float
@@ -1266,6 +1267,7 @@ def calculate_metrics(
                 print("tip: install termplotlib and gnuplot to plot the metrics")
 
     itls = retokenized_itls if use_retokenized_itl else itls
+    median_ttft_ms = np.median(ttfts or 0) * 1000
     metrics = BenchmarkMetrics(
         completed=completed,
         total_input=total_input,
@@ -1282,8 +1284,9 @@ def calculate_metrics(
         / dur_s,
         mean_ttft_ms=np.mean(ttfts or 0)
         * 1000,  # ttfts is empty if streaming is not supported by backend
-        median_ttft_ms=np.median(ttfts or 0) * 1000,
+        median_ttft_ms=median_ttft_ms,
         std_ttft_ms=np.std(ttfts or 0) * 1000,
+        p50_ttft_ms=median_ttft_ms,
         p90_ttft_ms=np.percentile(ttfts or 0, 90) * 1000,
         p95_ttft_ms=np.percentile(ttfts or 0, 95) * 1000,
         p99_ttft_ms=np.percentile(ttfts or 0, 99) * 1000,
@@ -1779,6 +1782,7 @@ async def benchmark(
         print("{s:{c}^{n}}".format(s="Time to First Token", n=50, c="-"))
         print("{:<40} {:<10.2f}".format("Mean TTFT (ms):", metrics.mean_ttft_ms))
         print("{:<40} {:<10.2f}".format("Median TTFT (ms):", metrics.median_ttft_ms))
+        print("{:<40} {:<10.2f}".format("P50 TTFT (ms):", metrics.p50_ttft_ms))
         print("{:<40} {:<10.2f}".format("P90 TTFT (ms):", metrics.p90_ttft_ms))
         print("{:<40} {:<10.2f}".format("P95 TTFT (ms):", metrics.p95_ttft_ms))
         print("{:<40} {:<10.2f}".format("P99 TTFT (ms):", metrics.p99_ttft_ms))
@@ -1895,6 +1899,7 @@ async def benchmark(
             "mean_ttft_ms": metrics.mean_ttft_ms,
             "median_ttft_ms": metrics.median_ttft_ms,
             "std_ttft_ms": metrics.std_ttft_ms,
+            "p50_ttft_ms": metrics.p50_ttft_ms,
             "p90_ttft_ms": metrics.p90_ttft_ms,
             "p95_ttft_ms": metrics.p95_ttft_ms,
             "p99_ttft_ms": metrics.p99_ttft_ms,
