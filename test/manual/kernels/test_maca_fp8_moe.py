@@ -14,7 +14,7 @@ from sglang.kernels.ops.moe import fused_moe_triton_kernels as kernels
 from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
     moe_align_block_size,
 )
-from sglang.srt.utils.common import is_maca
+from sglang.srt.utils.device import is_maca
 from sglang.test.test_utils import CustomTestCase
 
 

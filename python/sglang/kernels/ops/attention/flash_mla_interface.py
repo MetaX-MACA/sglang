@@ -14,8 +14,14 @@ from typing import Optional, Tuple, Union
 
 import flash_mla
 import torch
-from flash_mla import fused_norm_rope_attn_rope_cast as _mega
 from flash_mla.flash_mla_interface import FlashMLASchedMeta
+
+from sglang.srt.utils.device import is_maca
+
+_is_maca = is_maca()
+_mega = None
+if not _is_maca:
+    from flash_mla import fused_norm_rope_attn_rope_cast as _mega
 
 # 512 fp8 values + 4 fp32 scales; the V4.1 formats have the same size, which is
 # why the tensor-metadata API (it predates V4.1) reads such a cache as V3.2.
@@ -59,6 +65,22 @@ def get_mla_metadata(
 ) -> Tuple[Union[torch.Tensor, FlashMLASchedMeta], Optional[torch.Tensor]]:
     """Without ``cache_seqlens``, an empty ``FlashMLASchedMeta`` that the first
     decode call fills; with it, the legacy split-KV schedule as tensors."""
+    if _is_maca:
+        if is_fp8_kvcache and topk is None and cache_seqlens is not None:
+            assert num_q_tokens_per_head_k is not None
+            assert num_heads_k is not None
+            return flash_mla.get_mla_metadata_dense_fp8(
+                cache_seqlens, num_q_tokens_per_head_k, num_heads_k
+            )
+        return flash_mla.get_mla_metadata(
+            cache_seqlens,
+            num_q_tokens_per_head_k,
+            num_heads_k,
+            num_heads_q=num_heads_q,
+            is_fp8_kvcache=is_fp8_kvcache,
+            topk=topk,
+        )
+
     if cache_seqlens is None:
         return flash_mla.get_mla_metadata()[0], None
     assert num_q_tokens_per_head_k is not None
@@ -107,6 +129,40 @@ def flash_mla_with_kvcache(
     extra = {"heads_per_group": heads_per_group} if heads_per_group else {}
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
+    if _is_maca:
+        if kv_format is not None:
+            raise NotImplementedError(
+                "The MACA flash_mla API does not accept an explicit kv_format"
+            )
+        kwargs = dict(
+            q=q,
+            k_cache=k_cache,
+            block_table=block_table,
+            cache_seqlens=cache_seqlens,
+            head_dim_v=head_dim_v,
+            tile_scheduler_metadata=tile_scheduler_metadata,
+            num_splits=num_splits,
+            softmax_scale=softmax_scale,
+            causal=causal,
+        )
+        if indices is None and q.element_size() == 1:
+            assert (descale_q is None) == (descale_k is None), (
+                "descale_q and descale_k should be both None or both not None"
+            )
+            return flash_mla.flash_mla_with_kvcache_fp8(
+                **kwargs, descale_q=descale_q, descale_k=descale_k
+            )
+        return flash_mla.flash_mla_with_kvcache(
+            **kwargs,
+            is_fp8_kvcache=is_fp8_kvcache,
+            indices=indices,
+            attn_sink=attn_sink,
+            extra_k_cache=extra_k_cache,
+            extra_indices_in_kvcache=extra_indices_in_kvcache,
+            topk_length=topk_length,
+            extra_topk_length=extra_topk_length,
+        )
+
     if isinstance(tile_scheduler_metadata, FlashMLASchedMeta):
         assert num_splits is None, "num_splits must be None with FlashMLASchedMeta"
         sched_meta = tile_scheduler_metadata
@@ -171,6 +227,16 @@ def flash_mla_sparse_fwd(
     """Sparse prefill over a bf16 ``kv``: (output, max_logits, lse). The legacy
     kernel's statistics are base 2, as sgl-kernel returned them; the current
     kernel's are natural-log."""
+    if _is_maca:
+        return flash_mla.flash_mla_sparse_fwd(
+            q=q,
+            kv=kv,
+            indices=indices,
+            sm_scale=sm_scale,
+            d_v=d_v,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+        )
     return flash_mla.flash_mla_sparse_fwd(
         q,
         kv,
@@ -199,6 +265,10 @@ def flash_mla_mega_prefill(
     use_legacy: bool = True,
 ) -> Tuple[torch.Tensor, ...]:
     """MegaAttention prefill over a bf16 ``kv``: (out_fp8, out_sf, max_logits, lse)."""
+    if _mega is None:
+        raise NotImplementedError(
+            "The MACA FlashMLA package does not provide MegaAttention"
+        )
     return _mega.prefill(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
@@ -234,6 +304,10 @@ def flash_mla_mega_decode(
     use_legacy: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
+    if _mega is None:
+        raise NotImplementedError(
+            "The MACA FlashMLA package does not provide MegaAttention"
+        )
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
