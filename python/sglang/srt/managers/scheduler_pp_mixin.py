@@ -1076,6 +1076,12 @@ class SchedulerPPMixin:
                 "Consider adding msg_type='proxy' or 'output' to avoid recv conflicts."
             )
         tensor_dict["__msg_type__"] = msg_type
+        # Keep proxy tensors rank-local when scattered attention is configured.
+        all_gather_group = (
+            None
+            if msg_type == "proxy" and get_parallel().enable_attn_tp_input_scattered
+            else self.attn_tp_group
+        )
         p2p_work = []
         with self.pp_comm_stream_ctx:
             if ready_event is not None:
@@ -1083,16 +1089,17 @@ class SchedulerPPMixin:
             p2p_work.extend(
                 self.pp_group.send_tensor_dict(
                     tensor_dict=tensor_dict,
-                    # Send last-stage outputs in full to stage 0 to avoid an
-                    # AllGather on the model group during graph replay.
-                    # The forward direction stays sharded for proxy messages.
+                    # Keep proxy tensors rank-local when scattered attention
+                    # is configured (all_gather_group above); on NPU 2-stage
+                    # also send last-stage outputs in full to stage 0 to avoid
+                    # an AllGather on the model group during graph replay.
                     all_gather_group=(
                         None
                         if _is_npu
                         and get_parallel().pp_size == 2
                         and self.pp_group.is_last_rank
                         and msg_type == "output"
-                        else self.attn_tp_group
+                        else all_gather_group
                     ),
                     async_send=async_send,
                 )
@@ -1130,7 +1137,12 @@ class SchedulerPPMixin:
         while True:
             with self.pp_comm_stream_ctx:
                 tensor_dict = self.pp_group.recv_tensor_dict(
-                    all_gather_group=all_gather_group
+                    all_gather_group=all_gather_group,
+                    all_gather_group_by_msg_type=(
+                        {"proxy": None}
+                        if get_parallel().enable_attn_tp_input_scattered
+                        else None
+                    ),
                 )
                 recv_event = self._pp_record_comm_event()
             received_kind = tensor_dict.get("__msg_type__", "default")
