@@ -4,7 +4,16 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.numerics import mul_rn_f32, round_bf16_to_fp32
+from sglang.kernels.numerics import round_bf16_to_fp32
+from sglang.kernels.ops.diffusion.common.platform import is_maca
+
+if is_maca():
+    # MACA cannot compile inline PTX. Keep FP32 multiplication separate from add.
+    from triton.language.extra.cuda import libdevice
+
+    mul_rn_f32 = libdevice.mul_rn
+else:
+    from sglang.kernels.numerics import mul_rn_f32
 
 # Column tiles per row. One program per whole row padded to a power of two
 # masked off 37.5% of MiniMax-H3's 5376-wide rows; 2048-wide tiles run both
