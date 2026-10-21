@@ -464,26 +464,40 @@ class EagerRunner(BaseRunner):
         if getattr(model, "capture_aux_hidden_states", False):
             hidden_states, aux_hidden_states = hidden_states
 
+        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+
+        tail = None
+        if (
+            isinstance(model, DeepseekV4ForCausalLM)
+            and model.model.late_layer_start is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            # Compact CP tails need their own ownership map even without DSpark
+            # auxiliary capture (for example, ordinary target-only replay).
+            tail = self.model_runner.attn_backend.tail_forward_metadata.late_layer_tail
+
         stream = torch.cuda.current_stream()
-        tail = (
-            _cp_late_layer_tail(model, forward_batch)
-            if aux_hidden_states is not None
-            else None
-        )
+        full_cp_metadata = forward_batch.attn_cp_metadata
         if tail is not None:
             forward_batch.attn_cp_metadata = tail.cp_metadata
-        hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
-        # DSpark aux tensors ride the same CP token split; gather them the same way.
-        if aux_hidden_states is not None:
-            if isinstance(aux_hidden_states, torch.Tensor):
-                aux_hidden_states = cp_gather_after_forward(
-                    aux_hidden_states, forward_batch, stream
-                )
-            else:
-                aux_hidden_states = [
-                    cp_gather_after_forward(aux, forward_batch, stream)
-                    for aux in aux_hidden_states
-                ]
+        try:
+            hidden_states = cp_gather_after_forward(
+                hidden_states, forward_batch, stream
+            )
+            # DSpark aux tensors ride the same CP token split; gather them the same way.
+            if aux_hidden_states is not None:
+                if isinstance(aux_hidden_states, torch.Tensor):
+                    aux_hidden_states = cp_gather_after_forward(
+                        aux_hidden_states, forward_batch, stream
+                    )
+                else:
+                    aux_hidden_states = [
+                        cp_gather_after_forward(aux, forward_batch, stream)
+                        for aux in aux_hidden_states
+                    ]
+        finally:
+            forward_batch.attn_cp_metadata = full_cp_metadata
+
         logits_kwargs = {}
         # DSV4 returns (hidden_states, hidden_states_before_norm) from its model body.
         if isinstance(hidden_states, tuple):
@@ -492,19 +506,30 @@ class EagerRunner(BaseRunner):
             # DSpark aux capture is on, else it overrides the packed aux.
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
-        input_ids = forward_batch.input_ids
+        logits_input_ids = forward_batch.input_ids
         logits_metadata = forward_batch
         if tail is not None:
-            # Mirrors the implementation in DeepseekV4Model::forward()
             from sglang.srt.layers.logits_processor import LogitsMetadata
 
-            input_ids = input_ids[tail.cp_extend_indices]
+            logits_input_ids = forward_batch.input_ids[tail.output_token_indices]
             logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
             logits_metadata.extend_seq_lens = tail.extend_seq_lens
             logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
-            logits_metadata.extend_logprob_start_lens_cpu = tail.extend_seq_lens_cpu
-        output = text_model.logits_processor(
-            input_ids,
+            logits_metadata.extend_logprob_start_lens_cpu = (
+                # Prompt-logprob readers keep their whole folded extend and
+                # its original start, matching the non-CP model wrapper.
+                [
+                    min(start, length)
+                    for start, length in zip(
+                        forward_batch.extend_logprob_start_lens_cpu,
+                        tail.extend_seq_lens_cpu,
+                    )
+                ]
+                if forward_batch.return_logprob
+                else tail.extend_seq_lens_cpu
+            )
+        output = model.logits_processor(
+            logits_input_ids,
             hidden_states,
             text_model.lm_head,
             logits_metadata,

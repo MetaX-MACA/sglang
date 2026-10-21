@@ -85,6 +85,7 @@ from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
+    cp_interleave_input_ids,
     cp_materialize_global_token_order,
     is_cp_active,
 )
@@ -4308,6 +4309,7 @@ class DeepseekV4Model(nn.Module):
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
+        local_input_ids = input_ids
         if self.engram_hasher is not None:
             if cp_extend:
                 # N-gram hashing needs each token's predecessors, so hash the
@@ -4511,16 +4513,23 @@ class DeepseekV4Model(nn.Module):
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
                 input_ids = tail.rows(input_ids)
-                if not (
-                    get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none()
-                ):
-                    # CP gathers the MoE input across ranks, so its per-token ids
-                    # cannot be selected with this rank's local tail indices.
-                    input_ids_global = (
-                        tail.global_rows(forward_batch.input_ids)
-                        if tail.cp_metadata is not None
-                        else tail.rows(input_ids_global)
-                    )
+                if tail.global_token_indices is not None:
+                    local_input_ids = tail.rows(local_input_ids)
+                    tail_input_ids = forward_batch.input_ids[tail.output_token_indices]
+                    input_ids = cp_interleave_input_ids(tail_input_ids, forward_batch)
+                    input_ids_global = input_ids
+                else:
+                    if not (
+                        get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none()
+                    ):
+                        # CP gathers the MoE input across ranks, so its per-token ids
+                        # cannot be selected with this rank's local tail indices.
+                        input_ids_global = (
+                            tail.global_rows(forward_batch.input_ids)
+                            if tail.cp_metadata is not None
+                            else tail.rows(input_ids_global)
+                        )
+                    local_input_ids = input_ids
                 positions = tail.positions
                 if hash_ids is not None:
                     hash_ids = tail.rows(hash_ids)
@@ -5006,7 +5015,7 @@ class DeepseekV4Model(nn.Module):
             tail, forward_batch
         )
         num_tokens = input_ids.shape[0]
-        if tail is not None and (not capture_dspark or cuda_cp_tail):
+        if tail is not None and (not capture_dspark or cuda_cp_tail) and tail.global_token_indices is None:
             # The logits processor indexes rows by the full extend layout.
             hidden_states = _scatter_tail_rows(
                 tail=tail,
@@ -5369,6 +5378,20 @@ class DeepseekV4ForCausalLM(
 
         return input_ids, input_embeds
 
+    def get_cp_output_tail(
+        self, forward_batch: ForwardBatch
+    ) -> Optional[LateLayerTail]:
+        """Return the compact output ownership used by the CP runner."""
+        if (
+            self.model.hc_pre_from_prev_sublayer
+            and self.model.late_layer_start is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            tail = get_attn_backend().tail_forward_metadata.late_layer_tail
+            if tail.global_token_indices is not None:
+                return tail
+        return None
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -5566,7 +5589,7 @@ class DeepseekV4ForCausalLM(
             ),
         )
         if tail is not None:
-            output.hidden_states_token_indices = token_indices
+            output.hidden_states_token_indices = tail.token_indices
         output.skip_dspark_prefill_injection = skip_dspark
         return output
 

@@ -1467,8 +1467,26 @@ class LateLayerTail(msgspec.Struct, frozen=True):
     real_rows_count: Optional[int] = None
     # prefill CP: the tail rows indexed into the FULL extend, and the row count of
     # the CP all-gather the late layers' MoE runs on (one max_local chunk per rank).
-    cp_extend_indices: Optional[torch.Tensor] = None
     cp_packed_rows: int = 0
+    cp_extend_indices: Optional[torch.Tensor] = None
+    # Prefill CUDA graph: token_indices/positions are persistent buffers of a fixed
+    # capacity (real rows first, padding after); scatter_indices maps every row back
+    # into the extend, padding rows to a dummy row past the end.
+    scatter_indices: Optional[torch.Tensor] = None
+    real_rows_count: Optional[int] = None
+    global_token_indices: Optional[torch.Tensor] = None
+
+    @property
+    def output_token_indices(self) -> torch.Tensor:
+        return (
+            self.global_token_indices
+            if self.global_token_indices is not None
+            else (
+                self.token_indices[: self.real_rows_count]
+                if self.real_rows_count is not None
+                else self.token_indices
+            )
+        )
 
     def rows(self, t: torch.Tensor) -> torch.Tensor:
         rows = self.real_rows(t)
@@ -2493,6 +2511,10 @@ class DeepseekV4AttnBackend(
         max_seq_len_override: Optional[int] = None,
     ) -> DSV4Metadata:
         extend_lens_cpu = forward_batch.extend_seq_lens_cpu
+        cp_encoder_replay = (
+            is_cp_active(forward_batch)
+            and get_exec().features.enable_encoder_swa_bounded_replay
+        )
         seq_lens_cpu = forward_batch.seq_lens_cpu
         assert extend_lens_cpu is not None and seq_lens_cpu is not None
         device = forward_batch.out_cache_loc.device
@@ -2668,6 +2690,7 @@ class DeepseekV4AttnBackend(
                 pos_global=metadata.low_ratio_pos_i64,
                 cp_extend_indices=cp_tail["extend_token_indices"],
                 cp_packed_rows=cp_tail["packed_rows"],
+                global_token_indices=token_indices if cp_encoder_replay else None,
             )
         # Same requests as the extend in use, so the same index-K slots; other rows,
         # so its own plans.
