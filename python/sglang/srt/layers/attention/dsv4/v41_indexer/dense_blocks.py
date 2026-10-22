@@ -14,6 +14,8 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     select_candidate_block_ids,
     topk_among_blocks,
 )
+from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
+from sglang.srt.utils import is_maca
 
 from .scoring import (
     DeepGEMMPrefillData,
@@ -95,6 +97,27 @@ class DenseBlocksBackend:
         )
         if d is None:
             return None
+        kind = dsv4_index_cache_kind()
+        if kind.is_int8 and is_maca():
+            from sglang.kernels.ops.attention.dsv4 import topk_transform_paged
+            published = BlockIds(
+                blocks=select_candidate_block_ids(
+                    d.scores,
+                    d.lens[:, None],
+                    topk_blocks=self.topk_blocks,
+                    block_size=self.block_size,
+                )
+            )
+            metadata = inputs.paged_metadata
+            topk_transform_paged(
+                d.scores,
+                d.lens.to(torch.int32),
+                metadata.page_table,
+                inputs.out_page_indices,
+                metadata.compressed_page_size,
+                None,
+            )
+            return published
         if isinstance(d, PagedDecodeScores):
             assert self.block_size == 8
             blocks = amax_topk_blocks(
