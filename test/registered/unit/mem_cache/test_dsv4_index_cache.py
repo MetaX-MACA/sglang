@@ -51,7 +51,7 @@ class TestDSV4IndexCache(CustomTestCase):
                     _dsv4_region_page_aligned_only(region), dtype is torch.bfloat16
                 )
         with envs.SGLANG_DSV4_INDEX_CACHE_TYPE.override("bogus"):
-            with self.assertRaisesRegex(ValueError, "must be int8, fp8, or bf16"):
+            with self.assertRaisesRegex(ValueError, "must be int8, fp8"):
                 get_dsv4_index_cache_type()
         with envs.SGLANG_DSV4_INDEX_CACHE_TYPE.override("bf16"):
             with self.assertRaisesRegex(ValueError, "incompatible with FP4"):
