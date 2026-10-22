@@ -32,6 +32,10 @@ else:
 
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import index_q_rope_pack_weights
 from sglang.kernels.ops.attention.dsv4.index_logits import flat_index_logits_tiles
+from sglang.srt.layers.attention.dsv4.index_cache_kind import (
+    DSV4IndexCacheKind,
+    dsv4_index_cache_kind,
+)
 from sglang.kernels.ops.attention.dsv4.topk import (
     plan_topk_v2,
     topk_transform_paged_v2,
@@ -52,30 +56,62 @@ _DEEP_GEMM_SCORE_BUDGET_BYTES = 2 << 30
 
 
 class DeepGEMMDecodeData(msgspec.Struct, frozen=True):
-    q_fp4: torch.Tensor  # [rows, 1, heads, 64] int8, packed fp4
-    q_sf: torch.Tensor  # [rows, 1, heads] int32, packed ue8m0
+    q_fp4: Optional[torch.Tensor]  # [rows, 1, heads, 64] int8, packed fp4 (fp4 kind)
+    q_sf: Optional[torch.Tensor]  # [rows, 1, heads] int32, packed ue8m0 (fp4 kind)
     weights: torch.Tensor  # [rows, heads] bf16/fp32 head weights
-    k_cache: torch.Tensor  # [pages, page_size, 1, 68] uint8, the layer's index-K pool
+    k_cache: torch.Tensor  # [pages, page_size, 1, slot_bytes], the layer's index-K pool
+    q_int8: Optional[torch.Tensor] = None  # [rows, 1, heads, 128] int8 (int8 kind)
+    kind: DSV4IndexCacheKind = DSV4IndexCacheKind.FP4
+
+    def query_rows(
+        self, rows: Optional[slice | torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, ...] | torch.Tensor:
+        """The q operands of `rows`: the fp4 ``(q_fp4, q_sf)`` pair, or the int8
+        tensor."""
+        if self.kind.is_fp4:
+            return (
+                self.q_fp4 if rows is None else self.q_fp4[rows],
+                self.q_sf if rows is None else self.q_sf[rows],
+            )
+        return self.q_int8 if rows is None else self.q_int8[rows]
+
+    @property
+    def num_rows(self) -> int:
+        return self.query_rows()[0].shape[0] if self.kind.is_fp4 else self.q_int8.shape[0]
+
+    @property
+    def q_dtype(self) -> torch.dtype:
+        return self.q_fp4.dtype if self.kind.is_fp4 else self.q_int8.dtype
+
+    @property
+    def q_device(self) -> torch.device:
+        return self.q_fp4.device if self.kind.is_fp4 else self.q_int8.device
 
     def paged_logits_args(self, metadata, rows=slice(None)):
         """``(q, lengths, page_table, indices)`` for ``deep_gemm_fp4_paged_mqa_logits``
         over ``rows``, ``metadata.rows_per_request`` consecutive rows per request:
         one row per token with ``indices``, else grouped by request."""
         n = metadata.rows_per_request
-        q_fp4, q_sf = self.q_fp4[rows], self.q_sf[rows]
+        q = self.query_rows(rows)
         lens = metadata.compressed_seq_lens[rows]
         table = metadata.page_table[rows]
         indices = metadata.deep_gemm_indices
         if indices is not None:
-            return (q_fp4, q_sf), lens, table, indices[: lens.shape[0]]
+            return q, lens, table, indices[: lens.shape[0]]
         if n > 1:
-            heads = q_fp4.shape[2]
-            q_fp4 = q_fp4.view(-1, n, heads, 64)
-            q_sf = q_sf.view(-1, n, heads)
             lens = lens.view(-1, n)
             table = table[::n]
-        return (q_fp4, q_sf), lens, table, None
-
+            if self.kind.is_fp4:
+                q_fp4, q_sf = q
+                heads = q_fp4.shape[2]
+                q_fp4 = q_fp4.view(-1, n, heads, 64)
+                q_sf = q_sf.view(-1, n, heads)
+                q = (q_fp4, q_sf)
+            else:
+                heads = q.shape[1]
+                dim = q.shape[2]
+                q = q.view(-1, n, heads, dim)
+        return q, lens, table, None
 
 class DeepGEMMPrefillData(msgspec.Struct, frozen=True):
     """The rows of one request are consecutive; a selection is a flattened-K
@@ -86,13 +122,60 @@ class DeepGEMMPrefillData(msgspec.Struct, frozen=True):
     lens_per_request: List[int]  # compressed positions at each request's newest token
     rows_per_request: List[int]  # query rows of each request
     compress_lens: torch.Tensor  # [rows] int32, compressed positions the row sees
-    q_fp4: torch.Tensor  # [rows, heads, 64] int8, packed fp4
-    q_sf: torch.Tensor  # [rows, heads] int32, packed ue8m0
+    q_fp4: Optional[torch.Tensor]  # [rows, heads, 64] int8, packed fp4 (fp4 kind)
+    q_sf: Optional[torch.Tensor]  # [rows, heads] int32, packed ue8m0 (fp4 kind)
     weights: torch.Tensor  # [rows, heads] fp32 head weights
+    q_int8: Optional[torch.Tensor] = None  # [rows, heads, 128] int8 (int8 kind)
+    kind: DSV4IndexCacheKind = DSV4IndexCacheKind.FP4
+
+    def query_rows(
+        self, rows: Optional[slice | torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, ...] | torch.Tensor:
+        """The q operands of `rows`: the fp4 ``(q_fp4, q_sf)`` pair, or the int8
+        tensor."""
+        if self.kind.is_fp4:
+            return (
+                self.q_fp4 if rows is None else self.q_fp4[rows],
+                self.q_sf if rows is None else self.q_sf[rows],
+            )
+        return self.q_int8 if rows is None else self.q_int8[rows]
 
     @property
     def num_rows(self) -> int:
-        return self.q_fp4.shape[0]
+        return self.q_fp4.shape[0] if self.kind.is_fp4 else self.q_int8.shape[0]
+
+    @property
+    def num_heads(self) -> int:
+        return self.q_fp4.shape[1] if self.kind.is_fp4 else self.q_int8.shape[1]
+
+    @property
+    def q_dtype(self) -> torch.dtype:
+        return self.q_fp4.dtype if self.kind.is_fp4 else self.q_int8.dtype
+
+    @property
+    def q_device(self) -> torch.device:
+        return self.q_fp4.device if self.kind.is_fp4 else self.q_int8.device
+
+    def narrow(self, rows: slice) -> DeepGEMMPrefillData:
+        """A contiguous query-row view, retaining the global flattened-K layout
+        and score width. Projection stays replicated so its GEMM shape is unchanged."""
+        start, stop, step = rows.indices(self.num_rows)
+        if step != 1:
+            raise ValueError("prefill index data requires contiguous query rows")
+        request_offsets = itertools.accumulate(self.rows_per_request, initial=0)
+        local_counts = [
+            max(0, min(offset + count, stop) - max(offset, start))
+            for offset, count in zip(request_offsets, self.rows_per_request)
+        ]
+        return msgspec.structs.replace(
+            self,
+            request_starts=self.request_starts[rows],
+            rows_per_request=local_counts,
+            compress_lens=self.compress_lens[rows],
+            q_fp4=self.q_fp4[rows],
+            q_sf=self.q_sf[rows],
+            weights=self.weights[rows],
+        )
 
     def narrow(self, rows: slice) -> DeepGEMMPrefillData:
         """A contiguous query-row view, retaining the global flattened-K layout
@@ -160,12 +243,12 @@ def get_index_k_cache(
     layer_id: int,
     page_size: int,
 ) -> torch.Tensor:
-    """The layer's index-K pool as ``[pages, page_size, 1, 68]`` uint8."""
+    """The layer's index-K pool as ``[pages, page_size, 1, slot_bytes]``: 68 bytes
+    (64 payload + 4 scale) per fp4 slot, 132 bytes (128 int8 + 4 float32 scale)
+    per int8 slot."""
     k_cache = token_to_kv_pool.get_index_k_with_scale_buffer(layer_id)
     assert k_cache.dim() == 2
-    # fp4: 64 payload + 4 scale per slot
-    return k_cache.view(k_cache.shape[0], page_size, 1, 68)
-
+    return k_cache.view(k_cache.shape[0], page_size, 1, k_cache.shape[1] // page_size)
 
 def _index_q_and_weights(
     *,
@@ -177,16 +260,38 @@ def _index_q_and_weights(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """fp4 index queries ``[rows, heads, 64]`` int8 with ``[rows, heads]`` packed
     ue8m0 scales, and fp32 head weights ``[rows, heads]``."""
-    rows, heads = x.shape[0], indexer.n_local_heads
-    q, _ = indexer.wq_b(q_lora)
-    q_fp4, q_sf, weights = index_q_rope_pack_weights(
-        q.view(rows, heads, indexer.index_head_dim),
-        torch.view_as_real(freqs_cis).flatten(-2),
-        positions,
-        indexer.head_weights_raw(x),
-        indexer.head_weight_scale,
-    )
-    return q_fp4.view(rows, heads, 64), q_sf.view(rows, heads), weights
+    kind = dsv4_index_cache_kind()
+    if kind.is_int8 and is_maca():
+        # The MACA fused q kernel folds the scale into the head weights and
+        # applies NO Hadamard rotation.
+        from sglang.kernels.ops.attention.dsv4 import (
+            fused_q_indexer_rope_hadamard_quant,
+        )
+
+        q, _ = indexer.wq_b(q_lora)
+        q = q.view(-1, indexer.n_heads, indexer.index_head_dim)
+        q_int8, weights = fused_q_indexer_rope_hadamard_quant(
+            q,
+            indexer.head_weights_raw(x),
+            indexer.head_weight_scale,
+            freqs_cis,
+            positions,
+            torch.int8,
+            hadamard=False,
+        )
+        weights = weights.squeeze(-1).float()
+        return None, None, weights, q_int8
+    else:
+        rows, heads = x.shape[0], indexer.n_local_heads
+        q, _ = indexer.wq_b(q_lora)
+        q_fp4, q_sf, weights = index_q_rope_pack_weights(
+            q.view(rows, heads, indexer.index_head_dim),
+            torch.view_as_real(freqs_cis).flatten(-2),
+            positions,
+            indexer.head_weights_raw(x),
+            indexer.head_weight_scale,
+        )
+        return q_fp4.view(rows, heads, 64), q_sf.view(rows, heads), weights, None
 
 
 def get_deep_gemm_decode_data(
@@ -195,16 +300,18 @@ def get_deep_gemm_decode_data(
     indexer = inputs.indexer
     # The kernel sums head scores locally, so the indexer heads must be replicated.
     assert indexer.n_local_heads == indexer.n_heads
-    q_fp4, q_sf, weights = _index_q_and_weights(
+    q_fp4, q_sf, weights, q_int8 = _index_q_and_weights(
         indexer=indexer,
         x=inputs.x,
         q_lora=inputs.q_lora,
         freqs_cis=inputs.freqs_cis,
         positions=inputs.positions,
     )
-    bs = q_fp4.shape[0]
-    q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, 64)
-    q_sf = q_sf.view(bs, 1, indexer.n_local_heads)
+
+    if q_fp4 is not None:
+        bs = q_fp4.shape[0]
+        q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, 64)
+        q_sf = q_sf.view(bs, 1, indexer.n_local_heads)
 
     # Index pool page (64 slots); metadata.page_table is expanded to match.
     k_cache = get_index_k_cache(
@@ -212,7 +319,9 @@ def get_deep_gemm_decode_data(
         layer_id=inputs.layer_id,
         page_size=inputs.paged_metadata.compressed_page_size,
     )
-    return DeepGEMMDecodeData(q_fp4, q_sf, weights, k_cache)
+    return DeepGEMMDecodeData(
+        q_fp4=q_fp4, q_sf=q_sf, weights=weights, k_cache=k_cache, q_int8=q_int8, kind=dsv4_index_cache_kind(), 
+    )
 
 
 def prefill_k_slots(
@@ -288,7 +397,7 @@ def get_deep_gemm_prefill_data(inputs: PrefillInputs) -> Optional[DeepGEMMPrefil
             plans[ratio] = plan
     if plan is None:
         return None
-    q_fp4, q_sf, weights = _index_q_and_weights(
+    q_fp4, q_sf, weights, q_int8 = _index_q_and_weights(
         indexer=inputs.indexer,
         x=inputs.x,
         q_lora=inputs.q_lora,
@@ -304,6 +413,8 @@ def get_deep_gemm_prefill_data(inputs: PrefillInputs) -> Optional[DeepGEMMPrefil
         q_fp4=q_fp4,
         q_sf=q_sf,
         weights=weights,
+        q_int8=q_int8,
+        kind=dsv4_index_cache_kind(),
     )
 
 
@@ -313,7 +424,7 @@ def score_tiles(
 ) -> Generator[Tuple[slice, torch.Tensor], None, None]:
     """Score tiles whose row slices are relative to this data's query-row view."""
     yield from flat_index_logits_tiles(
-        q=(data.q_fp4, data.q_sf),
+        q=data.query_rows(),
         kv=kv,
         weights=data.weights,
         starts=data.request_starts,
@@ -616,6 +727,40 @@ def decode_scores(
     if lmax == 0:
         inputs.reset_outputs()
         return None
+
+    j = torch.arange(lmax, device=pos.device)
+    slots = req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64) // ratio
+    kind = dsv4_index_cache_kind()
+    if kind.is_int8 and is_maca():
+        from deep_gemm import int8_paged_mqa_logits
+
+        _, _, weights, q = _index_q_and_weights(
+            indexer=indexer,
+            x=inputs.x,
+            q_lora=inputs.q_lora,
+            freqs_cis=inputs.freqs_cis,
+            positions=inputs.positions,
+        )
+        q = q.unsqueeze(1)
+        weights = weights.squeeze(-1).float()
+        kv = get_index_k_cache(
+            token_to_kv_pool=pool,
+            layer_id=inputs.layer_id,
+            page_size=metadata.compressed_page_size,
+        )
+
+        scores = int8_paged_mqa_logits(
+            q,
+            kv,
+            weights,
+            metadata.compressed_seq_lens.view(-1, 1).to(torch.int32),
+            metadata.page_table,
+            metadata.deep_gemm_metadata,
+            lmax,
+            False,
+        )
+        return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=slots, scores=scores)
+
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
@@ -649,10 +794,14 @@ def decode_scores(
     inputs.reset_outputs()
     j = torch.arange(lmax, device=pos.device)
     valid = j[None, :] < lens[:, None]
-    slots = req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64) // ratio
     slots = slots.masked_fill(~valid, 0)
     scores = fp4_index_logits_decode(
-        q, weights, slots, lens, table, table.shape[1] // 68
+        q,
+        weights,
+        slots,
+        lens,
+        table,
+        table.shape[1] // kind.slot_bytes(indexer.index_head_dim),
     )
     return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=slots, scores=scores)
 

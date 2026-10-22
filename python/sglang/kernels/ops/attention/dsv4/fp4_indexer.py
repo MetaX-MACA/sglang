@@ -23,6 +23,11 @@ INDEX_K_SLOT_BYTES = INDEX_K_PAYLOAD_BYTES.value + INDEX_K_SCALE_BYTES.value
 # scores are bitwise identical to the per-row grid.
 _PAGED_BALANCED_MAX_BATCH = 4096
 
+INDEX_K_INT8_PAYLOAD_BYTES = tl.constexpr(128)
+INDEX_K_INT8_SCALE_BYTES = tl.constexpr(4)
+INDEX_K_INT8_SLOT_BYTES = (
+    INDEX_K_INT8_PAYLOAD_BYTES.value + INDEX_K_INT8_SCALE_BYTES.value
+)
 
 @triton.jit
 def _finish_paged_indexer_topk_kernel(

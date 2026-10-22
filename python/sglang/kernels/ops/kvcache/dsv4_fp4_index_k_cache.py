@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.attention.dsv4.fp4_indexer import INDEX_K_SLOT_BYTES
+from sglang.kernels.ops.attention.dsv4.fp4_indexer import INDEX_K_SLOT_BYTES, INDEX_K_INT8_SLOT_BYTES
 from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     quantize_fp4_indexer_tensor,
 )
@@ -128,3 +128,71 @@ def gather_fp4_index_k(
             num_warps=4,
         )
     return payload.view(torch.int8), scales
+
+@triton.jit
+def _gather_int8_index_k_kernel(
+    cache,
+    cache_stride,
+    slots,
+    payload,
+    scales,
+    n,
+    page_size: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    # int32 view of a page: page_size * 32 payload words, then page_size scale words.
+    rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    valid = rows < n
+    slot = tl.load(slots + rows, valid, 0).to(tl.int64)
+    page = slot // page_size
+    offset = slot - page * page_size
+    page_base = cache + page * cache_stride
+    words = tl.arange(0, 32)
+    payload_words = tl.load(
+        page_base[:, None] + offset[:, None] * 32 + words[None, :], valid[:, None]
+    )
+    tl.store(
+        payload + rows[:, None].to(tl.int64) * 32 + words[None, :],
+        payload_words,
+        valid[:, None],
+    )
+    # int32 word holding the fp32 scale; the caller reinterprets the output.
+    tl.store(
+        scales + rows,
+        tl.load(page_base + page_size * 32 + offset, valid),
+        valid,
+    )
+
+
+def gather_int8_index_k(
+    cache: torch.Tensor, slots: torch.Tensor, *, page_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Packed int8 rows at ``slots`` of the index-K ``cache``.
+
+    ``cache`` is ``[pages, page_size * 132]`` uint8 laid out as
+    ``[page_size * 128 payload | page_size * 4 fp32 scale]`` per page.
+    Returns (payload int8 ``[n, 128]``, scales float32 ``[n]``).
+    """
+    assert cache.shape[1] == page_size * INDEX_K_INT8_SLOT_BYTES
+    assert cache.stride(1) == 1
+    # The kernel addresses slots as `slots + rows`, so a strided view would be
+    # read as if its elements were packed.
+    assert slots.is_contiguous()
+    words = cache.view(torch.int32)
+    n = slots.shape[0]
+    payload = torch.empty((n, 32), device=cache.device, dtype=torch.int32)
+    scales = torch.empty((n,), device=cache.device, dtype=torch.int32)
+    if n > 0:
+        block_rows = 32
+        _gather_int8_index_k_kernel[(triton.cdiv(n, block_rows),)](
+            words,
+            words.stride(0),
+            slots,
+            payload,
+            scales,
+            n,
+            page_size,
+            BLOCK_ROWS=block_rows,
+            num_warps=4,
+        )
+    return payload.view(torch.int8), scales.view(torch.float32)

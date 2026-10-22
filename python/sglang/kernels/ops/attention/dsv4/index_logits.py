@@ -12,6 +12,7 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.quantization.fp4_to_fp8 import widen_fp4_to_fp8
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_row_bytes,
     mqa_logits_rows_per_chunk,
@@ -131,7 +132,7 @@ def _flat_index_logits_tiles_fp8(
 
 def flat_index_logits_tiles(
     *,
-    q: tuple[torch.Tensor, torch.Tensor],
+    q: tuple[torch.Tensor, torch.Tensor] | torch.Tensor,
     kv: tuple[torch.Tensor, torch.Tensor],
     weights: torch.Tensor,
     starts: torch.Tensor,
@@ -143,12 +144,19 @@ def flat_index_logits_tiles(
     ``logits[i, j]`` scores query row ``rows.start + i`` against ``kv[starts + j]``,
     garbage past the row's ``lengths``; the width is ``max(context_lengths)``
     aligned to ``FLAT_LOGITS_WIDTH_ALIGN``."""
-    rows = q[0].shape[0]
+
+    kind = dsv4_index_cache_kind()
+    if kind.is_fp4:
+        from deep_gemm import fp8_fp4_mqa_logits
+        rows, heads = q[0].shape[0], q[0].shape[1]
+    else:
+        from deep_gemm import int8_mqa_logits
+        rows, heads = q.shape[0], q.shape[1]
     width = ceil_align(max(context_lengths, default=0), FLAT_LOGITS_WIDTH_ALIGN)
     if rows == 0 or width == 0:
         return
     rows_per_chunk = flat_index_logits_rows_per_tile(
-        rows, width, heads=q[0].shape[1], budget_bytes=budget_bytes
+        rows, width, heads=heads, budget_bytes=budget_bytes
     )
     if flat_index_logits_widen_to_fp8():
         yield from _flat_index_logits_tiles_fp8(
@@ -174,22 +182,36 @@ def flat_index_logits_tiles(
     for offset in range(0, rows, rows_per_chunk):
         tile = slice(offset, min(offset + rows_per_chunk, rows))
         tile_starts = starts[tile]
-        yield (
-            tile,
-            fp8_fp4_mqa_logits(
-                (q[0][tile], q[1][tile]),
-                kv,
-                weights[tile],
-                tile_starts,
-                tile_starts + lengths[tile],
-                *logits_args,
-                **logits_kwargs,
-            ),
-        )
+        if kind.is_fp4:
+            yield (
+                tile,
+                fp8_fp4_mqa_logits(
+                    q=(q[0][tile], q[1][tile]),
+                    kv=kv,
+                    weights=weights[tile],
+                    cu_seq_len_k_start=tile_starts,
+                    cu_seq_len_k_end=tile_starts + lengths[tile],
+                    *logits_args,
+                    **logits_kwargs,
+                ),
+            )
+        elif kind.is_int8 and is_maca():
+            yield (
+                tile,
+                int8_mqa_logits(
+                    q[tile],
+                    kv,
+                    weights[tile],
+                    tile_starts,
+                    tile_starts + lengths[tile],
+                    clean_logits=False,
+                    max_seqlen_k=width,
+                )
+            )
 
 
 def deep_gemm_fp4_paged_mqa_logits(
-    q_fp4: Tuple[torch.Tensor, torch.Tensor],
+    q: Tuple[torch.Tensor, torch.Tensor] | torch.Tensor,
     k_cache: torch.Tensor,
     weights: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -205,18 +227,24 @@ def deep_gemm_fp4_paged_mqa_logits(
     ``seq_lens`` / ``page_table`` and ``deep_gemm_metadata`` was built with the
     same ``indices``; without, the 0.2.3-style call."""
     from deep_gemm import fp8_fp4_paged_mqa_logits
+    from deep_gemm import int8_paged_mqa_logits
 
     sl = seq_lens.to(torch.int32)
     if sl.dim() == 1:
         sl = sl.unsqueeze(-1)
+    kind = dsv4_index_cache_kind()
     maca = is_maca()
     backend = maca_fp4_mqa_backend() if maca else None
-    if maca and indices is None and q_fp4[0].shape[1] > 2:
+    if maca and indices is None and q[0].shape[1] > 2:
         # MACA DeepGEMM supports next_n <= 2. Flatten long DSPARK verify groups
         # into independent queries, retaining request-major order and each
         # token's own causal length.
-        next_n = q_fp4[0].shape[1]
-        q_fp4 = tuple(t.flatten(0, 1).unsqueeze(1) for t in q_fp4)
+        if kind.is_fp4:
+            next_n = q[0].shape[1]
+            q = tuple(t.flatten(0, 1).unsqueeze(1) for t in q)
+        elif kind.is_int8:
+            next_n = q.shape[1]
+            q = q.flatten(0, 1).unsqueeze(1)
         sl = sl.reshape(-1, 1).contiguous()
         page_table = page_table.repeat_interleave(next_n, dim=0)
         if backend == "triton":
@@ -231,7 +259,7 @@ def deep_gemm_fp4_paged_mqa_logits(
     # and some slicing paths hand us non-contiguous views.  (eager path: safe copy)
     page_table = page_table.contiguous()
     args = (
-        q_fp4,
+        q,
         k_cache,
         weights.to(index_weights_dtype()),
         sl,
@@ -241,9 +269,13 @@ def deep_gemm_fp4_paged_mqa_logits(
     )
     if maca:
         options = {"backend": backend, "logits_dtype": index_logits_dtype()}
-        if indices is not None:
-            options["indices"] = indices
-        return fp8_fp4_paged_mqa_logits(*args, **options)
+        if kind.is_fp4:
+            if indices is not None:
+                options["indices"] = indices
+            return fp8_fp4_paged_mqa_logits(*args, **options)
+        elif kind.is_int8:
+            return int8_paged_mqa_logits(*args)
+
     if indices is not None:
         return fp8_fp4_paged_mqa_logits(*args, indices=indices)
     return fp8_fp4_paged_mqa_logits(*args, False, logits_dtype=index_logits_dtype())

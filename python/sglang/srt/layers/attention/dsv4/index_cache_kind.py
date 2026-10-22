@@ -1,12 +1,11 @@
 from __future__ import annotations
 
+import functools
 from enum import Enum
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.dsv4_index_cache import get_dsv4_index_cache_type
-from sglang.srt.utils import is_maca
 
 
 class DSV4IndexCacheKind(Enum):
@@ -45,10 +44,17 @@ class DSV4IndexCacheKind(Enum):
         return self is DSV4IndexCacheKind.INT8
 
 
+@functools.cache
 def dsv4_index_cache_kind() -> DSV4IndexCacheKind:
-    """Resolve the model's configured index format after server defaults are applied."""
-    if is_maca():
-        return DSV4IndexCacheKind(get_dsv4_index_cache_type())
-    if envs.SGLANG_DSV4_INDEX_CACHE_TYPE.get() == "fp8":
+    """Resolve this process's index cache kind from ``SGLANG_DSV4_INDEX_CACHE_TYPE``.
+
+    Must be called only after ``_deepseek_v4_index_cache_dtype`` has been
+    initialized; calling earlier may resolve against a stale/default value.
+    The result is cached, so the first call fixes the kind for the process.
+    """
+    cache_type = envs.SGLANG_DSV4_INDEX_CACHE_TYPE.get()
+    if cache_type == "fp8":
         return DSV4IndexCacheKind.FP8
+    if cache_type == "int8":
+        return DSV4IndexCacheKind.INT8
     return DSV4IndexCacheKind.FP4

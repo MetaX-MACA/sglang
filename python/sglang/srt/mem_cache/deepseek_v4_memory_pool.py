@@ -22,7 +22,7 @@ from sglang.kernels.ops.attention.dsv4 import (
     fused_norm_rope_inplace,
     fused_store_cache,
 )
-from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
+from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind, DSV4IndexCacheKind
 from sglang.kernels.ops.attention.dsv4.kv_layout import (
     KVLayout,
     is_valid_kv_layout_pair,
@@ -719,7 +719,14 @@ class DeepSeekV4IndexerPool(KVCache):
         # are unchanged but the bytes are not, so PD peers must use the same layout and a
         # persisted cache written under the other one must be cleared before switching
         self.index_k_page8 = False
-
+        kind = dsv4_index_cache_kind()
+        if kind.is_fp4:
+            from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import gather_fp4_index_k
+            self.index_k_gather_fn = gather_fp4_index_k
+        elif kind.is_int8:
+            from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import gather_int8_index_k
+            self.index_k_gather_fn = gather_int8_index_k
+        
         self._create_buffer()
 
     def get_bytes_per_token(self) -> int:
@@ -931,25 +938,33 @@ class DeepSeekV4IndexerPool(KVCache):
     def get_index_k_fp4(
         self, layer_id: int, slots: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Packed fp4 rows at `slots`: (payload int8 [n, 64], scales int32 [n]),
-        from the page layout [page_size * 64 payload | page_size * 4 scale]."""
-        assert self.use_fp4_indexer, "packed readback only applies to the fp4 layout"
+        """Packed rows at `slots`. The fp4 layout returns (payload int8 [n, 64],
+        scales int32 [n]) from [page_size * 64 payload | page_size * 4 scale]; the
+        int8 layout returns (payload int8 [n, 128], scales float32 [n]) from
+        [page_size * 128 payload | page_size * 4 scale]."""
         buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
         if buf.is_cuda:
-            from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import (
-                gather_fp4_index_k,
-            )
-
-            return gather_fp4_index_k(buf, slots, page_size=self.page_size)
+            return self.index_k_gather_fn(buf, slots, page_size=self.page_size)
         slots = slots.to(torch.int64)
         p = self.page_size
         page, off = (slots // p).unsqueeze(-1), slots % p
-        payload_cols = (off * 64).unsqueeze(-1) + torch.arange(64, device=buf.device)
-        scale_cols = (p * 64 + off * 4).unsqueeze(-1) + torch.arange(
+        if self.use_fp4_indexer:
+            payload_cols = (off * 64).unsqueeze(-1) + torch.arange(
+                64, device=buf.device
+            )
+            scale_cols = (p * 64 + off * 4).unsqueeze(-1) + torch.arange(
+                4, device=buf.device
+            )
+            payload = buf[page, payload_cols].view(torch.int8)  # [n, 64]
+            scales = buf[page, scale_cols].contiguous().view(torch.int32).squeeze(-1)
+            return payload, scales
+        # int8 layout: the payload rows are plain int8, the scales plain float32.
+        payload_cols = (off * 128).unsqueeze(-1) + torch.arange(128, device=buf.device)
+        scale_cols = (p * 128 + off * 4).unsqueeze(-1) + torch.arange(
             4, device=buf.device
         )
-        payload = buf[page, payload_cols].view(torch.int8)  # [n, 64]
-        scales = buf[page, scale_cols].contiguous().view(torch.int32).squeeze(-1)
+        payload = buf[page, payload_cols]
+        scales = buf[page, scale_cols].view(torch.float32).contiguous().squeeze(-1)
         return payload, scales
 
     def get_index_k_dequant(
