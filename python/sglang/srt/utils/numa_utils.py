@@ -18,12 +18,14 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.utils import get_cpu_ids_by_node, is_cuda, is_xpu
+from sglang.srt.utils.device import is_maca
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 _is_cuda = is_cuda()
 _is_xpu = is_xpu()
+_is_maca = is_maca()
 
 logger = logging.getLogger(__name__)
 
@@ -411,6 +413,9 @@ def _query_numa_node_for_gpu(device_id: int):
     if _is_xpu:
         return _query_numa_node_for_xpu(device_id)
 
+    if _is_maca:
+        return _query_numa_node_for_maca(device_id)
+
     try:
         import pynvml
     except ModuleNotFoundError:
@@ -453,6 +458,36 @@ def _query_numa_node_for_gpu(device_id: int):
             pynvml.nvmlShutdown()
         except Exception:
             pass  # Ignore shutdown errors
+
+
+def _query_numa_node_for_maca(device_id: int):
+    """Read physical-device affinity for a visible MACA device."""
+
+    try:
+        import pymxsml.mxsml as mxsml
+    except ModuleNotFoundError:
+        logger.warning(
+            "pymxsml not installed, skipping NUMA node configuration for MACA"
+        )
+        return []
+
+    try:
+        mxsml.mxSmlInit()
+        numa_node_count = len(glob.glob("/sys/devices/system/node/node[0-9]*"))
+
+        bits_per_word = ctypes.sizeof(ctypes.c_uint) * 8
+        node_set_size = max(1, math.ceil(numa_node_count / bits_per_word))
+        physical_id = _get_nvml_device_index(device_id)
+        node_set = mxsml.mxSmlGetNodeAffinity(physical_id, node_set_size)
+
+        return [
+            node
+            for node in range(numa_node_count)
+            if node_set[node // bits_per_word] & (1 << (node % bits_per_word))
+        ]
+    except mxsml.MXSMLError as exc:
+        logger.warning("Cannot query NUMA affinity for GPU %s: %s", device_id, exc)
+        return []
 
 
 def init_threads_binding(
