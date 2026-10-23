@@ -1,9 +1,13 @@
 from collections.abc import Callable
 
+import gc
+import os
+
 import torch
 from diffusers.video_processor import VideoProcessor
 
 from sglang.multimodal_gen.runtime.distributed import (
+    get_decode_parallel_world_size,
     get_local_torch_device,
     get_replica_group,
     model_parallel_is_initialized,
@@ -210,6 +214,25 @@ class LTX2AVDecodingStage(DecodingStage):
         server_args: ServerArgs,
         on_frames: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
+        # Release cached denoising activations before the convolution library
+        # allocates workspaces outside the torch allocator on MACA.
+        decode_world_size = (
+            get_decode_parallel_world_size() if model_parallel_is_initialized() else 1
+        )
+        if torch.cuda.is_available() and (
+            decode_world_size > 1
+            or os.environ.get("SGLANG_DECODE_MEM_RELEASE", "0") == "1"
+        ):
+            free_before, _ = torch.cuda.mem_get_info()
+            gc.collect()
+            torch.cuda.empty_cache()
+            free_after, _ = torch.cuda.mem_get_info()
+            logger.info(
+                "LTX2 decode memory release: world_size=%d free=%.2f -> %.2f GiB",
+                decode_world_size,
+                free_before / 2**30,
+                free_after / 2**30,
+            )
         vae_dtype = resolve_decode_precision(server_args, "vae")
         vae_autocast_enabled = autocast_enabled(vae_dtype, server_args.disable_autocast)
 

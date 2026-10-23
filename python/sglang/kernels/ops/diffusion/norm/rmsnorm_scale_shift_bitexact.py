@@ -61,7 +61,7 @@ from sglang.kernels.numerics import (
     rsqrt_approx_f32,
 )
 from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
-from sglang.kernels.ops.diffusion.common.platform import is_cuda
+from sglang.kernels.ops.diffusion.common.platform import is_cuda, is_maca
 from sglang.srt.utils.custom_op import register_custom_op
 
 
@@ -193,8 +193,14 @@ def can_use_fused_rmsnorm_modulation(
 
 def can_use_fused_rmsnorm_scale_shift(dtype: torch.dtype, hidden: int) -> bool:
     """Select the BF16 FlashInfer reduction replicated by this kernel."""
+    # The MACA Triton toolchain cannot compile this replication of the
+    # FlashInfer reduction (mcc/lld fails with "couldn't allocate output
+    # register for constraint 'f'"), so keep the eager reference chain there.
     return (
-        is_cuda() and dtype is torch.bfloat16 and _threads_per_row(hidden) is not None
+        is_cuda()
+        and not is_maca()
+        and dtype is torch.bfloat16
+        and _threads_per_row(hidden) is not None
     )
 
 
@@ -202,6 +208,7 @@ def _validate_rmsnorm_modulate(x, weight, scale, shift) -> tuple[int, int, int, 
     shape = x.shape
     if not (
         is_cuda()
+        and not is_maca()
         and x.is_cuda
         and x.dtype is torch.bfloat16
         and len(shape) == 3

@@ -568,6 +568,19 @@ def initialize_model_parallel(
                 parallel_mode="replica",
             )
 
+    # A pure CFG x Ulysses replica already owns the joint communicator.
+    if (
+        classifier_free_guidance_degree > 1
+        and sequence_parallel_degree > 1
+        and ring_degree == tensor_parallel_degree == pipeline_parallel_degree == 1
+        and _REPLICA.world_size == classifier_free_guidance_degree * sequence_parallel_degree
+        and os.getenv("SGLANG_LTX2_REFINEMENT_SP_OVER_CFG") == "1"
+    ):
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if current_platform.is_maca():
+            _CFG_SP = SequenceParallelGroupCoordinator.over_group(_REPLICA, _SP.ring_group)
+
     global _ENCODER_DP
     assert _ENCODER_DP is None, "encoder data parallel group is already initialized"
     encoder_dp_degree = (

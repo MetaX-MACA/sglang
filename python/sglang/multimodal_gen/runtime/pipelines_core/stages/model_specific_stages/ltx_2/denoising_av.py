@@ -1,3 +1,5 @@
+import os
+
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import is_ltx23_native_variant
@@ -181,6 +183,10 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
             and (
                 current_platform.is_hopper()
                 or (
+                    current_platform.is_maca()
+                    and os.getenv("SGLANG_LTX2_REFINEMENT_SP_OVER_CFG") == "1"
+                )
+                or (
                     current_platform.is_blackwell()
                     and self.server_args.enable_breakable_cuda_graph
                 )
@@ -190,6 +196,7 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
             # packed stage-2 video latents [B, S, C], the same shape on every rank
             tokens = min(req.latents.shape[1] for req in reqs)
             if tokens // cfg_sp_group.world_size >= CFG_SP_MIN_TOKENS_PER_RANK:
+                logger.info("LTX refinement SP ranks=%s tokens=%d", cfg_sp_group.ranks, tokens)
                 return StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS
         return self.parallelism_type
 
