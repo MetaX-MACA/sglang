@@ -502,7 +502,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         if self.is_int8_kvcache:
             if reshape_q.dtype != torch.bfloat16 or reshape_q.shape[1] != 1:
                 raise ValueError("FlashMLA INT8 decode requires single-token BF16 Q")
-            o, _ = flash_mla_with_kvcache(
+            o, _ = self._call_flash_mla_with_kvcache(
                 q=reshape_q,
                 k_cache=k_cache.view(-1, PAGE_SIZE, 1, 656),
                 block_table=self.forward_metadata.block_kv_indices[:bs],
