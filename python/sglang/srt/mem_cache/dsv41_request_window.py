@@ -216,6 +216,20 @@ def copy_packed_tokens(src, dst, src_loc, dst_loc, *, page_size, layout=KVLayout
     """Move tokens between paged buffers of ``layout``: a data row and a scale row."""
     if not src_loc.numel():
         return
+    if src.dtype == torch.bfloat16:
+        # BF16 pools contain plain rows without the packed layout's scale tail.
+        src_loc, dst_loc = src_loc.long(), dst_loc.long()
+        width = src.shape[1] // page_size
+        cols = torch.arange(width, device=src.device)
+        values = src[
+            src_loc[:, None] // page_size,
+            (src_loc[:, None] % page_size) * width + cols,
+        ]
+        dst[
+            dst_loc[:, None] // page_size,
+            (dst_loc[:, None] % page_size) * width + cols,
+        ] = values
+        return
     copy_packed_rows(src, dst, src_loc, dst_loc, page_size=page_size, layout=layout)
 
 
