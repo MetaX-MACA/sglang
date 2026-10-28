@@ -530,7 +530,14 @@ class TestMacaMergeContracts(CustomTestCase):
             and n.func.attr == "get_kernel_m"
         ]
         packed = [
-            n for n in calls if any(k.arg == "is_b_e2m1fp4x2" for k in n.keywords)
+            n
+            for n in calls
+            if any(
+                k.arg == "is_b_e2m1fp4x2"
+                and isinstance(k.value, ast.Name)
+                and k.value.id == "is_fp4_experts"
+                for k in n.keywords
+            )
         ]
         self.assertEqual(len(packed), 2)
         self.assertTrue(

@@ -75,6 +75,11 @@ class TritonMoeQuantInfo(MoeQuantInfo):
     # w13 rows were permuted to interleave gate/up at load, so the activation
     # must be applied by the fused up-GEMM epilogue (see fused_moe_kernel).
     fuse_swiglu_interleaved: bool = False
+    use_fp4_w4a8: bool = False
+    w13_scale_b: Optional[torch.Tensor] = None
+    w13_scale_t: Optional[torch.Tensor] = None
+    w2_scale_b: Optional[torch.Tensor] = None
+    w2_scale_t: Optional[torch.Tensor] = None
 
 
 def _topk_ids_may_be_nonlocal(config: MoeRunnerConfig) -> bool:
@@ -180,6 +185,11 @@ class TritonRunnerCore(MoeRunnerCore):
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
             w2_block_shape=quant_info.w2_block_shape,
             is_fp4_experts=quant_info.is_fp4_experts,
+            use_fp4_w4a8=quant_info.use_fp4_w4a8,
+            w13_scale_b=quant_info.w13_scale_b,
+            w13_scale_t=quant_info.w13_scale_t,
+            w2_scale_b=quant_info.w2_scale_b,
+            w2_scale_t=quant_info.w2_scale_t,
         )
 
         return TritonRunnerOutput(hidden_states=out)
@@ -269,6 +279,11 @@ def fused_experts_none_to_triton(
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
             w2_block_shape=quant_info.w2_block_shape,
             is_fp4_experts=quant_info.is_fp4_experts,
+            use_fp4_w4a8=quant_info.use_fp4_w4a8,
+            w13_scale_b=quant_info.w13_scale_b,
+            w13_scale_t=quant_info.w13_scale_t,
+            w2_scale_b=quant_info.w2_scale_b,
+            w2_scale_t=quant_info.w2_scale_t,
         )
 
     return StandardCombineInput(

@@ -219,6 +219,11 @@ def inplace_fused_experts(
     w2_block_shape: Optional[List[int]] = None,
     use_int4_w4a8: bool = False,
     is_fp4_experts: bool = False,
+    use_fp4_w4a8: bool = False,
+    w13_scale_b: Optional[torch.Tensor] = None,
+    w13_scale_t: Optional[torch.Tensor] = None,
+    w2_scale_b: Optional[torch.Tensor] = None,
+    w2_scale_t: Optional[torch.Tensor] = None,
 ) -> None:
     fused_experts_impl(
         hidden_states,
@@ -256,6 +261,11 @@ def inplace_fused_experts(
         w2_block_shape=w2_block_shape,
         use_int4_w4a8=use_int4_w4a8,
         is_fp4_experts=is_fp4_experts,
+        use_fp4_w4a8=use_fp4_w4a8,
+        w13_scale_b=w13_scale_b,
+        w13_scale_t=w13_scale_t,
+        w2_scale_b=w2_scale_b,
+        w2_scale_t=w2_scale_t,
     )
 
 
@@ -295,6 +305,11 @@ def outplace_fused_experts(
     no_combine_keep_router_weight: bool = False,
     w2_block_shape: Optional[List[int]] = None,
     use_int4_w4a8: bool = False,
+    use_fp4_w4a8: bool = False,
+    w13_scale_b: Optional[torch.Tensor] = None,
+    w13_scale_t: Optional[torch.Tensor] = None,
+    w2_scale_b: Optional[torch.Tensor] = None,
+    w2_scale_t: Optional[torch.Tensor] = None,
     is_fp4_experts: bool = False,
 ) -> torch.Tensor:
     return fused_experts_impl(
@@ -333,6 +348,11 @@ def outplace_fused_experts(
         no_combine_keep_router_weight=no_combine_keep_router_weight,
         w2_block_shape=w2_block_shape,
         use_int4_w4a8=use_int4_w4a8,
+        use_fp4_w4a8=use_fp4_w4a8,
+        w13_scale_b=w13_scale_b,
+        w13_scale_t=w13_scale_t,
+        w2_scale_b=w2_scale_b,
+        w2_scale_t=w2_scale_t,
         is_fp4_experts=is_fp4_experts,
     )
 
@@ -362,6 +382,11 @@ def fused_experts(
     w2_block_shape: Optional[List[int]] = None,
     use_int4_w4a8: bool = False,
     is_fp4_experts: bool = False,
+    use_fp4_w4a8: bool = False,
+    w13_scale_b: Optional[torch.Tensor] = None,
+    w13_scale_t: Optional[torch.Tensor] = None,
+    w2_scale_b: Optional[torch.Tensor] = None,
+    w2_scale_t: Optional[torch.Tensor] = None,
 ):
     topk_weights, topk_ids, _ = topk_output
     filter_expert = (
@@ -404,6 +429,11 @@ def fused_experts(
             w2_block_shape=w2_block_shape,
             use_int4_w4a8=use_int4_w4a8,
             is_fp4_experts=is_fp4_experts,
+            use_fp4_w4a8=use_fp4_w4a8,
+            w13_scale_b=w13_scale_b,
+            w13_scale_t=w13_scale_t,
+            w2_scale_b=w2_scale_b,
+            w2_scale_t=w2_scale_t,
         )
         return hidden_states
     else:
@@ -442,6 +472,11 @@ def fused_experts(
             no_combine_keep_router_weight=moe_runner_config.no_combine_keep_router_weight,
             w2_block_shape=w2_block_shape,
             use_int4_w4a8=use_int4_w4a8,
+            use_fp4_w4a8=use_fp4_w4a8,
+            w13_scale_b=w13_scale_b,
+            w13_scale_t=w13_scale_t,
+            w2_scale_b=w2_scale_b,
+            w2_scale_t=w2_scale_t,
             is_fp4_experts=is_fp4_experts,
         )
 
@@ -1476,6 +1511,11 @@ def fused_experts_impl(
     w2_block_shape: Optional[List[int]] = None,
     use_int4_w4a8: bool = False,
     is_fp4_experts: bool = False,
+    use_fp4_w4a8: bool = False,
+    w13_scale_b: Optional[torch.Tensor] = None,
+    w13_scale_t: Optional[torch.Tensor] = None,
+    w2_scale_b: Optional[torch.Tensor] = None,
+    w2_scale_t: Optional[torch.Tensor] = None,
 ):
     padded_size = padding_size
     if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
@@ -1565,6 +1605,11 @@ def fused_experts_impl(
         w2_block_shape=w2_block_shape,
         use_int4_w4a8=use_int4_w4a8,
         is_fp4_experts=is_fp4_experts,
+        use_fp4_w4a8=use_fp4_w4a8,
+        w13_scale_b=w13_scale_b,
+        w13_scale_t=w13_scale_t,
+        w2_scale_b=w2_scale_b,
+        w2_scale_t=w2_scale_t,
     )
 
 
