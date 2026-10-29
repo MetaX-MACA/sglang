@@ -26,6 +26,8 @@ class KVLayout(str, enum.Enum):
     V41_FP4 = "v41_fp4"
     # TRT-LLM only: 512 e4m3 values with a fixed external unit scale.
     UNIFORM_FP8 = "uniform_fp8"
+    # 512 int8 (rope quantized too), 16 fp32 scales per 32 values.
+    V41_INT8 = "v41_int8"
     # V41 / V41_FP4 encodings, each token's scales right after its data.
     V41_NEW = "v41_new"
     V41_FP4_NEW = "v41_fp4_new"
@@ -56,6 +58,7 @@ class KVLayout(str, enum.Enum):
             KVLayout.V41_NEW: 512,
             KVLayout.V41_FP4: 256,
             KVLayout.V41_FP4_NEW: 256,
+            KVLayout.V41_INT8: 512,
             KVLayout.UNIFORM_FP8: 512,
         }[self]
 
@@ -67,6 +70,7 @@ class KVLayout(str, enum.Enum):
             KVLayout.V41_NEW: 16,
             KVLayout.V41_FP4: 32,
             KVLayout.V41_FP4_NEW: 32,
+            KVLayout.V41_INT8: 64,
             KVLayout.UNIFORM_FP8: 0,
         }[self]
 
@@ -79,6 +83,7 @@ class KVLayout(str, enum.Enum):
             KVLayout.V41_NEW: 32,
             KVLayout.V41_FP4: 16,
             KVLayout.V41_FP4_NEW: 16,
+            KVLayout.V41_INT8: 32,
             KVLayout.UNIFORM_FP8: 512,
         }[self]
 
@@ -93,8 +98,9 @@ class KVLayout(str, enum.Enum):
             KVLayout.V4: 576,
             KVLayout.V41: 512,
             KVLayout.V41_NEW: 528,
-            KVLayout.V41_FP4: 256,
+            KVLayout.V41_FP4: 256, 
             KVLayout.V41_FP4_NEW: 288,
+            KVLayout.V41_INT8: 512,
             KVLayout.UNIFORM_FP8: 512,
         }[self]
 
@@ -105,6 +111,10 @@ class KVLayout(str, enum.Enum):
     def page_bytes(self, page_size: int) -> int:
         raw = page_size * self.bytes_per_token
         return -(-raw // self.page_align) * self.page_align
+    
+    def scale_offset(self, page_size: int) -> int:
+        """Byte offset of the scale rows inside a page."""
+        return page_size * self.data_bytes
 
     def row_addressing(self, page_size: int) -> tuple[int, int, int]:
         """(data row stride, scale base, scale row stride) inside a page: slot
@@ -127,9 +137,16 @@ class KVLayout(str, enum.Enum):
 
     @property
     def int8_scale_bytes(self) -> int:
+        """One token's fp32 scale record, alignment pad included.
+
+        V4 slices 448 nope values into 7 tiles but its writer indexes them by
+        warp id (8 warps), so the 8th slot is reserved: 7 fp32 + 4 B = 32.
+        V41 quantizes all 512 values into 16 tiles with 16 writers, so nothing
+        is wasted: 16 fp32 = 64."""
         try:
             return {
                 KVLayout.V4: 32,
+                KVLayout.V41_INT8: 64,
             }[self]
         except KeyError:
             raise ValueError(f"{self.value} has no INT8 form") from None
@@ -206,8 +223,8 @@ def get_kv_cache_format(dtype: torch.dtype) -> DSV4KVCacheFormat:
 def kv_cache_bytes_per_token(layout: Union[str, KVLayout], dtype: torch.dtype) -> int:
     layout = KVLayout.parse(layout)
     if dtype is torch.int8:
-        if layout is not KVLayout.V4:
-            raise ValueError(f"INT8 main KV requires the V4 layout, got {layout.value}")
+        if layout not in (KVLayout.V4, KVLayout.V41_INT8):
+            raise ValueError(f"INT8 main KV requires the V4 or V41_INT8 layout, got {layout.value}")
         return layout.int8_bytes_per_token
     elif dtype is torch.bfloat16:
         if layout is not KVLayout.V4:

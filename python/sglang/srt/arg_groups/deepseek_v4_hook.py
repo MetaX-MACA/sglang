@@ -17,6 +17,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.arg_groups.overrides import (
+    _deepseek_v4_kv_cache_layout,
     _deepseek_v4_index_cache_dtype,
     _deepseek_v4_kv_cache_dtype,
     declare_resolution,
@@ -135,6 +136,7 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
     # its legacy slot.
 
     run_post_process_pass(server_args, _deepseek_v4_kv_cache_dtype)
+    run_post_process_pass(server_args, _deepseek_v4_kv_cache_layout)
     run_post_process_pass(server_args, _deepseek_v4_index_cache_dtype)
     _resolve_engram_config(server_args)
 
