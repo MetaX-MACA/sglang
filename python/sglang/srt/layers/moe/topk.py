@@ -35,6 +35,45 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+try:
+    from triton_kernels.tensor import make_ragged_tensor_metadata
+    from triton_kernels.topk import topk as triton_kernels_topk
+
+    def routing(
+        logits,
+        n_expts_act,
+        sm_first=False,
+        expt_indx=None,
+        simulated_ep=1,
+        n_rows=None,
+    ):
+        if simulated_ep != 1:
+            raise NotImplementedError(
+                "simulated_ep routing is not supported with triton_kernels"
+            )
+
+        if sm_first:
+            logits = torch.softmax(logits, dim=-1)
+
+        sparse_logits = triton_kernels_topk(
+            logits,
+            n_expts_act,
+            apply_softmax=not sm_first,
+            y_indx=expt_indx,
+            n_rows=n_rows,
+        )
+        dispatch_indx = sparse_logits.mask_metadata.row_sorted_indx
+        combine_indx = sparse_logits.mask_metadata.col_sorted_indx
+        gather_indx = torch.div(combine_indx, n_expts_act, rounding_mode="trunc")
+        scatter_indx = combine_indx
+        ragged_metadata = make_ragged_tensor_metadata(
+            sparse_logits.mask_metadata.col_sum, dispatch_indx.shape[0]
+        )
+        gate_scal = sparse_logits.vals.flatten()[combine_indx]
+        return ragged_metadata, gather_indx, scatter_indx, gate_scal, n_expts_act
+
+except ImportError:
+    pass
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.moe.dsv4 import mask_topk_ids
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
@@ -87,6 +126,7 @@ from sglang.srt.utils import (
     is_sail,
     is_xpu,
 )
+from sglang.srt.utils.device import is_maca
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -2984,18 +3024,58 @@ def select_experts(
                     and num_shared_topk_slots == 0
                 ),
             )
-            topk_weights, topk_ids = biased_grouped_topk(
-                hidden_states=hidden_states,
-                gating_output=router_logits,
-                correction_bias=correction_bias,
-                topk=top_k_for_gate,
-                renormalize=renormalize,
-                num_expert_group=num_expert_group,
-                topk_group=topk_group,
-                num_fused_shared_experts=num_shared_topk_slots_for_gate,
-                routed_scaling_factor=routed_scaling_factor,
-                apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+            gate_supported = (router_logits.shape[1], num_expert_group, topk_group) in (
+                (256, 8, 4),
+                (320, 1, 1),
+                (384, 1, 1),
+                (448, 1, 1),
+            ) and (
+                (top_k == 8 and num_shared_topk_slots_for_gate == 0)
+                or (top_k == 9 and num_shared_topk_slots_for_gate == 1)
             )
+            if (
+                is_maca()
+                and gate_supported
+                and num_shared_topk_slots_for_gate == num_shared_topk_slots
+                and not apply_routed_scaling_factor_on_output
+            ):
+                from sgl_kernel import fused_moe_gate_opt
+
+                topk_ids = torch.empty(
+                    (hidden_states.shape[0], top_k),
+                    dtype=torch.int32,
+                    device=hidden_states.device,
+                )
+                topk_weights = torch.empty(
+                    (hidden_states.shape[0], top_k),
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                )
+                fused_moe_gate_opt(
+                    router_logits,
+                    correction_bias.to(router_logits.dtype),
+                    topk_weights,
+                    topk_ids,
+                    top_k,
+                    renormalize,
+                    num_expert_group,
+                    topk_group,
+                    num_shared_topk_slots_for_gate,
+                    routed_scaling_factor,
+                )
+            else:
+                topk_weights, topk_ids = biased_grouped_topk(
+                    hidden_states=hidden_states,
+                    gating_output=router_logits,
+                    correction_bias=correction_bias,
+                    topk=top_k_for_gate,
+                    renormalize=renormalize,
+                    num_expert_group=num_expert_group,
+                    topk_group=topk_group,
+                    num_fused_shared_experts=num_shared_topk_slots_for_gate,
+                    routed_scaling_factor=routed_scaling_factor,
+                    apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+                )
             padded_rows_masked = route_quant_handoff.take_padded_rows_masked()
     elif torch_native and custom_routing_function is None:
         fold_scale_after_routing = True

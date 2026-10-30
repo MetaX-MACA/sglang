@@ -13,7 +13,7 @@ name = "sglang"
 dynamic = ["version"]
 description = "SGLang is a fast serving framework for large language models and vision language models."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 license = { file = "LICENSE" }
 classifiers = [
   "Programming Language :: Python :: 3",
@@ -95,7 +95,7 @@ dependencies = [
   "torch==2.14.1",
   "torch_memory_saver>=0.0.9.post1",
   "torchaudio==2.11.0",
-  "torchcodec==0.17.0 ; sys_platform != 'linux' or (sys_platform == 'linux' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'armv7l')", # Not available on Linux ARM.
+  "torchcodec==0.15.0 ; sys_platform != 'linux' or (sys_platform == 'linux' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'armv7l')", # Not available on Linux ARM.
   "torchvision",
   "tqdm",
   "transformers==5.19.0",
@@ -240,16 +240,8 @@ killall_sglang = "sglang.cli.killall:main"
 "sglang.multimodal_gen" = [".claude/*"]
 
 [tool.setuptools.packages.find]
-exclude = [
-  "assets*",
-  "benchmark*",
-  "docs*",
-  "dist*",
-  "playground*",
-  "scripts*",
-  "sglang.kernels.aot*",
-  "tests*",
-]
+include = ["sglang", "sglang.*"]
+exclude = ["sglang.kernels.aot*"]
 
 [tool.wheel]
 exclude = [
@@ -266,9 +258,9 @@ exclude = [
 [tool.setuptools_scm]
 root = ".."
 version_file = "sglang/_version.py"
-git_describe_command = ["python3", "scripts/release/get_version_tag.py"]
+git_describe_command = ["python3", "scripts/release/get_version_tag.py", "--scm-describe"]
 # Allow editable installs even when .git metadata is not available.
-fallback_version = "0.0.0.dev0"
+fallback_version = "1.0.0"
 
 # Rust extension modules are auto-discovered by setup.py from the Cargo
 # workspace in ../rust and its declared extension manifests

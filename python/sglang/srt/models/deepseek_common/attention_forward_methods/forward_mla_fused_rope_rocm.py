@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from sgl_kernel import cutlass_scaled_batch_mm, scaled_int8_quant
 
 from sglang.kernels.ops.quantization.fp8_kernel import per_tensor_quant_mla_fp8
 from sglang.srt.environ import envs
@@ -220,6 +221,17 @@ class DeepseekMLAFusedRopeRocmForwardMixin:
                 attn_output_scale,
                 self.w_scale,
                 torch.bfloat16,
+            )
+        elif self.w_vc.dtype == torch.int8:
+            attn_output_quant_val, attn_output_quant_scale, _ = scaled_int8_quant(
+                attn_output.transpose(0, 1).contiguous()
+            )
+            attn_bmm_output = cutlass_scaled_batch_mm(
+                a=attn_output_quant_val,
+                b=self.w_vc,
+                scale_a=attn_output_quant_scale,
+                scale_b=self.w_vc_scale,
+                out_dtype=attn_output.dtype,
             )
         else:
             attn_bmm_output = torch.bmm(attn_output.transpose(0, 1), self.w_vc)

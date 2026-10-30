@@ -65,7 +65,7 @@ _flashinfer_rmsnorm_quant_available = False
 if _is_cuda or _is_xpu or _is_musa:
     if _is_flashinfer_available:
         try:
-            import flashinfer.norm
+            from flashinfer.norm import layernorm as _flashinfer_layernorm
 
             from sglang.srt.utils.custom_op import register_custom_op
 
@@ -84,7 +84,7 @@ if _is_cuda or _is_xpu or _is_musa:
                 beta: torch.Tensor,
                 eps: float = 1e-6,
             ) -> torch.Tensor:
-                return flashinfer.norm.layernorm(input, gamma, beta, eps)
+                return _flashinfer_layernorm(input, gamma, beta, eps)
 
             _flashinfer_layernorm_available = True
         except (ImportError, AttributeError):

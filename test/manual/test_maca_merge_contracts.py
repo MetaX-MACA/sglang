@@ -1,0 +1,681 @@
+"""CPU contract checks for the MACA kernel port, using stubbed GPU operators.
+
+Run directly with Python. These tests execute the production control flow via
+AST extraction so GPU libraries are not needed; they do not check GPU numerics.
+"""
+
+import ast
+import inspect
+import os
+import sys
+import unittest
+from contextlib import contextmanager
+from enum import Enum
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import MagicMock, Mock, patch
+
+from sglang.test.test_utils import CustomTestCase
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load(relative, name, namespace, *, owner=None):
+    path = ROOT / relative
+    tree = ast.parse(path.read_text())
+    body = tree.body
+    if owner:
+        body = next(
+            n.body for n in body if isinstance(n, ast.ClassDef) and n.name == owner
+        )
+    node = next(
+        n
+        for n in body
+        if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name == name
+    )
+    code = "from __future__ import annotations\n" + ast.unparse(node)
+    exec(compile(code, str(path), "exec"), namespace)
+    return namespace[name]
+
+
+class DType(Enum):
+    BF16 = 2
+    FP8 = 1
+    UINT8 = 0
+    INT8 = -1
+
+    @property
+    def itemsize(self):
+        return 2 if self is DType.BF16 else 1
+
+
+class TorchStub:
+    bfloat16 = DType.BF16
+    uint8 = DType.UINT8
+    int8 = DType.INT8
+    float8_e4m3fn = DType.FP8
+    allocations = []
+
+    @classmethod
+    def empty(cls, shape, dtype, device):
+        result = NS(shape=tuple(shape), dtype=dtype, device=device)
+        cls.allocations.append(result)
+        return result
+
+    @classmethod
+    def zeros(cls, *shape, dtype, device):
+        result = cls.empty(shape, dtype, device)
+        result.nbytes = shape[0] * shape[1] * dtype.itemsize
+        return result
+
+
+class TestMacaMergeContracts(CustomTestCase):
+    def test_maca_compiler_fallback_does_not_modify_toolkit(self):
+        ns = {
+            "cache_once": lambda fn: fn,
+            "os": os,
+            "is_hip_runtime": lambda: False,
+            "is_sail_runtime": lambda: False,
+            "cuda_home": lambda: "/opt/maca/tools/cu-bridge",
+        }
+        fn = load(
+            "python/sglang/kernels/jit/utils/compile/toolchain.py",
+            "device_compiler_path",
+            ns,
+        )
+        for maca, nvcc_exists, compiler in (
+            (False, False, "nvcc"),
+            (True, True, "nvcc"),
+            (True, False, "cucc"),
+        ):
+            ns["is_maca_runtime"] = lambda: maca
+            with patch.object(os.path, "isfile", return_value=nvcc_exists):
+                self.assertEqual(fn(), f"/opt/maca/tools/cu-bridge/bin/{compiler}")
+
+    def test_memcpy_masks_offsets_past_either_buffer(self):
+        class Scalar(int):
+            def to(self, dtype):
+                return self
+
+        store = Mock()
+        tl = NS(
+            int64=int,
+            load=lambda p, **kwargs: p,
+            store=store,
+            arange=lambda a, b: 0,
+            minimum=min,
+        )
+        fn = load(
+            "python/sglang/kernels/ops/memory/memcpy_triton.py",
+            "memcpy_triton_kernel",
+            {"triton": NS(jit=lambda fn: fn), "tl": tl},
+        )
+        for source_offset, offset, row, expected in (
+            (True, 7, 0, True),
+            (True, 7, 1, False),
+            (False, 4, 0, True),
+            (False, 4, 1, False),
+            (True, 8, 0, False),
+            (False, 5, 0, False),
+            (True, -1, 0, False),
+        ):
+            tl.program_id = lambda axis: Scalar(row)
+            fn(2000, 1000, Scalar(offset), Scalar(8), 8, 5, source_offset, 1, 1)
+            self.assertEqual(bool(store.call_args.kwargs["mask"]), expected)
+
+    def test_collective_library_binds_native_and_maca_symbols(self):
+        descriptor = NS(name="ncclAllReduce", restype=int, argtypes=[])
+        config = NS(name="ncclCommInitRankConfig", restype=int, argtypes=[])
+        for maca, prefix in ((False, "nccl"), (True, "mccl")):
+            funcs = {f"{prefix}AllReduce": Mock()}
+            if not maca:
+                funcs[f"{prefix}CommInitRankConfig"] = Mock()
+            registry = NS(
+                exported_functions=[descriptor, config],
+                exported_functions_symm_mem=[],
+                path_to_dict_mapping={},
+                path_to_library_cache={},
+            )
+            ns = {
+                "NCCLLibrary": registry,
+                "ctypes": NS(CDLL=lambda _: NS(**funcs)),
+                "is_maca": lambda: maca,
+            }
+            init = load(
+                "python/sglang/srt/distributed/device_communicators/pynccl_wrapper.py",
+                "__init__",
+                ns,
+                owner="NCCLLibrary",
+            )
+            instance = NS()
+            init(instance, "test.so")
+            self.assertIs(instance._funcs["ncclAllReduce"], funcs[f"{prefix}AllReduce"])
+            self.assertEqual("ncclCommInitRankConfig" in instance._funcs, not maca)
+            self.assertEqual(len(registry.exported_functions), 2)
+            if maca:
+                instance.ncclCommInitRank = Mock(return_value="communicator")
+                init_config = load(
+                    "python/sglang/srt/distributed/device_communicators/pynccl_wrapper.py",
+                    "ncclCommInitRankConfig",
+                    ns,
+                    owner="NCCLLibrary",
+                )
+                self.assertEqual(init_config(instance, 2, "id", 1), "communicator")
+                instance.ncclCommInitRank.assert_called_once_with(2, "id", 1)
+
+    def test_portable_capture_status_queries_requested_stream(self):
+        original_stream = NS(cuda_stream=1234)
+        requested_stream = NS(cuda_stream=5678)
+        current_stream = original_stream
+
+        @contextmanager
+        def use_stream(stream):
+            nonlocal current_stream
+            previous = current_stream
+            current_stream = stream
+            try:
+                yield
+            finally:
+                current_stream = previous
+
+        device = NS(stream=Mock(side_effect=use_stream))
+        for platform in ("maca", "npu", "hip", "musa", "xpu"):
+            for active in (False, True):
+                with self.subTest(platform=platform, active=active):
+
+                    def capture_status():
+                        self.assertIs(current_stream, requested_stream)
+                        return active
+
+                    device.is_current_stream_capturing = Mock(
+                        side_effect=capture_status
+                    )
+                    native_query = Mock(
+                        side_effect=AssertionError("NVIDIA runtime used")
+                    )
+                    ns = {
+                        "is_maca": lambda: platform == "maca",
+                        "is_npu": lambda: platform == "npu",
+                        "is_hip": lambda: platform == "hip",
+                        "is_musa": lambda: platform == "musa",
+                        "_is_xpu": platform == "xpu",
+                        "get_device_module": lambda: device,
+                        "_capture_status": native_query,
+                        "rt": None,
+                    }
+                    fn = load(
+                        "python/sglang/srt/model_executor/runner_backend_utils/"
+                        "breakable_cuda_graph/breakable_cuda_graph.py",
+                        "_is_stream_capturing",
+                        ns,
+                    )
+                    self.assertEqual(fn(requested_stream), active)
+                    self.assertIs(current_stream, original_stream)
+                    device.stream.assert_called_with(requested_stream)
+                    device.is_current_stream_capturing.assert_called_once_with()
+                    native_query.assert_not_called()
+
+    def test_nvidia_capture_status_keeps_native_runtime_query(self):
+        stream = NS(cuda_stream=1234)
+        query = Mock()
+        portable_device = Mock(side_effect=AssertionError("portable query used"))
+        ns = {
+            "is_maca": lambda: False,
+            "is_npu": lambda: False,
+            "is_hip": lambda: False,
+            "is_musa": lambda: False,
+            "_is_xpu": False,
+            "get_device_module": portable_device,
+            "_capture_status": query,
+            "rt": NS(cudaStreamCaptureStatus=NS(cudaStreamCaptureStatusActive=1)),
+        }
+        fn = load(
+            "python/sglang/srt/model_executor/runner_backend_utils/"
+            "breakable_cuda_graph/breakable_cuda_graph.py",
+            "_is_stream_capturing",
+            ns,
+        )
+        for status in (0, 1, 2):
+            query.return_value = status
+            self.assertEqual(fn(stream), status == 1)
+            query.assert_called_with(stream.cuda_stream)
+        portable_device.assert_not_called()
+
+    def test_maca_graph_dedup_uses_plain_torch_graphs(self):
+        native_graph = Mock(return_value=NS(raw_cuda_graph=Mock()))
+        registry = Mock()
+        ns = {
+            "is_maca": lambda: True,
+            "envs": NS(SGLANG_ENABLE_CUDA_GRAPH_DEDUP=NS(get=lambda: True)),
+            "cuda_drv": object(),
+            "cuda_rt": object(),
+            "torch": NS(cuda=NS(CUDAGraph=native_graph)),
+            "DedupedCudaGraphRegistry": registry,
+        }
+        fn = load(
+            "python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py",
+            "build_deduped_cuda_graph",
+            ns,
+            owner="DedupedCudaGraphMixin",
+        )
+        self.assertIsNone(fn(NS()))
+        native_graph.assert_not_called()
+        registry.assert_not_called()
+        ns["is_maca"] = lambda: False
+        self.assertIs(fn(NS()), registry.return_value)
+        native_graph.assert_called_once_with(keep_graph=True)
+        registry.assert_called_once_with()
+
+    def test_w8a8_preserves_batched_prequantized_input_shape(self):
+        q = Mock(shape=(2, 3, 128))
+        scale = Mock(shape=(2, 3, 1))
+        output = Mock()
+        gemm = Mock(return_value=output)
+        fn = load(
+            "python/sglang/srt/layers/quantization/w8a8_int8.py",
+            "apply",
+            {
+                "use_intel_amx_backend": lambda _: False,
+                "_is_cpu_arm64": False,
+                "int8_scaled_mm": gemm,
+            },
+            owner="W8A8Int8LinearMethod",
+        )
+        layer = NS(weight=NS(shape=(128, 256)), weight_scale=object())
+        fn(None, layer, (DType.BF16, q, scale))
+        q.view.assert_called_once_with(-1, 128)
+        scale.view.assert_called_once_with(-1, 1)
+        self.assertIs(gemm.call_args.args[0], q.view.return_value)
+        output.view.assert_called_once_with([2, 3, 256])
+
+    def test_moe_runner_conversion_matches_fused_execution_signature(self):
+        import copy
+        import inspect
+
+        runner = ast.parse(
+            (ROOT / "python/sglang/srt/layers/moe/moe_runner/triton.py").read_text()
+        )
+        source = ast.parse(
+            (
+                ROOT
+                / "python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py"
+            ).read_text()
+        )
+        sequence = copy.deepcopy(
+            next(
+                n
+                for n in source.body
+                if isinstance(n, ast.FunctionDef)
+                and n.name == "_fused_moe_kernel_sequence"
+            )
+        )
+        sequence.body = [ast.Pass()]
+        namespace = {}
+        exec("from __future__ import annotations\n" + ast.unparse(sequence), namespace)
+        call = next(
+            n
+            for n in ast.walk(runner)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == sequence.name
+        )
+        inspect.signature(namespace[sequence.name]).bind(
+            *[None] * len(call.args), **{k.arg: None for k in call.keywords}
+        )
+        converter = next(
+            n
+            for n in runner.body
+            if isinstance(n, ast.FunctionDef)
+            and n.name == "pre_permute_standard_to_triton"
+        )
+        unpack = next(
+            n
+            for n in converter.body
+            if isinstance(n, ast.Assign)
+            and isinstance(n.value, ast.Call)
+            and isinstance(n.value.func, ast.Name)
+            and n.value.func.id == "_prepare_fused_moe_run"
+        )
+        prepare = next(
+            n
+            for n in source.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_prepare_fused_moe_run"
+        )
+        returned = next(n for n in prepare.body if isinstance(n, ast.Return))
+        self.assertEqual(len(unpack.targets[0].elts), len(returned.value.elts))
+
+    def test_moe_activation_reaches_kernel_sequence(self):
+        for name, inplace in (
+            ("inplace_fused_experts", True),
+            ("outplace_fused_experts", False),
+        ):
+            impl = Mock()
+            fn = load(
+                "python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py",
+                name,
+                {
+                    "register_custom_op": lambda *a, **kw: lambda fn: fn,
+                    "fused_experts_impl": impl,
+                },
+            )
+            fn(*[object() for _ in range(5)], activation="gelu")
+            self.assertEqual(impl.call_args.args[7:9], (inplace, "gelu"))
+
+    def test_mctlass_rejects_unsupported_output_semantics(self):
+        path = ROOT / "python/sglang/kernels/ops/moe/fused_moe_triton_kernels.py"
+        tree = ast.parse(path.read_text())
+        fn = next(
+            n
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "invoke_fused_moe_kernel"
+        )
+        assignment = next(
+            n
+            for n in fn.body
+            if isinstance(n, ast.Assign)
+            and any(
+                isinstance(t, ast.Name) and t.id == "mctlass_output_supported"
+                for t in n.targets
+            )
+        )
+        code = compile(
+            ast.Module(body=[assignment], type_ignores=[]), str(path), "exec"
+        )
+        ns = dict(
+            bias=None,
+            block_shape=None,
+            C=NS(is_contiguous=lambda: True, dtype=TorchStub.bfloat16),
+            torch=TorchStub,
+            c_sorted=False,
+            fuse_add_to_output=False,
+            mask_output=False,
+            lora_preserve_base=False,
+            fuse_sum_all_reduce=False,
+            fuse_swiglu=False,
+        )
+        exec(code, ns)
+        self.assertTrue(ns["mctlass_output_supported"])
+        for name, value in (
+            ("bias", object()),
+            ("block_shape", [128, 128]),
+            ("C", NS(is_contiguous=lambda: False)),
+            ("c_sorted", True),
+            ("mask_output", True),
+            ("fuse_add_to_output", True),
+            ("lora_preserve_base", True),
+            ("fuse_sum_all_reduce", True),
+            ("fuse_swiglu", True),
+        ):
+            with patch.dict(ns, {name: value}):
+                exec(code, ns)
+                self.assertFalse(ns["mctlass_output_supported"], name)
+
+    def test_mctlass_int8_dispatch_preserves_scales_and_route_weights(self):
+        class Tensor:
+            dtype = DType.BF16
+            shape = (5, 2, 8)
+
+            @property
+            def ndim(self):
+                return len(self.shape)
+
+            def stride(self, dim):
+                return 1
+
+            def is_contiguous(self):
+                return True
+
+            def size(self, dim):
+                return self.shape[dim]
+
+            def view(self, *shape):
+                return self
+
+            def contiguous(self):
+                return self
+
+            def numel(self):
+                return 10
+
+        a, b, c = Tensor(), Tensor(), Tensor()
+        a.shape = (5, 8)
+        b.shape = (3, 8, 8)
+        weights, ids = Tensor(), Tensor()
+        scale_a, scale_b = Tensor(), Tensor()
+        scale_a.shape = (5, 1)
+        scale_b.shape = (3, 8)
+        gemm = Mock()
+        triton_kernel = MagicMock()
+        ns = {
+            "torch": NS(bfloat16=DType.BF16, float16=object()),
+            "tl": NS(bfloat16=object()),
+            "triton": NS(cdiv=lambda a, b: (a + b - 1) // b),
+            "_is_maca": True,
+            "enable_mctlass_fused_moe": True,
+            "enable_mctlass_fused_moe_python_api": True,
+            "per_token_quant_int8": lambda x: (a, scale_a),
+            "envs": NS(
+                ENABLE_MACA_SGLANG_FUSED_MOE_MCTLASS_W4A16=NS(get=lambda: False)
+            ),
+            "gemm": gemm,
+            "fused_moe_kernel": triton_kernel,
+            "is_arch_support_pdl": lambda: False,
+        }
+        fn = load(
+            "python/sglang/kernels/ops/moe/fused_moe_triton_kernels.py",
+            "invoke_fused_moe_kernel",
+            ns,
+        )
+        for python_api in (True, False):
+            with self.subTest(python_api=python_api):
+                ns["enable_mctlass_fused_moe_python_api"] = python_api
+                gemm.reset_mock()
+                triton_kernel.reset_mock()
+                fn(
+                    a,
+                    b,
+                    None,
+                    c,
+                    None,
+                    scale_b,
+                    None,
+                    weights,
+                    ids,
+                    Tensor(),
+                    Tensor(),
+                    Tensor(),
+                    True,
+                    2,
+                    {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 8, "BLOCK_SIZE_K": 8},
+                    object(),
+                    use_fp8_w8a8=False,
+                    use_int8_w8a8=True,
+                    use_int8_w8a16=False,
+                    use_int4_w4a8=False,
+                    use_int4_w4a16=False,
+                    per_channel_quant=True,
+                    filter_expert=True,
+                )
+                if python_api:
+                    args = gemm.call_args.args
+                    self.assertIs(args[9], scale_a)
+                    self.assertIs(args[10], scale_b)
+                    self.assertIs(args[12], weights)
+                    self.assertTrue(args[-1])
+                    self.assertTrue(gemm.call_args.kwargs["filter_expert"])
+                    triton_kernel.__getitem__.assert_not_called()
+                else:
+                    gemm.assert_not_called()
+                    launch = triton_kernel.__getitem__.return_value
+                    launch.assert_called_once()
+                    self.assertIs(launch.call_args.args[6], scale_a)
+                    self.assertIs(launch.call_args.args[7], scale_b)
+                    self.assertIs(launch.call_args.args[8], weights)
+
+    def test_mctlass_mxfp4_queries_each_stage_and_aligns_down_tile(self):
+        path = (
+            ROOT / "python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py"
+        )
+        tree = ast.parse(path.read_text())
+        fn = next(
+            n
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_fused_moe_kernel_sequence"
+        )
+        calls = [
+            n
+            for n in ast.walk(fn)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "get_kernel_m"
+        ]
+        packed = [
+            n for n in calls if any(k.arg == "is_b_e2m1fp4x2" for k in n.keywords)
+        ]
+        self.assertEqual(len(packed), 2)
+        self.assertTrue(
+            all(any(k.arg == "mul_weight" for k in n.keywords) for n in packed)
+        )
+        # Execute the production re-alignment branch with intentionally different tiles.
+        down_branch = next(
+            n
+            for n in ast.walk(fn)
+            if isinstance(n, ast.If)
+            and ast.unparse(n.test) == "down_m != stage1_config['BLOCK_SIZE_M']"
+        )
+        align = Mock(return_value=("tokens", "experts", "padded"))
+        ns = dict(
+            down_m=64,
+            stage1_config={"BLOCK_SIZE_M": 16},
+            moe_align_block_size=align,
+            topk_ids=object(),
+            E=3,
+        )
+        exec(
+            compile(ast.Module(body=[down_branch], type_ignores=[]), str(path), "exec"),
+            ns,
+        )
+        self.assertEqual(ns["sorted_token_ids"], "tokens")
+        align.assert_called_once_with(ns["topk_ids"], 64, 3)
+
+    def test_triton_kernels_do_not_capture_host_platform_flags(self):
+        path = ROOT / "python/sglang/kernels/ops/moe/fused_moe_triton_kernels.py"
+        tree = ast.parse(path.read_text())
+        platform_probes = {"is_maca", "is_cuda", "is_hip", "is_cpu"}
+        host_flags = {
+            target.id
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id in platform_probes
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+        for fn in tree.body:
+            if not isinstance(fn, ast.FunctionDef) or not any(
+                isinstance(decorator, ast.Attribute)
+                and isinstance(decorator.value, ast.Name)
+                and decorator.value.id == "triton"
+                and decorator.attr == "jit"
+                for decorator in fn.decorator_list
+            ):
+                continue
+            referenced_flags = {
+                node.id
+                for node in ast.walk(fn)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+            } & host_flags
+            self.assertFalse(
+                referenced_flags,
+                f"{fn.name} captures non-constexpr host flags: {referenced_flags}",
+            )
+
+    def test_quantizers_keep_empty_groups_on_original_device(self):
+        ns = {
+            "torch": TorchStub,
+            "fp8_dtype": DType.FP8,
+            "_mcoplib_per_token_cast_to_fp8": lambda *a: None,
+            "per_token_cast_to_fp8": lambda x: (None, None),
+        }
+        fn = load(
+            "python/sglang/kernels/ops/quantization/fp8_kernel.py",
+            "per_token_cast_to_fp8_3d",
+            ns,
+        )
+        x = NS(shape=(0, 2, 256), device="cuda:3", dim=lambda: 3)
+        with (
+            patch.object(
+                TorchStub,
+                "empty_like",
+                create=True,
+                side_effect=lambda x, dtype: TorchStub.empty(x.shape, dtype, x.device),
+            ),
+            patch.object(TorchStub, "float32", DType.BF16, create=True),
+        ):
+            q, scales = fn(x)
+        self.assertEqual((q.shape, scales.shape), ((0, 2, 256), (0, 2, 2)))
+        self.assertEqual((q.device, scales.device), ("cuda:3", "cuda:3"))
+
+    def test_maca_mqa_schedule_does_not_read_device_scalar(self):
+        context_lens = Mock()
+        context_lens.item.side_effect = RuntimeError("host sync during capture")
+        schedule = object()
+
+        def backend(lengths, block_kv, num_sms, *, workers_per_sm=None):
+            if workers_per_sm is None:
+                lengths.item()
+            self.assertEqual((block_kv, num_sms, workers_per_sm), (64, 80, 8))
+            return schedule
+
+        ns = {"is_maca": lambda: True, "inspect": inspect}
+        fn = load(
+            "python/sglang/srt/layers/deep_gemm_wrapper/entrypoint.py",
+            "get_paged_mqa_logits_metadata",
+            ns,
+        )
+        with patch.dict(
+            sys.modules, {"deep_gemm": NS(get_paged_mqa_logits_metadata=backend)}
+        ):
+            self.assertIs(fn(context_lens, 64, 80), schedule)
+        context_lens.item.assert_not_called()
+
+    def test_nvidia_mqa_schedule_preserves_three_argument_api(self):
+        schedule = object()
+        lengths = object()
+
+        def backend(context_lens, block_kv, num_sms):
+            self.assertIs(context_lens, lengths)
+            self.assertEqual((block_kv, num_sms), (64, 80))
+            return schedule
+
+        fn = load(
+            "python/sglang/srt/layers/deep_gemm_wrapper/entrypoint.py",
+            "get_paged_mqa_logits_metadata",
+            {"is_maca": lambda: False, "inspect": inspect},
+        )
+        with patch.dict(
+            sys.modules, {"deep_gemm": NS(get_paged_mqa_logits_metadata=backend)}
+        ):
+            self.assertIs(fn(lengths, 64, 80), schedule)
+
+    def test_legacy_maca_mqa_schedule_preserves_backend_defaults(self):
+        schedule = object()
+
+        def backend(context_lens, block_kv, num_sms, blocks_per_split=4):
+            self.assertEqual((block_kv, num_sms, blocks_per_split), (64, 80, 4))
+            return schedule
+
+        fn = load(
+            "python/sglang/srt/layers/deep_gemm_wrapper/entrypoint.py",
+            "get_paged_mqa_logits_metadata",
+            {"is_maca": lambda: True, "inspect": inspect},
+        )
+        with patch.dict(
+            sys.modules, {"deep_gemm": NS(get_paged_mqa_logits_metadata=backend)}
+        ):
+            self.assertIs(fn(object(), 64, 80), schedule)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -802,6 +802,8 @@ class VisionFlashInferAttention(nn.Module):
         _, _, head_size = q.shape
         scale = softmax_scale if softmax_scale is not None else head_size**-0.5
 
+        from flashinfer.prefill import cudnn_batch_prefill_with_kv_cache
+
         output, _ = cudnn_batch_prefill_with_kv_cache(
             q,
             k,

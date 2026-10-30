@@ -1,3 +1,4 @@
+import inspect
 import logging
 from contextlib import contextmanager
 from typing import Any, Optional, Tuple
@@ -12,36 +13,62 @@ from sglang.srt.layers.deep_gemm_wrapper.configurer import (  # noqa: F401
     DEEPGEMM_SCALE_UE8M0,
     ENABLE_JIT_DEEPGEMM,
 )
+from sglang.srt.utils.device import is_maca
 
 logger = logging.getLogger(__name__)
 
 if ENABLE_JIT_DEEPGEMM:
     import deep_gemm
-    from deep_gemm.utils.layout import (
-        get_mn_major_tma_aligned_tensor as _get_mn_major_tma_aligned_tensor,
-    )
+
+    if DEEPGEMM_NEED_TMA_ALIGNED_SCALES:
+        from deep_gemm.utils.layout import (
+            get_mn_major_tma_aligned_tensor as _get_mn_major_tma_aligned_tensor,
+        )
 
     def get_mn_major_tma_aligned_tensor(sf: torch.Tensor) -> torch.Tensor:
-        """Transform ``sf`` into an MN-major, TMA-aligned layout for DeepGEMM.
+        """Return the scale layout required by the active DeepGEMM backend."""
+        if not DEEPGEMM_NEED_TMA_ALIGNED_SCALES:
+            # Non-TMA paths consume the native scale layout.
+            return sf
 
-        When ``sf`` is already in that layout, sgl-deep-gemm's fast path
-        (<= 0.1.4.post1) returns a NON-OWNING ``torch::from_blob`` alias of
-        ``sf`` across the TVM-FFI boundary. Callers rebind the result over
-        their only reference (``x = get_mn_major_tma_aligned_tensor(x)``),
-        which frees the storage while the GEMM still reads through the alias
-        -- a use-after-free that surfaces as NaN logits or "pointer resides
-        on host memory" during CUDA graph capture once the allocator reuses
-        the block. Hand back ``sf`` itself in that case so ownership is
-        preserved.
-        """
         out = _get_mn_major_tma_aligned_tensor(sf)
         if out.data_ptr() == sf.data_ptr():
+            # Some versions return a non-owning alias. Preserve the input
+            # tensor so its storage remains alive for the GEMM.
             assert out.shape == sf.shape and out.stride() == sf.stride()
             return sf
         return out
 
 
 _SANITY_CHECK = envs.SGLANG_DEEPGEMM_SANITY_CHECK.get()
+
+# MetaX DeepGEMM accepts a backend override; the upstream API does not.
+_deep_gemm_backend_kwargs = {"backend": "torch_bf16"} if is_maca() else {}
+
+
+def get_paged_mqa_logits_metadata(
+    context_lens: torch.Tensor,
+    block_kv: int,
+    num_sms: int,
+    indices: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    import deep_gemm
+
+    # Pin worker density where supported; legacy APIs keep their defaults.
+    kwargs = {}
+    if (
+        is_maca()
+        and "workers_per_sm"
+        in inspect.signature(deep_gemm.get_paged_mqa_logits_metadata).parameters
+    ):
+        kwargs["workers_per_sm"] = 8
+    if indices is not None:
+        return deep_gemm.get_paged_mqa_logits_metadata(
+            context_lens, block_kv, num_sms, indices, **kwargs
+        )
+    return deep_gemm.get_paged_mqa_logits_metadata(
+        context_lens, block_kv, num_sms, **kwargs
+    )
 
 
 # TODO maybe rename these functions
@@ -84,6 +111,7 @@ def grouped_gemm_nt_f8f8bf16_masked(
                 out,
                 masked_m,
                 expected_m,
+                **_deep_gemm_backend_kwargs,
                 **fp4_kwargs,
                 **(
                     dict(
@@ -155,7 +183,7 @@ def grouped_gemm_nt_f8f8bf16_contig(
 
     with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
         deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-            lhs, rhs, out, m_indices, **fp4_kwargs
+            lhs, rhs, out, m_indices, **_deep_gemm_backend_kwargs, **fp4_kwargs
         )
 
 
@@ -240,6 +268,7 @@ def gemm_nt_f8f8bf16(
             rhs,
             out,
             **({"recipe": recipe} if recipe is not None else {}),
+            **_deep_gemm_backend_kwargs,
         )
 
 
@@ -292,6 +321,10 @@ def tf32_hc_prenorm_gemm(
 ):
     if x.shape[0] == 0:
         return
+
+    # MHC prenorm can be enabled independently of the JIT GEMM wrapper.
+    import deep_gemm
+
     deep_gemm.tf32_hc_prenorm_gemm(x, fn, out, sqrsum, num_splits=num_splits)
 
 

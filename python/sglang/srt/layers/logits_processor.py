@@ -883,37 +883,23 @@ class LogitsProcessor(nn.Module):
             or logits_metadata.forward_mode.is_target_verify()
             or logits_metadata.forward_mode.is_draft_extend_v2()
         ):
-            draft_extend_select_index = logits_metadata.draft_extend_select_index
-            if draft_extend_select_index is not None:
-                # The draft-extend graph returns LAST hidden states alongside
-                # selected logits. Build selected variants for every hidden-state
-                # representation; FULL capture below still uses the original
-                # unpruned tensors.
-                pruned_states = hidden_states[draft_extend_select_index]
-                pruned_states_before_norm = (
-                    hidden_states_before_norm[draft_extend_select_index]
-                    if hidden_states_before_norm is not None
-                    else None
-                )
-            else:
-                pruned_states = hidden_states
-                pruned_states_before_norm = hidden_states_before_norm
-            if aux_hidden_states is not None:
-                if draft_extend_select_index is not None:
-                    aux_pruned_states = (
-                        aux_hidden_states[draft_extend_select_index]
-                        if isinstance(aux_hidden_states, torch.Tensor)
-                        else [
-                            hidden[draft_extend_select_index]
-                            for hidden in aux_hidden_states
-                        ]
-                    )
-                else:
-                    aux_pruned_states = (
-                        aux_hidden_states
-                        if isinstance(aux_hidden_states, torch.Tensor)
-                        else [hidden for hidden in aux_hidden_states]
-                    )
+            # An idle DP rank may carry padded hidden states for collectives.
+            # Its local logits and every LAST-capture view have zero rows.
+            rows = (
+                slice(0, 0)
+                if logits_metadata.forward_mode.is_idle()
+                else logits_metadata.draft_extend_select_index
+            )
+            pruned_states = hidden_states if rows is None else hidden_states[rows]
+            pruned_states_before_norm = hidden_states_before_norm
+            aux_pruned_states = aux_hidden_states
+            if rows is not None:
+                if hidden_states_before_norm is not None:
+                    pruned_states_before_norm = hidden_states_before_norm[rows]
+                if isinstance(aux_hidden_states, torch.Tensor):
+                    aux_pruned_states = aux_hidden_states[rows]
+                elif aux_hidden_states is not None:
+                    aux_pruned_states = [hidden[rows] for hidden in aux_hidden_states]
             sample_indices = None
             input_logprob_indices = None
 

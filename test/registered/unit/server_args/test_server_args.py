@@ -5798,14 +5798,11 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
 
 
 class TestPrefillWeightVersionCompatibility(CustomTestCase):
+    @envs.SGLANG_RUST_SERVER.override(False)
     def test_untracked_kv_paths_rejected(self) -> None:
         """Reject paths that load or produce KV without preserving provenance:
         KV restored from a host or storage tier carries no weight version, and
         PD prefill workers do not stamp prompt tokens yet."""
-        # Rust-server mode refuses the flag before the dLLM and speculative
-        # checks, with a message this regex also accepts, so pin the mode
-        # against an inherited SGLANG_RUST_SERVER=1.
-        self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
         flag = "enable-prefill-weight-versions"
         for overrides, message in [
             ({"enable_unified_memory": True}, flag),
@@ -5826,10 +5823,8 @@ class TestPrefillWeightVersionCompatibility(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     handle_cache_compatibility(args)
 
+    @envs.SGLANG_RUST_SERVER.override(False)
     def test_a_plain_engine_is_accepted(self) -> None:
-        # Rust-server mode refuses the flag, so pin the mode against an inherited
-        # SGLANG_RUST_SERVER=1.
-        self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
         handle_cache_compatibility(
             ServerArgs(model_path="dummy", enable_prefill_weight_versions=True)
         )

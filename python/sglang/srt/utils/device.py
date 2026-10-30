@@ -40,6 +40,8 @@ from sglang.srt.utils.common import check_pkg_version_at_least, get_bool_env_var
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "get_mxgpu_memory_capacity",
+    "is_maca",
     "is_hip",
     "FP8_E4M3_MAX",
     "FP8_E4M3_MIN",
@@ -1044,7 +1046,9 @@ def get_device_memory_capacity(device: str = None):
             return mem_bytes / (1 << 20)  # bytes -> MiB
         return None
     if is_cuda():
-        gpu_mem = get_nvgpu_memory_capacity()
+        gpu_mem = (
+            get_mxgpu_memory_capacity() if is_maca() else get_nvgpu_memory_capacity()
+        )
     elif is_hip():
         gpu_mem = get_amdgpu_memory_capacity()
     elif device == "mps":
@@ -1576,3 +1580,24 @@ def init_cublas():
     b = torch.ones((16, 16), dtype=dtype, device=device)
     c = a @ b
     return c
+
+
+def is_maca() -> bool:
+    return "metax" in torch.__version__
+
+
+def get_mxgpu_memory_capacity():
+    try:
+        output = subprocess.check_output(["mx-smi", "--show-memory"], text=True)
+    except FileNotFoundError as error:
+        raise RuntimeError(
+            "mx-smi not found. Ensure MACA drivers are installed and accessible."
+        ) from error
+    memory_values = [
+        float(line.split()[3]) / 1024
+        for line in output.splitlines()
+        if "vis_vram total" in line
+    ]
+    if not memory_values:
+        raise ValueError("No GPU memory values found in mx-smi output.")
+    return min(memory_values)

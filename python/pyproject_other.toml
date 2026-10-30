@@ -307,15 +307,7 @@ rust-extensions = ["multimodal"]
 "sglang.multimodal_gen" = [".claude/*"]
 
 [tool.setuptools.packages.find]
-exclude = [
-  "assets*",
-  "benchmark*",
-  "docs*",
-  "dist*",
-  "playground*",
-  "scripts*",
-  "tests*",
-]
+include = ["sglang", "sglang.*"]
 
 [tool.wheel]
 exclude = [
@@ -331,6 +323,6 @@ exclude = [
 [tool.setuptools_scm]
 root = ".."
 version_file = "sglang/_version.py"
-git_describe_command = ["python3", "scripts/release/get_version_tag.py"]
+git_describe_command = ["python3", "scripts/release/get_version_tag.py", "--scm-describe"]
 # Allow editable installs even when .git metadata is not available.
-fallback_version = "0.0.0.dev0"
+fallback_version = "1.0.0"
