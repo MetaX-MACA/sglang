@@ -1,6 +1,7 @@
 from typing import Optional
 
 import torch
+from sgl_kernel.platform import is_maca
 
 
 def moe_align_block_size(
@@ -239,4 +240,45 @@ def fused_qk_norm_rope(
         high,
         attention_factor,
         rotary_dim if rotary_dim is not None else head_dim,
+    )
+
+
+def fused_moe_gate_opt(
+    gating_outputs: torch.Tensor,
+    correction_bias: torch.Tensor,
+    out_routing_weights: torch.Tensor,
+    out_selected_experts: torch.Tensor,
+    topk: int = None,
+    renormalize: bool = None,
+    num_expert_group: int = None,
+    topk_group: int = None,
+    num_shared_experts: Optional[int] = None,
+    scale_factor: Optional[float] = None,
+) -> int:
+    if is_maca():
+        from mcoplib.op import fused_moe_gate_opt as mcoplib_fused_moe_gate_opt
+
+        return mcoplib_fused_moe_gate_opt(
+            gating_outputs,
+            correction_bias,
+            out_routing_weights,
+            out_selected_experts,
+            topk,
+            renormalize,
+            num_expert_group,
+            topk_group,
+            num_shared_experts,
+            scale_factor,
+        )
+    return torch.ops.sgl_kernel.fused_moe_gate_opt.default(
+        gating_outputs,
+        correction_bias,
+        out_routing_weights,
+        out_selected_experts,
+        topk,
+        renormalize,
+        num_expert_group,
+        topk_group,
+        num_shared_experts,
+        scale_factor,
     )

@@ -204,7 +204,7 @@ def cutlass_w4_run_moe_ep_preproess(topk_ids: torch.Tensor):
         return src2dst
     sorted_topk_ids, reorder_ids = torch.sort(topk_ids.view(-1), stable=True)
 
-    BLOCK_SIZE = 512
+    BLOCK_SIZE = 256
     grid = (triton.cdiv(topk_ids.numel(), BLOCK_SIZE),)
     compute_src2dst_triton_kernel[grid](
         sorted_topk_ids, reorder_ids, src2dst, topk_ids.numel(), BLOCK_SIZE

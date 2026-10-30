@@ -7,7 +7,6 @@ Runtime decisions (capability, SM count, feature support) read
 from __future__ import annotations
 
 import logging
-import os
 import re
 import subprocess
 from typing import List
@@ -55,10 +54,9 @@ def _jit_cuda_version() -> tuple[int, ...]:
     `sm_120f`, which nvcc 12.8 rejects. Falls back to `torch.version.cuda` when
     nvcc cannot be probed.
     """
-    # toolchain imports this module at load time, so its import stays local.
-    from sglang.kernels.jit.utils.compile.toolchain import cuda_home
+    from sglang.kernels.jit.utils.compile.toolchain import device_compiler_path
 
-    nvcc = os.path.join(cuda_home(), "bin", "nvcc")
+    nvcc = device_compiler_path()
     try:
         output = subprocess.check_output([nvcc, "--version"], text=True)
         match = re.search(r"release (\d+)\.(\d+)", output)

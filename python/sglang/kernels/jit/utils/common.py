@@ -81,6 +81,11 @@ def is_sail_runtime() -> bool:
     return bool(torch.cuda.is_available() and "ZW" in torch.cuda.get_device_name())
 
 
+@cache_once
+def is_maca_runtime() -> bool:
+    return "metax" in torch.__version__
+
+
 _REGISTERED_CLASSES: Dict[type, type] = {}
 
 

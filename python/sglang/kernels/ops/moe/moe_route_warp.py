@@ -23,6 +23,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
+    is_maca_runtime,
     load_jit,
     make_cpp_args,
 )
@@ -81,8 +82,8 @@ def _jit_route_warp_module(
 
 
 def _device_ok() -> bool:
-    # redux.sync needs SM80+; the kernel is CUDA-only.
-    return current_arch().is_sm_at_least(8)
+    # This NVIDIA router embeds PTX; MACA keeps the Triton routing path.
+    return not is_maca_runtime() and current_arch().is_sm_at_least(8)
 
 
 @functools.cache
