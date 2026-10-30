@@ -84,3 +84,11 @@ register_kernel(
         ),
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="kvcache.dsa_get_batched_k",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.kvcache.dsa_index_k_cache:GetBatchedK.execute",
+    )
+)

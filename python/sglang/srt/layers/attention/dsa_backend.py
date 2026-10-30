@@ -29,6 +29,8 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_spec,
 )
+from sglang.srt.utils.common import get_bool_env_var
+from sglang.srt.utils.device import is_maca
 
 logger = logging.getLogger(__name__)
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
@@ -755,10 +757,12 @@ class DeepseekSparseAttnBackend(
         return flash_mla_sparse_fwd_small_heads(*args)
 
     def _call_flash_mla_sparse_fwd(self, **kwargs):
-        from sglang.kernels.ops.attention.flash_mla_interface import (
-            flash_mla_sparse_fwd,
-        )
-
+        if is_maca():
+            from flash_mla import flash_mla_sparse_fwd
+        else:
+            from sglang.kernels.ops.attention.flash_mla_interface import (
+                flash_mla_sparse_fwd,
+            )
         return flash_mla_sparse_fwd(**kwargs)
 
     def _call_flash_mla_with_kvcache(self, **kwargs):
@@ -783,7 +787,7 @@ class DeepseekSparseAttnBackend(
         seed_dsa_topk_from_draft_extend: bool = False,
     ):
         super().__init__()
-        self.forward_metadata: DSAMetadata
+        self.forward_metadata: Optional[DSAMetadata] = None
         self.device = model_runner.device
         assert isinstance(model_runner.page_size, int)
         self.num_splits = (
@@ -1876,7 +1880,7 @@ class DeepseekSparseAttnBackend(
                         else None
                     ),
                 )
-                if use_flashmla_kv and not _is_xpu
+                if use_flashmla_kv and not _is_xpu and not is_maca()
                 else None
             ),
             paged_mqa_schedule_metadata=paged_mqa_schedule_metadata,
@@ -2232,7 +2236,7 @@ class DeepseekSparseAttnBackend(
             self._compute_flashmla_metadata(
                 cache_seqlens=dsa_cache_seqlens_int32, seq_len_q=1
             )
-            if self.dsa_decode_impl == "flashmla_kv"
+            if self.dsa_decode_impl == "flashmla_kv" and not is_maca()
             else None
         )
         dsa_cu_seqlens_k = compute_cu_seqlens(dsa_cache_seqlens_int32)
@@ -2616,7 +2620,7 @@ class DeepseekSparseAttnBackend(
             effective_n_per_batch=effective_n_per_batch,
         )
 
-        if self.dsa_decode_impl == "flashmla_kv":
+        if self.dsa_decode_impl == "flashmla_kv" and not is_maca():
             flashmla_metadata = metadata.flashmla_metadata.slice(
                 slice(0, seqlens_expanded_size + 1)
             )
@@ -3470,7 +3474,14 @@ class DeepseekSparseAttnBackend(
             # they ever diverge.
             topk_length = None
 
-        if use_small_heads:
+        vendor_kwargs = {}
+        if is_maca() and get_bool_env_var("MX_ENABLE_FLASH_MLA_OPT", default="false"):
+            vendor_kwargs["indices_all_valid_per_q"] = (indices_input != -1).all(
+                dim=-1, keepdim=True
+            )
+        if sink_input is not None or not is_maca():
+            vendor_kwargs["attn_sink"] = sink_input
+        if use_small_heads and not is_maca():
             o, _, _ = self._call_flash_mla_sparse_fwd_small_heads(
                 q_input,
                 kv_cache,
@@ -3487,8 +3498,8 @@ class DeepseekSparseAttnBackend(
                 indices=indices_input,
                 sm_scale=sm_scale,
                 d_v=v_head_dim,
-                attn_sink=sink_input,
                 topk_length=topk_length,
+                **vendor_kwargs,
             )
 
         # Trim output back to original num_heads if we padded
@@ -3972,6 +3983,59 @@ class DeepseekSparseAttnBackend(
                 eager_bufs[target] = buf
         return buf[:rows]
 
+    def _forward_flashmla_kv_maca(
+        self,
+        q_all: torch.Tensor,
+        kv_cache: torch.Tensor,
+        v_head_dim: int,
+        sm_scale: float,
+        layer,
+        metadata: DSAMetadata,
+        page_table_1,
+    ) -> torch.Tensor:
+        from flash_mla import flash_mla_with_kvcache, get_mla_metadata
+
+        sched_meta, _ = get_mla_metadata()
+        q_all = q_all.view(-1, 1, layer.tp_q_head_num, layer.head_dim)
+        if self.dsa_kv_cache_store_fp8:
+            # MACA's packed FP8 decode consumes the absorbed NoPE query.
+            q_all = q_all[..., : self.kv_lora_rank]
+        num_q_heads = q_all.shape[2]
+        target_q_heads = self.flashmla_kv_num_q_heads
+        if target_q_heads != num_q_heads:
+            q_input = q_all.new_zeros(
+                q_all.shape[0], q_all.shape[1], target_q_heads, q_all.shape[3]
+            )
+            q_input[:, :, :num_q_heads, :] = q_all
+        else:
+            q_input = q_all
+
+        assert self.physical_page_size == 64, "only page size 64 is supported"
+        kv_cache = kv_cache.view(-1, self.physical_page_size, 1, self.kv_cache_dim)
+        indices = page_table_1.unsqueeze(1)
+        assert indices.shape[-1] == self.dsa_index_topk
+        kwargs = {}
+        if get_bool_env_var("MX_ENABLE_FLASH_MLA_OPT", default="true"):
+            kwargs["indices_all_valid_per_q"] = (indices != -1).all(
+                dim=-1, keepdim=True
+            )
+        o, _ = flash_mla_with_kvcache(
+            q=q_input,
+            k_cache=kv_cache,
+            cache_seqlens=metadata.dsa_cache_seqlens_int32,
+            head_dim_v=v_head_dim,
+            tile_scheduler_metadata=sched_meta,
+            num_splits=None,
+            softmax_scale=sm_scale,
+            indices=indices,
+            block_table=torch.empty(
+                (q_all.shape[0], 0), dtype=torch.int32, device=q_all.device
+            ),
+            is_fp8_kvcache=self.dsa_kv_cache_store_fp8,
+            **kwargs,
+        )
+        return o[:, :, :num_q_heads, :]
+
     def _forward_flashmla_kv(
         self,
         q_all: torch.Tensor,
@@ -3986,6 +4050,14 @@ class DeepseekSparseAttnBackend(
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         # dcp_partial: DCP decode, q gathered from the group attends over this
         # rank's KV shard; returns (o, lse) for the merge instead of o.
+        if is_maca():
+            if dcp_partial:
+                raise NotImplementedError(
+                    "MACA DSA FlashMLA does not support DCP partial output"
+                )
+            return self._forward_flashmla_kv_maca(
+                q_all, kv_cache, v_head_dim, sm_scale, layer, metadata, page_table_1
+            )
         cache_seqlens = metadata.dsa_cache_seqlens_int32
         assert metadata.flashmla_metadata is not None
 
@@ -5127,6 +5199,10 @@ class DeepseekSparseAttnBackend(
     def get_indexer_metadata(
         self, layer_id: int, forward_batch: ForwardBatch
     ) -> DSAIndexerMetadata:
+        if self.forward_metadata is None:
+            if forward_batch.forward_mode.is_idle():
+                return None
+            raise RuntimeError("DSA metadata is missing for a non-idle indexer forward")
         force_unfused = not self.use_fused_topk or (
             self.hisparse_coordinator is not None
             and (
@@ -5156,6 +5232,8 @@ class DeepseekSparseAttnBackend(
     ):
         if num_heads_q is None:
             num_heads_q = self.flashmla_kv_num_q_heads
+        if is_maca():
+            return None
 
         flashmla_metadata, num_splits = self._call_get_mla_metadata(
             cache_seqlens=cache_seqlens,

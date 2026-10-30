@@ -210,3 +210,12 @@ for _mod, _fn, _desc in _MUSE_SPARK_GFX950_KERNELS:
         )
     )
 del _mod, _fn, _desc
+
+
+register_kernel(
+    KernelSpec(
+        op="quantization.act_quant_int8",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.quantization.dsa_quant_k_cache:act_quant_int8",
+    )
+)

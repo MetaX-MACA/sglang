@@ -526,19 +526,21 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             )
 
             local_dense_layer_ids = [
-                l
-                for l in dense_layer_ids
-                if kvc.layer_info.start_layer <= l < kvc.layer_info.end_layer
+                layer_id
+                for layer_id in dense_layer_ids
+                if kvc.layer_info.start_layer <= layer_id < kvc.layer_info.end_layer
             ]
             local_sparse_layer_ids = [
-                l
-                for l in sparse_layer_ids
-                if kvc.layer_info.start_layer <= l < kvc.layer_info.end_layer
+                layer_id
+                for layer_id in sparse_layer_ids
+                if kvc.layer_info.start_layer <= layer_id < kvc.layer_info.end_layer
             ]
             num_dense = len(local_dense_layer_ids)
             num_sparse = len(local_sparse_layer_ids)
             num_indexer_k_only = sum(
-                1 for l in local_sparse_layer_ids if l in indexer_k_only_layer_ids
+                1
+                for layer_id in local_sparse_layer_ids
+                if layer_id in indexer_k_only_layer_ids
             )
             num_indexer_kv = num_sparse - num_indexer_k_only
 
@@ -703,9 +705,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             ),
             get_dsa_index_kpool(kvc.model_config.hf_config),
         )
-        element_size = torch._utils._element_size(
-            DSATokenToKVPool.index_k_with_scale_buffer_dtype
-        )
+        # index_bytes_per_token_for includes the selected storage dtype.
+        element_size = 1
         if _is_npu:
             from sglang.srt.mem_cache.kv_cache_dtype import (
                 QUANT_MODE_TOKEN_INT8,
@@ -849,9 +850,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                     ),
                     get_dsa_index_kpool(model_config.hf_config),
                 )
-                self._full_per_token += index_elements * torch._utils._element_size(
-                    DSATokenToKVPool.index_k_with_scale_buffer_dtype
-                )
+                self._full_per_token += index_elements
             self._swa_per_token = (
                 model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
             ) * kv_size

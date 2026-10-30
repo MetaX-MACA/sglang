@@ -158,9 +158,18 @@ class IndexKeyBufferInfo(msgspec.Struct, frozen=True, kw_only=True):
             raise ValueError(
                 f"index row bytes {page_bytes} must contain whole kernel pages of {self.kernel_page_bytes} bytes"
             )
+        # MACA INT8 index keys use the same 128 key bytes + FP32 scale layout.
+        storage_dtypes = (
+            (torch.uint8, torch.int8)
+            if self.key_layout is IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES
+            else (torch.uint8,)
+        )
+        storage_description = "/".join(
+            str(dtype).removeprefix("torch.") for dtype in storage_dtypes
+        )
         for layer, buffer in enumerate(buffers):
             if (
-                buffer.dtype != torch.uint8
+                buffer.dtype not in storage_dtypes
                 or buffer.ndim != 2
                 or buffer.shape[0] == 0
                 or buffer.shape[1] != page_bytes
@@ -168,14 +177,17 @@ class IndexKeyBufferInfo(msgspec.Struct, frozen=True, kw_only=True):
                 or buffer.device != buffers[0].device
             ):
                 raise ValueError(
-                    f"index buffer[{layer}]: expected contiguous uint8 index pages of {page_bytes} bytes "
+                    f"index buffer[{layer}]: expected contiguous {storage_description} index pages of {page_bytes} bytes "
                     f"on {buffers[0].device}, got {tuple(buffer.shape)} "
                     f"{buffer.dtype} on {buffer.device}, stride={buffer.stride()}"
                 )
 
     def page_views(self) -> tuple[torch.Tensor, ...]:
         if self.key_layout is IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES:
-            return self.buffers
+            return tuple(
+                buffer if buffer.dtype is torch.uint8 else buffer.view(torch.uint8)
+                for buffer in self.buffers
+            )
         return tuple(
             buffer.view(torch.uint8).reshape(-1, self.page_bytes)
             for buffer in self.buffers

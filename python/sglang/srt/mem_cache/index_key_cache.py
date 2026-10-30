@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -41,7 +41,10 @@ class IndexKeyCache:
         pool = self.pool
         return (
             num_pages,
-            pool.page_size // pool.index_kpool * pool.index_bytes_per_token,
+            pool.page_size
+            // pool.index_kpool
+            * pool.index_bytes_per_token
+            // torch._utils._element_size(pool.index_k_with_scale_buffer_dtype),
         )
 
     def _kernel_view(self, buffer: torch.Tensor) -> torch.Tensor:
@@ -70,14 +73,18 @@ class IndexKeyCache:
         src_loc_flat = src_loc.view(-1).long()
         tgt_page, tgt_offset = tgt_loc_flat // page_size, tgt_loc_flat % page_size
         src_page, src_offset = src_loc_flat // page_size, src_loc_flat % page_size
-        key_bytes = page_size * self.pool.index_key_bytes_per_token
+        key_elements = (
+            page_size
+            * self.pool.index_key_bytes_per_token
+            // torch._utils._element_size(self.pool.index_k_with_scale_buffer_dtype)
+        )
         for index_k in self.buffer:
             if index_k.shape[0] == 0:
                 continue
             index_k = self._kernel_view(index_k)
             # Each physical page stores all key bytes followed by all scale bytes.
             # Locations identify tokens; copying whole pages overwrites neighbors.
-            keys = index_k[:, :key_bytes]
+            keys = index_k[:, :key_elements]
             if _use_aiter_preshuffle:
                 tile = INDEXER_K_CACHE_PRESHUFFLE_TILE
                 keys = keys.view(
@@ -89,8 +96,9 @@ class IndexKeyCache:
             else:
                 keys = keys.view(index_k.shape[0], page_size, -1)
                 keys[tgt_page, tgt_offset] = keys[src_page, src_offset]
-            scales = index_k[:, key_bytes:].view(index_k.shape[0], page_size, -1)
-            scales[tgt_page, tgt_offset] = scales[src_page, src_offset]
+            if index_k.dtype is not torch.bfloat16:
+                scales = index_k[:, key_elements:].view(index_k.shape[0], page_size, -1)
+                scales[tgt_page, tgt_offset] = scales[src_page, src_offset]
 
     def get_local_buffer(self, layer_id: int) -> torch.Tensor:
         if self.pool.layer_transfer_counter is not None:
@@ -125,7 +133,7 @@ class IndexKeyCache:
         layer_id: int,
         loc: torch.Tensor,
         index_k: torch.Tensor,
-        index_k_scale: torch.Tensor,
+        index_k_scale: Optional[torch.Tensor],
     ) -> None:
         buf = self._kernel_view(self.buffer[layer_id - self.pool.start_layer])
         dsa_index_k_cache.SetKAndS.execute(
