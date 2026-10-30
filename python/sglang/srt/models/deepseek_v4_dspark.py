@@ -644,6 +644,8 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
     def _run_boundary_attention(
         self, hidden_states, positions, forward_batch, quantized
     ):
+        if forward_batch.forward_mode.is_idle():
+            return hidden_states
         return self.self_attn(
             positions, hidden_states, forward_batch, defer_all_reduce=True
         )

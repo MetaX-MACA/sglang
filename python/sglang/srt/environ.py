@@ -25,6 +25,22 @@ def _default_hip() -> bool:
         return False
 
 
+def _default_not_maca() -> bool:
+    """Lazy MACA detection for platform-conditional env defaults.
+
+    The 0.5.24 MACA port flipped several CUDA-oriented optimization defaults
+    off for MACA hardware; keep them enabled on every other platform. Same
+    contract as _default_hip(): stdlib-only at import time, resolved only when
+    the env var is unset and first read.
+    """
+    try:
+        import torch
+
+        return "metax" not in torch.__version__
+    except Exception:
+        return True
+
+
 _NON_UTF8_PREFIX = "base64:"
 
 
@@ -603,6 +619,8 @@ class Envs:
     # plane; off, or no such plane, keeps the NCCL all-gather.
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
+    # FlashInfer does not support the current DSpark temperature path yet.
+    SGLANG_DSPARK_KERNEL_SOFTMAX_TEMP = EnvStr("triton")
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
     # Static verify graphs with bs in [MIN_BS, MAX_BS] (MAX_BS 0: unbounded) run the
     # greedy accept and its bookkeeping as one kernel.
@@ -2158,7 +2176,7 @@ class Envs:
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
-    SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
+    SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(_default_not_maca)
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
     # Shard the ratio-1/2 index sources' dense prefill scores across the
     # attention-TP group and all-gather the selections, instead of every rank
@@ -2170,7 +2188,7 @@ class Envs:
     # Per-rank local query rows (after DP-attention sharding when enabled),
     # not request ISL.
     SGLANG_OPT_DSV4_NONPAGED_INDEXER_MIN_QUERY_TOKENS = EnvInt(8192)
-    SGLANG_OPT_USE_JIT_INDEXER_METADATA = EnvBool(True)
+    SGLANG_OPT_USE_JIT_INDEXER_METADATA = EnvBool(_default_not_maca)
     SGLANG_OPT_USE_ONLINE_COMPRESS = EnvBool(False)
     SGLANG_EXPERIMENTAL_ONLINE_C128_MTP = EnvBool(False)
     SGLANG_DSV4_COMPRESS_STATE_DTYPE = EnvStr("float32")
@@ -2249,7 +2267,9 @@ class Envs:
     SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
-    SGLANG_OPT_USE_MULTI_STREAM_OVERLAP = EnvBool(True)
+    SGLANG_OPT_USE_MULTI_STREAM_OVERLAP = EnvBool(_default_not_maca)
+    # Storage format for the DSV4 index cache.
+    SGLANG_DSV4_INDEX_CACHE_TYPE = EnvStr("int8")
 
     # ===================================================================
     # Inkling

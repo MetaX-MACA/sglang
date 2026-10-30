@@ -18,7 +18,9 @@ from sglang.kernels.ops.attention.dsv4.utils import make_name
 def _jit_main_q_indexer_rope_first_quant_module(
     dtype: torch.dtype, hadamard: bool, neox_style: bool
 ):
-    args = make_cpp_args(dtype, is_arch_support_pdl(), True, hadamard, neox_style)
+    args = make_cpp_args(
+        dtype, is_arch_support_pdl(), torch.float8_e4m3fn, True, hadamard, neox_style
+    )
     return load_jit(
         make_name(
             "main_q_indexer_rope_first_quant"

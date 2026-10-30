@@ -340,9 +340,21 @@ class SoftmaxTemp:
     def execute(cls, *args, **kwargs) -> torch.Tensor:
         if not inputs_on_cuda(*args, **kwargs):
             return cls.torch(*args, **kwargs)
-        if _flashinfer_softmax is not None:
+        backend = envs.SGLANG_DSPARK_KERNEL_SOFTMAX_TEMP.get().lower()
+        if backend == "triton":
+            return cls.triton(*args, **kwargs)
+        if backend == "torch":
+            return cls.torch(*args, **kwargs)
+        if backend == "flashinfer":
             return cls.flashinfer(*args, **kwargs)
-        return cls.triton(*args, **kwargs)
+        if backend == "auto" and _flashinfer_softmax is not None:
+            return cls.flashinfer(*args, **kwargs)
+        if backend == "auto":
+            return cls.triton(*args, **kwargs)
+        raise ValueError(
+            "SGLANG_DSPARK_KERNEL_SOFTMAX_TEMP must be one of "
+            f"auto, triton, torch, or flashinfer; got {backend!r}"
+        )
 
     @classmethod
     def torch(
