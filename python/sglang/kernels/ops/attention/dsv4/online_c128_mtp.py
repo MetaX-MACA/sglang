@@ -11,6 +11,9 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 
+ONLINE_C128_MAX_VERIFY_TOKENS = 8
+
+
 @cache_once
 def _jit_online_c128_mtp_module(
     head_dim: int,
@@ -36,6 +39,8 @@ def online_c128_mtp_write_prefix_states(
     kv_score_input: torch.Tensor,
     seq_lens: torch.Tensor,
     req_pool_indices: torch.Tensor,
+    verify_lens: torch.Tensor,
+    extend_start_loc: torch.Tensor,
     req_to_token: torch.Tensor,
     ape: torch.Tensor,
     state: torch.Tensor,
@@ -53,6 +58,8 @@ def online_c128_mtp_write_prefix_states(
         kv_score_input,
         seq_lens,
         req_pool_indices,
+        verify_lens,
+        extend_start_loc,
         req_to_token,
         ape,
         state,

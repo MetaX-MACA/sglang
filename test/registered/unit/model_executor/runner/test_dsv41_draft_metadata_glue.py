@@ -3,7 +3,9 @@
 constants), and the runner hands the graph the registry's out_cache_loc slot instead
 of the step's own tensor."""
 
+import gc
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -146,6 +148,111 @@ class TestRunnerGluesTheDraft(CustomTestCase):
         idle = SimpleNamespace(out_cache_loc=None)
         runner._glue_draft_inputs(idle, 0)
         self.assertIsNone(idle.out_cache_loc)
+
+
+class _CopyMetadata:
+    def __init__(self, value):
+        self.value = torch.tensor([value])
+
+    def copy_(self, other):
+        self.value.copy_(other.value)
+
+
+class TestOnlineC128MetadataLifetime(CustomTestCase):
+    def _backend(self):
+        backend = _backend(
+            device="cpu",
+            _online_c128_metadata_keep_alive=[],
+            cuda_graph_metadata_of_bucket_and_bs={"draft": {}},
+        )
+        return backend
+
+    def test_capture_sources_follow_the_snapshot_owner(self):
+        backend = self._backend()
+        chosen = _CopyMetadata(0)
+        backend.cuda_graph_metadata_of_bucket_and_bs["draft"][1] = chosen
+        owners = []
+        refs = []
+        # A captured CUDA event cannot be queried, even after leaving capture.
+        event = mock.Mock()
+        event.query.side_effect = RuntimeError("cudaErrorCapturedEvent")
+        with (
+            mock.patch.object(
+                dsv4.envs.SGLANG_OPT_USE_ONLINE_COMPRESS, "get", return_value=True
+            ),
+            mock.patch("torch.cuda.is_current_stream_capturing", return_value=True),
+            mock.patch("torch.cuda.current_stream"),
+            mock.patch("torch.cuda.Event", return_value=event),
+        ):
+            for value in (11, 22):
+                source = _CopyMetadata(value)
+                refs.append(weakref.ref(source))
+                backend.replay_cuda_graph_metadata_from(1, source, "draft")
+                owners.append(backend.forward_metadata)
+                del source
+        self.assertIsNot(owners[0], owners[1])
+        self.assertEqual(owners[0].value.data_ptr(), chosen.value.data_ptr())
+        self.assertEqual(owners[1].value.data_ptr(), chosen.value.data_ptr())
+        backend.forward_metadata = None
+        gc.collect()
+        self.assertTrue(all(ref() is not None for ref in refs))
+        # Reset/recapture drops one graph's snapshot without dropping another's.
+        del owners[0]
+        gc.collect()
+        self.assertIsNone(refs[0]())
+        self.assertIsNotNone(refs[1]())
+        owners.clear()
+        gc.collect()
+        self.assertIsNone(refs[1]())
+        self.assertEqual(backend._online_c128_metadata_keep_alive, [])
+
+    def test_non_online_capture_keeps_the_original_owner(self):
+        backend = self._backend()
+        chosen = _CopyMetadata(0)
+        backend.cuda_graph_metadata_of_bucket_and_bs["draft"][1] = chosen
+        source = _CopyMetadata(55)
+        source_ref = weakref.ref(source)
+        with (
+            mock.patch.object(
+                dsv4.envs.SGLANG_OPT_USE_ONLINE_COMPRESS, "get", return_value=False
+            ),
+            mock.patch("torch.cuda.is_current_stream_capturing", return_value=True),
+        ):
+            backend.replay_cuda_graph_metadata_from(1, source, "draft")
+        self.assertIs(backend.forward_metadata, chosen)
+        self.assertEqual(chosen.value.item(), 55)
+        del source
+        gc.collect()
+        self.assertIsNone(source_ref())
+
+    def test_eager_sources_live_until_the_completion_event(self):
+        backend = self._backend()
+        chosen = _CopyMetadata(0)
+        backend.cuda_graph_metadata_of_bucket_and_bs["draft"][1] = chosen
+        ready = False
+        event = mock.Mock()
+        event.query.side_effect = lambda: ready
+        source = _CopyMetadata(33)
+        source_ref = weakref.ref(source)
+        with (
+            mock.patch.object(
+                dsv4.envs.SGLANG_OPT_USE_ONLINE_COMPRESS, "get", return_value=True
+            ),
+            mock.patch("torch.cuda.is_current_stream_capturing", return_value=False),
+            mock.patch("torch.cuda.current_stream"),
+            mock.patch("torch.cuda.Event", return_value=event),
+        ):
+            backend.replay_cuda_graph_metadata_from(1, source, "draft")
+            self.assertIs(backend.forward_metadata, chosen)
+            del source
+            gc.collect()
+            self.assertIsNotNone(source_ref())
+            ready = True
+            backend.replay_cuda_graph_metadata_from(1, _CopyMetadata(44), "draft")
+        gc.collect()
+        self.assertIsNone(source_ref())
+        self.assertEqual(chosen.value.item(), 44)
+        self.assertEqual(backend._online_c128_metadata_keep_alive, [])
 
 
 if __name__ == "__main__":
