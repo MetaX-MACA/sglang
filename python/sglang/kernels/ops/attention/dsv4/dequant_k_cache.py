@@ -6,7 +6,11 @@ import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_hip_runtime
-from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.attention.dsv4.kv_layout import (
+    DSV4KVCacheFormat,
+    KVLayout,
+    get_kv_cache_format,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.utils import is_gfx95_supported
 
@@ -35,7 +39,8 @@ def dequantize_k_cache_paged_dsv4(
     """Dequantize the DeepSeek v4 paged KV cache for a list of token IDs.
 
     Args:
-        quant_k_cache: (num_pages, bytes_per_page_padded) uint8.
+        quant_k_cache: FP8/uint8 or INT8 view of
+            (num_pages, bytes_per_page_padded).
         page_table_1_flattened: (num_tokens,) int — token IDs into the cache.
         page_size: number of tokens per page.
         out: optional (num_tokens, 1, DIM_NOPE + DIM_ROPE) bf16 destination.
@@ -51,6 +56,8 @@ def dequantize_k_cache_paged_dsv4(
         return dequantize_k_cache_paged_v41(
             quant_k_cache, page_table_1_flattened, page_size, out=out, layout=layout
         )
+    cache_format = get_kv_cache_format(quant_k_cache.dtype)
+    assert cache_format in (DSV4KVCacheFormat.FP8, DSV4KVCacheFormat.INT8)
     assert quant_k_cache.is_contiguous()
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
 
@@ -63,8 +70,10 @@ def dequantize_k_cache_paged_dsv4(
 
     # Three typed views over the same underlying bytes.
     buf_fp8 = quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    buf_int8 = quant_k_cache_u8.view(torch.int8).reshape(-1)
     buf_bf16 = quant_k_cache_u8.view(torch.bfloat16).reshape(-1)
     buf_uint8 = quant_k_cache_u8.reshape(-1)
+    buf_fp32 = quant_k_cache_u8.view(torch.float32).reshape(-1)
 
     if out is None:
         out = torch.empty(
@@ -80,8 +89,10 @@ def dequantize_k_cache_paged_dsv4(
     _dequantize_k_cache_paged_kernel[(triton.cdiv(num_tokens, tokens_per_prog),)](
         out,
         buf_fp8,
+        buf_int8,
         buf_bf16,
         buf_uint8,
+        buf_fp32,
         page_table_1_flattened,
         out.stride(0),
         num_tokens,
@@ -92,9 +103,16 @@ def dequantize_k_cache_paged_dsv4(
         TILE_SIZE=TILE_SIZE,
         NUM_SCALE_TILES=NUM_SCALE_TILES,
         NOPE_ROPE_BYTES=NOPE_ROPE_BYTES,
-        PADDED_SCALE_PER_TOKEN=PADDED_SCALE_PER_TOKEN,
+        SCALE_BYTES_PER_TOKEN=(
+            # V4 is hard-wired to this row: 7 ue8m0 scale bytes for FP8, 7 fp32
+            # scales padded to a 32-byte record for INT8.
+            KVLayout.V4.scale_bytes
+            if cache_format == DSV4KVCacheFormat.FP8
+            else KVLayout.V4.int8_scale_bytes
+        ),
         S_OFFSET_BYTES=s_offset_bytes,
         TOKENS_PER_PROG=tokens_per_prog,
+        CACHE_FORMAT=int(cache_format),
     )
     return out
 
@@ -244,8 +262,10 @@ def gather_dequant_requant_fp8_paged_dsv4(
 def _dequantize_k_cache_paged_kernel(
     output_ptr,
     buf_fp8_ptr,
+    buf_int8_ptr,
     buf_bf16_ptr,
     buf_uint8_ptr,
+    buf_fp32_ptr,
     page_table_ptr,
     output_stride_0,
     num_tokens,
@@ -256,9 +276,10 @@ def _dequantize_k_cache_paged_kernel(
     TILE_SIZE: tl.constexpr,
     NUM_SCALE_TILES: tl.constexpr,
     NOPE_ROPE_BYTES: tl.constexpr,
-    PADDED_SCALE_PER_TOKEN: tl.constexpr,
+    SCALE_BYTES_PER_TOKEN: tl.constexpr,
     S_OFFSET_BYTES: tl.constexpr,
     TOKENS_PER_PROG: tl.constexpr,
+    CACHE_FORMAT: tl.constexpr,
 ):
     # TOKENS_PER_PROG tokens per program: one [T, NUM_SCALE_TILES, TILE_SIZE]
     # fp8 load, one [T, NUM_SCALE_TILES] scale load, one [T, DIM_ROPE] bf16
@@ -274,14 +295,12 @@ def _dequantize_k_cache_paged_kernel(
     in_page = loc % PAGE_SIZE
     page_byte_base = page_idx * BYTES_PER_PAGE
     token_data_base = page_byte_base + in_page * NOPE_ROPE_BYTES
-    token_scale_base = (
-        page_byte_base + S_OFFSET_BYTES + in_page * PADDED_SCALE_PER_TOKEN
-    )
+    token_scale_base = page_byte_base + S_OFFSET_BYTES + in_page * SCALE_BYTES_PER_TOKEN
     out_row_base = token_ids * output_stride_0
 
     # tl.arange needs a power of two; iterate the 8-padded scale row and mask
     # the pad tile off (NUM_SCALE_TILES == 7).
-    tiles = tl.arange(0, PADDED_SCALE_PER_TOKEN)
+    tiles = tl.arange(0, 8)
     inner = tl.arange(0, TILE_SIZE)
     tile_mask = tmask[:, None, None] & (tiles < NUM_SCALE_TILES)[None, :, None]
     fp8_off = (
@@ -289,13 +308,25 @@ def _dequantize_k_cache_paged_kernel(
         + tiles[None, :, None] * TILE_SIZE
         + inner[None, None, :]
     )
-    fp8_vals = tl.load(buf_fp8_ptr + fp8_off, mask=tile_mask, other=0.0).to(tl.float32)
-    scale_u8 = tl.load(
-        buf_uint8_ptr + token_scale_base[:, None] + tiles[None, :],
-        mask=tmask[:, None],
-        other=0,
-    ).to(tl.int32)
-    scale_pow2 = tl.exp2((scale_u8 - 127).to(tl.float32))
+    if CACHE_FORMAT == 1:
+        quant_vals = tl.load(buf_fp8_ptr + fp8_off, mask=tile_mask, other=0.0).to(
+            tl.float32
+        )
+        scale_u8 = tl.load(
+            buf_uint8_ptr + token_scale_base[:, None] + tiles[None, :],
+            mask=tmask[:, None] & (tiles < NUM_SCALE_TILES)[None, :],
+            other=0,
+        ).to(tl.int32)
+        scales = tl.exp2((scale_u8 - 127).to(tl.float32))
+    else:
+        quant_vals = tl.load(buf_int8_ptr + fp8_off, mask=tile_mask, other=0).to(
+            tl.float32
+        )
+        scales = tl.load(
+            buf_fp32_ptr + token_scale_base[:, None] // 4 + tiles[None, :],
+            mask=tmask[:, None] & (tiles < NUM_SCALE_TILES)[None, :],
+            other=0.0,
+        )
     out_off = (
         out_row_base[:, None, None]
         + tiles[None, :, None] * TILE_SIZE
@@ -303,7 +334,7 @@ def _dequantize_k_cache_paged_kernel(
     )
     tl.store(
         output_ptr + out_off,
-        (fp8_vals * scale_pow2[:, :, None]).to(output_ptr.dtype.element_ty),
+        (quant_vals * scales[:, :, None]).to(output_ptr.dtype.element_ty),
         mask=tile_mask,
     )
 
@@ -507,3 +538,76 @@ def _gather_dequant_requant_fp8_paged_kernel(
         output_ptr + out_row_base + DIM_NOPE + rope_offs,
         rope_data.to(output_ptr.dtype.element_ty),
     )
+
+
+def dequantize_k_cache_paged_ref(
+    quant_k_cache: torch.Tensor,
+    page_table_1_flattened: torch.Tensor,
+    page_size: int,
+) -> torch.Tensor:
+    """Pure-torch reference for :func:`dequantize_k_cache_paged`.
+
+    Decodes the same v4 paged layout with vectorized torch indexing instead of
+    a Triton kernel. Used to validate the kernel (see the ``__main__`` block
+    below); not on any hot path.
+    """
+    assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
+    assert quant_k_cache.ndim == 2
+    cache_format = get_kv_cache_format(quant_k_cache.dtype)
+    assert cache_format in (DSV4KVCacheFormat.FP8, DSV4KVCacheFormat.INT8)
+    u8 = quant_k_cache.view(torch.uint8)
+    bytes_per_page = u8.shape[-1]
+    s_offset_bytes = page_size * NOPE_ROPE_BYTES
+
+    flat_u8 = u8.reshape(-1)
+    flat_fp8 = u8.view(fp8_dtype).reshape(-1)
+    flat_int8 = u8.view(torch.int8).reshape(-1)
+    flat_bf16 = u8.view(torch.bfloat16).reshape(-1)
+    flat_fp32 = u8.view(torch.float32).reshape(-1)
+
+    loc = page_table_1_flattened.to(torch.int64)
+    page_idx = loc // page_size
+    in_page = loc % page_size
+    page_byte_base = page_idx * bytes_per_page
+    token_data_base = page_byte_base + in_page * NOPE_ROPE_BYTES
+    scale_stride = (
+        KVLayout.V4.scale_bytes
+        if cache_format == DSV4KVCacheFormat.FP8
+        else KVLayout.V4.int8_scale_bytes
+    )
+    token_scale_base = page_byte_base + s_offset_bytes + in_page * scale_stride
+
+    device = quant_k_cache.device
+    nope_byte = (
+        token_data_base[:, None] + torch.arange(DIM_NOPE, device=device)[None, :]
+    )
+    if cache_format == DSV4KVCacheFormat.FP8:
+        nope_quant = flat_fp8[nope_byte].to(torch.float32)
+        scale_byte = (
+            token_scale_base[:, None]
+            + torch.arange(NUM_SCALE_TILES, device=device)[None, :]
+        )
+        scale_u8 = flat_u8[scale_byte].to(torch.int32)
+        scales = torch.exp2((scale_u8 - 127).to(torch.float32))
+        scales = torch.where(scales < (2.0**-126), torch.zeros_like(scales), scales)
+    else:
+        nope_quant = flat_int8[nope_byte].to(torch.float32)
+        scale_idx = (
+            token_scale_base[:, None] // 4
+            + torch.arange(NUM_SCALE_TILES, device=device)[None, :]
+        )
+        scales = flat_fp32[scale_idx]
+    nope = nope_quant * scales.repeat_interleave(TILE_SIZE, dim=1)
+
+    rope_bf16_base = (token_data_base + DIM_NOPE) // 2
+    rope_idx = rope_bf16_base[:, None] + torch.arange(DIM_ROPE, device=device)[None, :]
+    rope = flat_bf16[rope_idx]
+
+    out = torch.empty(
+        (loc.shape[0], 1, DIM_NOPE + DIM_ROPE),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    out[:, 0, :DIM_NOPE] = nope.to(torch.bfloat16)
+    out[:, 0, DIM_NOPE:] = rope
+    return out
