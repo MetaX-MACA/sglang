@@ -342,7 +342,19 @@ def with_nvml_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
             finally:
                 amdsmi_shut_down()
         else:
-            pynvml.nvmlInit()
+            try:
+                pynvml.nvmlInit()
+            except Exception as e:
+                # NVML runtime absent (e.g. pynvml installed on a non-NVIDIA
+                # platform whose torch reports cuda, like MACA): the probe
+                # must degrade to "no NVLink" instead of killing the process.
+                # Both wrapped fns (is_full_nvlink, is_one_nvlink_clique)
+                # return bool, so False is the safe answer.
+                logger.warning(
+                    "NVML initialization failed (%r); NVLink probes degrade to False.",
+                    e,
+                )
+                return False
             try:
                 return fn(*args, **kwargs)
             finally:
