@@ -2275,7 +2275,7 @@ class Envs:
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
     SGLANG_OPT_USE_MULTI_STREAM_OVERLAP = EnvBool(_default_not_maca)
-    # Storage format for the DSV4 index cache.
+    # Storage format for the MACA DSV4 index cache: int8, fp8, or bf16.
     SGLANG_DSV4_INDEX_CACHE_TYPE = EnvStr("int8")
 
     # ===================================================================

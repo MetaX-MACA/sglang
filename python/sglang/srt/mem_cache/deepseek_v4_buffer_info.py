@@ -28,6 +28,7 @@ class DSV4PagedBufferInfo(msgspec.Struct, frozen=True, kw_only=True):
         "uniform_fp8",
         "unified",
         "index_fused",
+        "index_bf16",
         "index_fp4",
         "pa_nd",
     ]

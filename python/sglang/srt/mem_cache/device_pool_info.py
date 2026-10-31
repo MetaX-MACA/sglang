@@ -158,7 +158,7 @@ class IndexKeyBufferInfo(msgspec.Struct, frozen=True, kw_only=True):
             raise ValueError(
                 f"index row bytes {page_bytes} must contain whole kernel pages of {self.kernel_page_bytes} bytes"
             )
-        # MACA INT8 index keys use the same 128 key bytes + FP32 scale layout.
+        # INT8 index keys use the same 128 key bytes + FP32 scale layout.
         storage_dtypes = (
             (torch.uint8, torch.int8)
             if self.key_layout is IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES

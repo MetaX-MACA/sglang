@@ -755,22 +755,57 @@ class TestMacaMergeContracts(CustomTestCase):
         ):
             self.assertIs(fn(lengths, 64, 80), schedule)
 
-    def test_legacy_maca_mqa_schedule_preserves_backend_defaults(self):
-        schedule = object()
-
-        def backend(context_lens, block_kv, num_sms, blocks_per_split=4):
-            self.assertEqual((block_kv, num_sms, blocks_per_split), (64, 80, 4))
-            return schedule
-
-        fn = load(
-            "python/sglang/srt/layers/deep_gemm_wrapper/entrypoint.py",
-            "get_paged_mqa_logits_metadata",
-            {"is_maca": lambda: True, "inspect": inspect},
+    def test_dsv4_query_dtype_preserves_native_fp8(self):
+        path = ROOT / "python/sglang/srt/layers/attention/dsv4/indexer.py"
+        tree = ast.parse(path.read_text())
+        owner = next(
+            n
+            for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "C4Indexer"
         )
-        with patch.dict(
-            sys.modules, {"deep_gemm": NS(get_paged_mqa_logits_metadata=backend)}
+        fn = next(
+            n
+            for n in owner.body
+            if isinstance(n, ast.FunctionDef) and n.name == "compute_q"
+        )
+        start = next(
+            i
+            for i, node in enumerate(fn.body)
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(t, ast.Name) and t.id == "index_cache_type"
+                for t in node.targets
+            )
+        )
+        # Execute the selection and quantizer call, omitting the projection setup.
+        body = ast.FunctionDef(
+            name="select_query",
+            args=ast.arguments(
+                posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]
+            ),
+            body=fn.body[start:],
+            decorator_list=[],
+        )
+        module = ast.fix_missing_locations(ast.Module(body=[body], type_ignores=[]))
+        for mode, expected in (
+            ("fp8", DType.FP8),
+            ("int8", DType.INT8),
+            ("bf16", DType.BF16),
         ):
-            self.assertIs(fn(object(), 64, 80), schedule)
+            quantize = Mock()
+            ns = {
+                "get_dsv4_index_cache_type": lambda: mode,
+                "envs": NS(SGLANG_DSV4_INDEX_CACHE_TYPE=NS(get=lambda: "int8")),
+                "torch": TorchStub,
+                "q": object(),
+                "weight": object(),
+                "positions": object(),
+                "self": NS(weight_scale=1.0, freqs_cis=object()),
+                "fused_q_indexer_rope_hadamard_quant": quantize,
+            }
+            exec(compile(module, str(path), "exec"), ns)
+            ns["select_query"]()
+            self.assertIs(quantize.call_args.args[-1], expected)
 
     def test_bf16_paged_kv_has_correct_physical_size(self):
         layout = NS(V4=NS(page_bytes=lambda size: ((size * 584 + 575) // 576) * 576))
@@ -779,6 +814,12 @@ class TestMacaMergeContracts(CustomTestCase):
             "KVLayout": layout,
             "KVCache": object,
             "ceil_div": lambda a, b: (a + b - 1) // b,
+            "kv_cache_page_bytes": lambda layout, dtype, size: (
+                size * 1024
+                if dtype is DType.BF16
+                else ((size * 584 + 575) // 576) * 576
+            ),
+            "kv_cache_scale_bytes_per_token": lambda layout, dtype: 8,
         }
         cls = load(
             "python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py",
@@ -827,53 +868,16 @@ class TestMacaMergeContracts(CustomTestCase):
                 self.assertEqual(extra_bytes(pool, 0) // dtype.itemsize, view_dim)
                 self.assertEqual(view_dim, 512 if dtype is DType.BF16 else 584)
 
-    def test_dsv4_query_dtype_preserves_native_fp8(self):
-        path = ROOT / "python/sglang/srt/layers/attention/dsv4/indexer.py"
-        tree = ast.parse(path.read_text())
-        owner = next(
-            n
-            for n in tree.body
-            if isinstance(n, ast.ClassDef) and n.name == "C4Indexer"
+    def test_unified_fp8_accounting_includes_rope_pool(self):
+        ns = {"get_tensor_size_bytes": lambda b: b.nbytes}
+        fn = load(
+            "python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py",
+            "get_kv_size_bytes",
+            ns,
+            owner="DeepSeekV4UnifiedKVPool",
         )
-        fn = next(
-            n
-            for n in owner.body
-            if isinstance(n, ast.FunctionDef) and n.name == "compute_q"
-        )
-        start = next(
-            i
-            for i, node in enumerate(fn.body)
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(t, ast.Name) and t.id == "index_cache_type"
-                for t in node.targets
-            )
-        )
-        # Execute the selection and quantizer call, omitting the projection setup.
-        body = ast.FunctionDef(
-            name="select_query",
-            args=ast.arguments(
-                posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]
-            ),
-            body=fn.body[start:],
-            decorator_list=[],
-        )
-        module = ast.fix_missing_locations(ast.Module(body=[body], type_ignores=[]))
-        for maca, expected in ((False, DType.FP8), (True, DType.INT8)):
-            quantize = Mock()
-            ns = {
-                "is_maca": lambda: maca,
-                "envs": NS(SGLANG_DSV4_INDEX_CACHE_TYPE=NS(get=lambda: "int8")),
-                "torch": TorchStub,
-                "q": object(),
-                "weight": object(),
-                "positions": object(),
-                "self": NS(weight_scale=1.0, freqs_cis=object()),
-                "fused_q_indexer_rope_hadamard_quant": quantize,
-            }
-            exec(compile(module, str(path), "exec"), ns)
-            ns["select_query"]()
-            self.assertIs(quantize.call_args.args[-1], expected)
+        pool = NS(fp8=True, kv_buffer=[NS(nbytes=512)], kv_buffer_rope=[NS(nbytes=128)])
+        self.assertEqual(fn(pool), 640)
 
     def test_stage_accounting_handles_missing_c4_and_low_ratio_pools(self):
         ns = {}
@@ -891,16 +895,22 @@ class TestMacaMergeContracts(CustomTestCase):
         )
         self.assertEqual(fn(pool), 33)
 
-    def test_unified_fp8_accounting_includes_rope_pool(self):
-        ns = {"get_tensor_size_bytes": lambda b: b.nbytes}
+    def test_legacy_maca_mqa_schedule_preserves_backend_defaults(self):
+        schedule = object()
+
+        def backend(context_lens, block_kv, num_sms, blocks_per_split=4):
+            self.assertEqual((block_kv, num_sms, blocks_per_split), (64, 80, 4))
+            return schedule
+
         fn = load(
-            "python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py",
-            "get_kv_size_bytes",
-            ns,
-            owner="DeepSeekV4UnifiedKVPool",
+            "python/sglang/srt/layers/deep_gemm_wrapper/entrypoint.py",
+            "get_paged_mqa_logits_metadata",
+            {"is_maca": lambda: True, "inspect": inspect},
         )
-        pool = NS(fp8=True, kv_buffer=[NS(nbytes=512)], kv_buffer_rope=[NS(nbytes=128)])
-        self.assertEqual(fn(pool), 640)
+        with patch.dict(
+            sys.modules, {"deep_gemm": NS(get_paged_mqa_logits_metadata=backend)}
+        ):
+            self.assertIs(fn(object(), 64, 80), schedule)
 
     def test_maca_v41_vendor_schedule_has_no_native_layout_attributes(self):
         """Vendor V4.1 instances must schedule without NVIDIA-only state."""
