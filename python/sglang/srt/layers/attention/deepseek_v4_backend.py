@@ -2886,6 +2886,30 @@ class DeepseekV4AttnBackend(
         )
         return buf[:n]
 
+    def _prepare_hisparse_compressed_verify(
+        self,
+        forward_batch: ForwardBatch,
+        metadata: DSV4Metadata,
+        *,
+        prefix_lens: Optional[torch.Tensor] = None,
+    ) -> None:
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and self.hisparse_coordinator is not None
+            and self.hisparse_coordinator.spec_swap.enabled
+        ):
+            assert isinstance(metadata, DSV4Metadata)
+            # C4 write locations are produced during metadata materialization.
+            # Bind completed compression blocks before any layer writes KV;
+            # recording this here also refreshes their mapping on graph replay.
+            self.hisparse_coordinator.spec_swap.prepare_compressed_verify(
+                req_pool_indices=forward_batch.req_pool_indices,
+                prefix_lens=(
+                    prefix_lens if prefix_lens is not None else forward_batch.seq_lens
+                ),
+                compressed_out_locs=metadata.core_metadata.c4_out_loc,
+            )
+
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         from sglang.srt.model_executor.runner_utils.capture_mode import (
             skip_low_ratio_indexer,
@@ -2895,10 +2919,15 @@ class DeepseekV4AttnBackend(
         # records like the in-graph upgrade (the prep's copy diverged at long context).
         if id(self.forward_metadata) in self._early_verify_metadata_ids:
             _replan_topk_in_graph(self.forward_metadata)
+            self._prepare_hisparse_compressed_verify(
+                forward_batch, self.forward_metadata
+            )
             return
         # Upgrade Raw->Full so compress + core_attn + indexer materialization is
         # recorded inside the cuda graph.
+        verify_prefix_lens = None
         if isinstance(self.forward_metadata, DSV4RawVerifyMetadata):
+            verify_prefix_lens = self.forward_metadata.seq_lens
             self.forward_metadata = self.make_forward_metadata_from_raw_verify(
                 raw_metadata=self.forward_metadata,
                 online_c128_state_slot_offset=self.online_c128_mtp.state_slot_offset(),
@@ -2913,6 +2942,9 @@ class DeepseekV4AttnBackend(
             self.tail_forward_metadata = None
 
         metadata = self.forward_metadata
+        self._prepare_hisparse_compressed_verify(
+            forward_batch, metadata, prefix_lens=verify_prefix_lens
+        )
         if isinstance(metadata, DSV4Metadata):
             core = metadata.core_metadata
             for ratio in core.low_ratios:
@@ -5047,6 +5079,12 @@ class DeepseekV4AttnBackend(
             flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
                 compress_ratio, core_attn_metadata, extra_page_size
             )
+            if compress_ratio == 4 and self.hisparse_coordinator is not None:
+                flat_token_ids = (
+                    token_to_kv_pool.c4_kv_pool.translate_loc_to_hisparse_device(
+                        flat_token_ids
+                    )
+                )
             if use_cutedsl_h16 and compress_ratio == 128:
                 combined_indices, combined_lens = cache.get_c128_combined(
                     self._cutedsl_h16_c128_combined_topk
@@ -5278,6 +5316,12 @@ class DeepseekV4AttnBackend(
             flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
                 compress_ratio, core_attn_metadata, extra_page_size
             )
+            if compress_ratio == 4 and self.hisparse_coordinator is not None:
+                flat_token_ids = (
+                    token_to_kv_pool.c4_kv_pool.translate_loc_to_hisparse_device(
+                        flat_token_ids
+                    )
+                )
 
             n_compressed = flat_token_ids.shape[0]
             workspace = self.sparse_prefill_kv_buffer.get(

@@ -2871,7 +2871,7 @@ class DeepseekSparseAttnBackend(
                 ).view(num_reqs * num_steps, -1)
             else:
                 # flash_mla_sparse_fwd / tilelang require int32 page indices.
-                page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(
+                page_table_1 = self.hisparse_coordinator.mem_pool_device.translate_loc_to_hisparse_device(
                     page_table_1
                 ).to(torch.int32)
 

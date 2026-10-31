@@ -21,6 +21,169 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+class TestHybridDsaHiSparseAllocator(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                device="cpu",
+                enable_hisparse=True,
+                hisparse_config='{"host_to_device_ratio":3}',
+            ),
+            role="tokenizer",
+        )
+
+    @staticmethod
+    def _pool(pool_class=None):
+        from functools import partial
+
+        from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+        return HybridLinearKVPool(
+            size=512,
+            page_size=256,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=576,
+            full_attention_layer_ids=[3, 7],
+            device="cpu",
+            mamba_pool=object(),
+            use_mla=True,
+            use_dsa=True,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            index_head_dim=128,
+            kv_cache_dim=576,
+            index_kpool=4,
+            index_kpool_compress=True,
+            max_running_requests=2,
+            full_kv_pool_class=pool_class
+            or partial(HiSparseDSATokenToKVPool, host_to_device_ratio=3),
+        )
+
+    def _allocator(self):
+        pool = self._pool()
+        allocator = HiSparseTokenToKVPoolAllocator(
+            size=pool.size,
+            page_size=pool.page_size,
+            dtype=pool.dtype,
+            device="cpu",
+            kvcache=pool,
+            need_sort=False,
+            host_to_device_ratio=3,
+        )
+        return pool, allocator
+
+    def test_mapping_and_reclamation_reach_the_attention_child(self):
+        """A hybrid root has no HiSparse mapping; allocation must wire its DSA child."""
+        pool, allocator = self._allocator()
+        self.assertIs(allocator.get_kvcache(), pool)
+        self.assertIs(allocator.hisparse_kvcache, pool.full_kv_pool)
+        self.assertEqual(pool.full_kv_pool.index_buf_size, allocator.size_full)
+        allocator.logical_attn_allocator.use_triton_kernels = False
+        allocator.hisparse_attn_allocator.use_triton_kernels = False
+        prefix = torch.tensor([0], dtype=torch.int64)
+        seq = torch.tensor([3], dtype=torch.int64)
+        logical = allocator.alloc_extend(
+            prefix, prefix, seq, seq, torch.tensor([-1], dtype=torch.int64), 3
+        )
+        physical = pool.full_kv_pool.translate_loc_to_hisparse_device(logical)
+        torch.testing.assert_close(
+            physical, allocator.full_to_hisparse_device_index_mapping[logical]
+        )
+        torch.testing.assert_close(
+            allocator.get_last_loc_hisparse_device(logical), physical
+        )
+        allocator.free(logical)
+        self.assertEqual(allocator.available_size(), pool.size)
+        self.assertFalse(allocator.full_to_hisparse_device_index_mapping[logical].any())
+        self.assertEqual(int(allocator.full_to_hisparse_device_index_mapping[-1]), -1)
+
+    def test_hybrid_pool_factory_selects_hisparse_only_for_the_target(self):
+        """Hybrid construction must retain HiSparse remapping and the logical index capacity."""
+        from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+        from sglang.srt.runtime_context import get_memory
+
+        configurator = object.__new__(KVCacheConfigurator)
+        configurator.use_mla_backend = True
+        configurator.is_draft_worker = False
+        configurator.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
+            )
+        )
+        options = dict(
+            mha_pool_class=object,
+            mla_pool_class=object,
+            dsa_pool_class=DSATokenToKVPool,
+        )
+        factory = configurator._hybrid_full_attention_pool_class(**options)
+        pool = self._pool(factory)
+        self.assertIsInstance(pool.full_kv_pool, HiSparseDSATokenToKVPool)
+        self.assertEqual(pool.full_kv_pool.index_buf_size, 3 * pool.size)
+        with get_memory().override(enable_hisparse=False):
+            self.assertIs(
+                configurator._hybrid_full_attention_pool_class(**options),
+                DSATokenToKVPool,
+            )
+        configurator.is_draft_worker = True
+        self.assertIs(
+            configurator._hybrid_full_attention_pool_class(**options), DSATokenToKVPool
+        )
+
+    def test_coordinator_binds_child_buffers_and_compacts_index_share_pattern(self):
+        """Host transfer buffers and shared-index metadata must use DSA-only layers."""
+        from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+
+        pool, allocator = self._allocator()
+        req_pool = SimpleNamespace(
+            req_to_token=torch.zeros((2, 1024), dtype=torch.int32),
+            max_context_len=1024,
+        )
+        with (
+            patch("sglang.srt.managers.hisparse_coordinator.device_module"),
+            patch("torch.distributed.get_world_size", return_value=1),
+            patch(
+                "sglang.srt.managers.hisparse_coordinator.MLATokenToKVPoolHost",
+                return_value=SimpleNamespace(token_stride_size=1152),
+            ) as host_pool,
+        ):
+            coordinator = HiSparseCoordinator(
+                req_to_token_pool=req_pool,
+                token_to_kv_pool_allocator=allocator,
+                top_k=64,
+                device_buffer_size=256,
+                device="cpu",
+                tp_group=None,
+                host_to_device_ratio=3,
+                shared_index_layers=[False] * 7 + [True],
+            )
+        self.assertIs(coordinator.mem_pool_device, pool.full_kv_pool)
+        self.assertEqual(coordinator.req_device_buffer_tokens.shape[0], 2)
+        self.assertEqual(coordinator._is_shared_index_layer, [False, True])
+        self.assertEqual(host_pool.call_args.kwargs["target_layer_num"], 2)
+        self.assertEqual(host_pool.call_args.kwargs["host_to_device_ratio"], 3)
+
+        # Model layers 3 and 7 map to compact KV rows 0 and 1.
+        coordinator.enable_prefetch = False
+        coordinator._run_swap_in_kernel = MagicMock()
+        requests = torch.tensor([0], dtype=torch.int64)
+        lengths = torch.tensor([8], dtype=torch.int32)
+        selected = torch.tensor([[0, 1]], dtype=torch.int32)
+        for layer, compact_layer in ((3, 0), (7, 1)):
+            coordinator.swap_in_selected_pages(requests, lengths, selected, layer)
+            coordinator._run_swap_in_kernel.assert_called_with(
+                requests, lengths, selected, compact_layer
+            )
+        with self.assertRaises(KeyError):
+            coordinator.swap_in_selected_pages(requests, lengths, selected, 0)
+
+
 class TestHiSparseDecodeRemap(CustomTestCase):
     def test_spec_scratch_is_charged_only_before_request_slot_allocation(self):
         allocator = object.__new__(HiSparseTokenToKVPoolAllocator)

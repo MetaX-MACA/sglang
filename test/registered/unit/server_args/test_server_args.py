@@ -1835,7 +1835,7 @@ class TestSkipTokenizerInit(unittest.TestCase):
                 )
 
 
-class TestHiSparseDsaBackendPolicy(unittest.TestCase):
+class TestHiSparseDsaBackendPolicy(CustomTestCase):
     # The backend selection moved to the resolution pipeline; these policy
     # tests drive the pass through its read-only view.
     @staticmethod
@@ -1872,21 +1872,21 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
             ),
         }
 
-    @override_platform(is_hip=False, is_xpu=False)
+    @override_platform(is_hip=False, is_xpu=False, is_maca=False)
     def test_hisparse_defaults_to_flashmla_sparse_on_cuda_bfloat16(self):
         resolved = self._resolve("bfloat16")
 
         self.assertEqual(resolved["dsa_prefill_backend"], "flashmla_sparse")
         self.assertEqual(resolved["dsa_decode_backend"], "flashmla_sparse")
 
-    @override_platform(is_hip=False, is_xpu=False)
+    @override_platform(is_hip=False, is_xpu=False, is_maca=False)
     def test_hisparse_defaults_to_flashmla_kv_on_cuda_fp8(self):
         resolved = self._resolve("fp8_e4m3")
 
         self.assertEqual(resolved["dsa_prefill_backend"], "flashmla_kv")
         self.assertEqual(resolved["dsa_decode_backend"], "flashmla_kv")
 
-    @override_platform(is_hip=False, is_xpu=False)
+    @override_platform(is_hip=False, is_xpu=False, is_maca=False)
     def test_hisparse_accepts_flashinfer_sparse_mla_on_cuda_fp8(self):
         """SM120 GLM DSA resolves both DSA backends to flashinfer_sparse_mla, so
         the fp8 hisparse allow-set must admit it or --enable-hisparse cannot
@@ -1902,6 +1902,63 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
 
         validate_hisparse_dsa_backend(server_args, "dsa_prefill_backend", "prefill")
         validate_hisparse_dsa_backend(server_args, "dsa_decode_backend", "decode")
+
+    @override_platform(is_hip=False, is_xpu=False, is_maca=True)
+    def test_hisparse_accepts_tilelang_bfloat16_on_maca(self):
+        """MACA reports a CUDA device, but its BF16 HiSparse TileLang path is valid."""
+        args = ServerArgs(
+            model_path="dummy",
+            enable_hisparse=True,
+            kv_cache_dtype="bfloat16",
+            dsa_prefill_backend="tilelang",
+            dsa_decode_backend="tilelang",
+        )
+        for attr, label in (
+            ("dsa_prefill_backend", "prefill"),
+            ("dsa_decode_backend", "decode"),
+        ):
+            with self.subTest(phase=label):
+                validate_hisparse_dsa_backend(args, attr, label)
+
+    @override_platform(is_hip=False, is_xpu=False, is_maca=True)
+    def test_hisparse_maca_defaults_and_partial_override_agree(self):
+        """Omitting either backend must retain the supported MACA BF16 pair."""
+        for supplied in ({}, {"dsa_prefill_backend": "tilelang"}):
+            with self.subTest(supplied=supplied):
+                resolved = self._resolve("bfloat16", **supplied)
+                self.assertEqual(resolved["dsa_prefill_backend"], "tilelang")
+                self.assertEqual(resolved["dsa_decode_backend"], "tilelang")
+                args = ServerArgs(
+                    model_path="dummy",
+                    enable_hisparse=True,
+                    kv_cache_dtype="bfloat16",
+                    **resolved,
+                )
+                validate_hisparse_dsa_backend(args, "dsa_prefill_backend", "prefill")
+                validate_hisparse_dsa_backend(args, "dsa_decode_backend", "decode")
+
+    @override_platform(is_hip=False, is_xpu=False, is_maca=True)
+    def test_hisparse_maca_rejects_rocm_backends_and_fp8_tilelang(self):
+        """MACA BF16 support must not admit ROCm-only ops or raw FP8 TileLang KV."""
+        for dtype, backend in (
+            ("bfloat16", "triton"),
+            ("bfloat16", "aiter"),
+            ("fp8_e4m3", "tilelang"),
+        ):
+            with self.subTest(dtype=dtype, backend=backend):
+                args = ServerArgs(
+                    model_path="dummy",
+                    enable_hisparse=True,
+                    kv_cache_dtype=dtype,
+                    dsa_prefill_backend=backend,
+                    dsa_decode_backend=backend,
+                )
+                for attr, label in (
+                    ("dsa_prefill_backend", "prefill"),
+                    ("dsa_decode_backend", "decode"),
+                ):
+                    with self.assertRaises(ValueError):
+                        validate_hisparse_dsa_backend(args, attr, label)
 
     @override_platform(is_hip=True)
     def test_hisparse_defaults_to_tilelang_on_rocm(self):
@@ -1942,7 +1999,7 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tilelang"):
             validate_hisparse_dsa_backend(server_args, "dsa_prefill_backend", "prefill")
 
-    @override_platform(is_hip=False, is_xpu=False)
+    @override_platform(is_hip=False, is_xpu=False, is_maca=False)
     def test_hisparse_rejects_rocm_backend_on_cuda(self):
         server_args = ServerArgs(
             model_path="dummy",

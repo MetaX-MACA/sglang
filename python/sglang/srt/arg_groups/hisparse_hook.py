@@ -20,6 +20,7 @@ HISPARSE_CUDA_DSA_BACKENDS_BY_DTYPE = {
     "fp8_e4m3": {"flashmla_kv", "flashinfer_sparse_mla"},
 }
 HISPARSE_ROCM_DSA_BACKENDS = {"tilelang", "triton", "aiter"}
+HISPARSE_MACA_BF16_DSA_BACKENDS = {"tilelang", "flashmla_sparse"}
 HISPARSE_XPU_DSA_BACKENDS_BY_DTYPE = {"bfloat16": {"intel_xpu"}}
 HISPARSE_KV_CACHE_DTYPES = ("bfloat16", "fp8_e4m3")
 
@@ -31,6 +32,8 @@ def _hisparse_default_backend(kv_cache_dtype: str) -> str:
         return "tilelang"
     if get_platform().is_xpu:
         return "intel_xpu"
+    if get_platform().is_maca and kv_cache_dtype == "bfloat16":
+        return "tilelang"
     return "flashmla_kv" if kv_cache_dtype == "fp8_e4m3" else "flashmla_sparse"
 
 
@@ -39,6 +42,10 @@ def _hisparse_allowed_backends(kv_cache_dtype: str) -> set[str]:
         return HISPARSE_ROCM_DSA_BACKENDS
     if get_platform().is_xpu:
         return HISPARSE_XPU_DSA_BACKENDS_BY_DTYPE.get(kv_cache_dtype, set())
+    # MACA exposes the CUDA API but has its own BF16 TileLang sparse kernel.
+    # This does not enable ROCm-only backends or CUDA TileLang's FP8 KV layout.
+    if get_platform().is_maca and kv_cache_dtype == "bfloat16":
+        return HISPARSE_MACA_BF16_DSA_BACKENDS
     return HISPARSE_CUDA_DSA_BACKENDS_BY_DTYPE.get(
         kv_cache_dtype, {"flashmla_sparse", "flashmla_kv", "flashinfer_sparse_mla"}
     )
@@ -100,7 +107,6 @@ def validate_hisparse_kv_cache_dtype(server_args: ServerArgs) -> None:
 def validate_hisparse_feature_combos(server_args: ServerArgs) -> None:
 
     cfg = resolving_view(server_args)
-    # A mixed batch cannot merge the HiSparse decode batch.
     if cfg.enable_mixed_chunk:
         raise ValueError("--enable-hisparse does not support --enable-mixed-chunk yet.")
     # A HiSparse decode receives KV into its host pool, which the checksum does not read.
@@ -108,6 +114,55 @@ def validate_hisparse_feature_combos(server_args: ServerArgs) -> None:
         raise ValueError(
             "--enable-hisparse does not support --disaggregation-enable-kv-checksum "
             "on a decode server yet."
+        )
+
+
+def validate_hisparse_speculative(
+    server_args: ServerArgs, *, is_v4: bool, is_m3: bool
+) -> None:
+    cfg = resolving_view(server_args)
+    algorithm = (cfg.speculative_algorithm or "NONE").upper()
+    if algorithm == "NONE":
+        return
+    supported_algorithms = HISPARSE_VALIDATED_SPEC_ALGORITHMS
+    if is_v4:
+        supported_algorithms += ("DSPARK",)
+    else:
+        # DSA STANDALONE uses the same linear verify/commit path as EAGLE.
+        supported_algorithms += ("STANDALONE",)
+    if is_m3 or algorithm not in supported_algorithms:
+        model = "MiniMax M3" if is_m3 else "DeepSeek V4" if is_v4 else "DSA"
+        supported = "none" if is_m3 else ", ".join(supported_algorithms)
+        raise ValueError(
+            f"HiSparse has not validated {algorithm} for {model}. "
+            f"Supported speculative algorithms: {supported}."
+        )
+    if (cfg.speculative_eagle_topk or 1) != 1:
+        raise ValueError(
+            "HiSparse requires linear speculation; use --speculative-eagle-topk 1."
+        )
+    if cfg.speculative_adaptive:
+        raise ValueError(
+            "HiSparse uses fixed verify width; --speculative-adaptive is unsupported."
+        )
+    if algorithm == "DSPARK":
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            raise ValueError(
+                "HiSparse DSPARK requires fixed verify width; "
+                "set SGLANG_RAGGED_VERIFY_MODE=static."
+            )
+    if is_v4 and (get_platform().is_hip or get_platform().is_xpu):
+        raise ValueError(
+            "HiSparse DeepSeek V4 speculative transfers require NVIDIA CUDA."
+        )
+    if is_v4 and cfg.page_size != 256:
+        raise ValueError(
+            "HiSparse DeepSeek V4 speculation requires --page-size 256 (64 C4 slots)."
         )
 
 
@@ -127,6 +182,11 @@ def validate_hisparse(server_args: ServerArgs) -> None:
     hf_config = model_config_of(server_args).hf_config
     is_v4_hisparse = is_deepseek_v4(hf_config)
     is_m3_hisparse = is_minimax_sparse(hf_config)
+    if is_v4_hisparse and cfg.kv_cache_dtype == "int8":
+        raise ValueError(
+            "DeepSeek V4 HiSparse transfers support BF16 or FP8 KV pages; "
+            "INT8 KV pages have a different scale layout and are unsupported."
+        )
     is_hip = get_platform().is_hip
     assert is_deepseek_dsa(hf_config) or is_v4_hisparse or is_m3_hisparse, (
         "--enable-hisparse is only supported for DSA (DeepSeek Sparse Attention) "
@@ -137,29 +197,9 @@ def validate_hisparse(server_args: ServerArgs) -> None:
         "Hierarchical sparse attention currently requires --disable-radix-cache."
     )
     validate_hisparse_feature_combos(server_args)
-
-    algorithm = cfg.speculative_algorithm
-    if algorithm is not None and algorithm.upper() != "NONE":
-        if algorithm.upper() not in HISPARSE_VALIDATED_SPEC_ALGORITHMS:
-            raise ValueError(
-                f"--enable-hisparse has not validated speculative algorithm "
-                f"{algorithm!r}. Algorithms whose workers never bind HiSparse "
-                "verify slots would write target-verify KV through unmapped "
-                "device locations (silent corruption); only validated "
-                "combinations are accepted: "
-                f"{', '.join(HISPARSE_VALIDATED_SPEC_ALGORITHMS)} (linear "
-                "speculation only, --speculative-eagle-topk 1)."
-            )
-        if (cfg.speculative_eagle_topk or 1) != 1:
-            raise ValueError(
-                "The minimal HiSparse spec integration supports linear "
-                "speculation only; use --speculative-eagle-topk 1."
-            )
-        if cfg.speculative_adaptive:
-            raise ValueError(
-                "HiSparse speculative decoding uses statically sized swap "
-                "state; --speculative-adaptive is not supported."
-            )
+    validate_hisparse_speculative(
+        server_args, is_v4=is_v4_hisparse, is_m3=is_m3_hisparse
+    )
 
     # DSv4 hisparse handles its own dtype/backend pairing elsewhere; the dtype-
     # aware checks below only apply to the DSA hisparse path.

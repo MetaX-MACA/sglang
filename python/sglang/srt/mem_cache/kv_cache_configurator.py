@@ -2983,6 +2983,16 @@ class KVCacheConfigurator:
                 )
 
                 return NPUMLATokenToKVPool
+            if get_memory().enable_hisparse and not self.is_draft_worker:
+                from sglang.srt.mem_cache.sparsity import parse_hisparse_config
+
+                reject_out_of_tree_path(
+                    current_platform, subsystem="the HiSparse DSA KV pool"
+                )
+                return partial(
+                    HiSparseDSATokenToKVPool,
+                    host_to_device_ratio=parse_hisparse_config().host_to_device_ratio,
+                )
             return dsa_pool_class
         if _is_npu:
             self._reject_registered_kv_cache_dtype(pool="the NPU KV pool")
