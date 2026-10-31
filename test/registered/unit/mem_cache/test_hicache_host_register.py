@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.pool_host.mha import (
 )
 from sglang.srt.mem_cache.storage.mmap import mmap_allocator
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
@@ -72,7 +73,87 @@ class _FakeCudart:
         return "injected error"
 
 
-class TestHiCacheHostRegister(unittest.TestCase):
+class TestHiCacheHostRegister(CustomTestCase):
+    def test_torch_owned_pinned_buffer_is_not_unregistered(self):
+        buffer = torch.empty(8, dtype=torch.uint8)
+        cudart = _FakeCudart()
+        allocator = host_common.HostTensorAllocator()
+        with (
+            envs.SGLANG_HICACHE_USE_PIN_MEMORY.override(True),
+            mock.patch.dict(ALLOC_MEMORY_FUNCS, {}, clear=True),
+            mock.patch.object(torch, "empty", return_value=buffer),
+            mock.patch.object(torch.cuda, "cudart", return_value=cudart),
+            mock.patch.object(
+                allocator, "allocate", side_effect=AssertionError("allocator bypass")
+            ),
+        ):
+            result = ALLOC_MEMORY_FUNCS["cuda"](
+                (8,), torch.uint8, "cpu", True, allocator
+            )
+            _cuda_host_unregister(result)
+            _cuda_host_unregister(result)
+        self.assertIs(result, buffer)
+        self.assertEqual(cudart.registrations, [])
+        self.assertEqual(cudart.unregistrations, [])
+
+    def test_default_allocation_preserves_explicit_backing(self):
+        class StorageAllocator(host_common.HostTensorAllocator):
+            pass
+
+        for cls in (host_common.HostTensorAllocator, StorageAllocator):
+            with self.subTest(allocator=cls.__name__):
+                allocator = cls()
+                backing = torch.empty(32, dtype=torch.uint8)
+                cudart = _FakeCudart()
+                with (
+                    envs.SGLANG_HICACHE_USE_PIN_MEMORY.override(False),
+                    mock.patch.dict(ALLOC_MEMORY_FUNCS, {}, clear=True),
+                    mock.patch.object(host_common, "_is_hip", False),
+                    mock.patch.object(host_common, "alloc_mmap", return_value=backing),
+                    mock.patch.object(host_common, "_mlock_host_buffer"),
+                    mock.patch.object(torch.cuda, "cudart", return_value=cudart),
+                ):
+                    result = ALLOC_MEMORY_FUNCS["cuda"](
+                        (32,), torch.uint8, "cpu", True, allocator, 16
+                    )
+                    self.assertIs(result, backing)
+                    self.assertEqual(
+                        (allocator.dims, allocator.dtype), ((32,), torch.uint8)
+                    )
+                    result.fill_(17)
+                    self.assertTrue(torch.all(backing == 17))
+                    _cuda_host_unregister(result)
+                    _cuda_host_unregister(result)
+                self.assertEqual(cudart.registrations, [(backing.data_ptr(), 32, 0)])
+                self.assertEqual(cudart.unregistrations, [backing.data_ptr()])
+
+    def test_hugetlb_preflight_follows_selected_allocation(self):
+        class StorageAllocator(host_common.HostTensorAllocator):
+            pass
+
+        for use_pin_memory in (False, True):
+            with (
+                self.subTest(use_pin_memory=use_pin_memory),
+                envs.SGLANG_HICACHE_USE_PIN_MEMORY.override(use_pin_memory),
+                envs.SGLANG_HUGEPAGE_MODE.override("required"),
+                envs.SGLANG_HUGEPAGE_SIZE.override("2MB"),
+                mock.patch.dict(ALLOC_MEMORY_FUNCS, {}, clear=True),
+            ):
+                for device in ("cuda", "cuda:3", torch.device("cuda:3")):
+                    self.assertEqual(
+                        host_common.device_uses_allocator(device), not use_pin_memory
+                    )
+                    for allocator in (
+                        host_common.HostTensorAllocator(),
+                        host_common.HostTensorAllocator,
+                        StorageAllocator(),
+                        StorageAllocator,
+                    ):
+                        self.assertEqual(
+                            base._hugetlb_page_size_and_mode(allocator, device),
+                            (0, "off") if use_pin_memory else (2 * 1024**2, "required"),
+                        )
+
     def _hip_non_userptr(self):
         return (
             mock.patch.object(host_common, "_is_hip", True),

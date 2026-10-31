@@ -95,3 +95,12 @@ register_kernel(
         target="sglang.kernels.ops.memory.interleave_rows:interleave_rows",
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="memory.get_device_accessible_ptr",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.memory.host_pointer:get_device_accessible_ptr",
+        capabilities=CUDA_ONLY,
+    )
+)

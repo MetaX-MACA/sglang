@@ -564,6 +564,7 @@ class TestLazyHostPoolRelease(CustomTestCase):
         pool.page_aligned_only = page_aligned_only
         pool.device_ptrs = [0]
         pool.data_ptrs = [0]
+        pool.device_buffers = [torch.empty(0, dtype=torch.uint8)]
         return pool
 
     def _assert_lazy_release(self, pool):

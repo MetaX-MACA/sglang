@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.storage.mmap import (
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import hugepage_size_requested
 from sglang.srt.runtime_context import get_memory
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import is_maca
 
 logger = logging.getLogger(__name__)
 
@@ -535,6 +536,8 @@ def alloc_with_pin_memory(
     Allocate tensor using PyTorch's built-in pin_memory flag.
     """
     buffer = torch.empty(dims, dtype=dtype, device=device, pin_memory=pin_memory)
+    # PyTorch owns this allocation; destroy must not cudaHostUnregister it.
+    setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, [])
     return buffer
 
 
@@ -596,6 +599,12 @@ def _resolve_device_accessible_ptr_fn():
         if not hasattr(torch.ops.sgl_kernel, "get_device_accessible_ptr"):
             get_device_accessible_ptr = None
 
+    if get_device_accessible_ptr is None and is_maca():
+        # Older MACA wheels omit the address-query op. Raw CPU addresses are
+        # not valid device aliases there, so resolve them through the JIT
+        # runtime rather than assuming CUDA UVA address equality.
+        from sglang.kernels.ops.memory.host_pointer import get_device_accessible_ptr
+
     if get_device_accessible_ptr is None:
         # CUDA's UVA makes host and device addresses equal; on HIP they differ.
         if _is_hip:
@@ -643,7 +652,11 @@ def make_kernel_ptr_table(
 
 
 ALLOC_MEMORY_FUNCS = defaultdict(
-    lambda: alloc_with_host_register,
+    lambda: (
+        alloc_with_pin_memory
+        if envs.SGLANG_HICACHE_USE_PIN_MEMORY.get()
+        else alloc_with_host_register
+    ),
     {
         "npu": alloc_with_pin_memory_npu,
         "musa": alloc_with_pin_memory,

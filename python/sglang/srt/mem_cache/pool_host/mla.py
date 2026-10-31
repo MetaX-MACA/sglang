@@ -44,6 +44,7 @@ from sglang.srt.mem_cache.pool_host.npu_host_memory import reserve_mla_split_hos
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_mps, is_npu, is_xpu
+from sglang.srt.utils.device import is_maca
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -57,9 +58,18 @@ if _is_cuda or _is_hip:
         transfer_kv_all_layer_mla_lf_pf,
         transfer_kv_direct,
         transfer_kv_per_layer_direct_pf_lf,
-        transfer_kv_per_layer_mla,
-        transfer_kv_per_layer_mla_pf_lf,
     )
+
+    if is_maca():
+        from sglang.srt.mem_cache.pool_host._kvcacheio_maca import (
+            transfer_kv_per_layer_mla,
+            transfer_kv_per_layer_mla_pf_lf,
+        )
+    else:
+        from sgl_kernel.kvcacheio import (
+            transfer_kv_per_layer_mla,
+            transfer_kv_per_layer_mla_pf_lf,
+        )
 elif _is_xpu:
     from sglang.srt.mem_cache.pool_host._kvcacheio import (
         transfer_kv_all_layer_direct_lf_pf,
