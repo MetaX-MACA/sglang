@@ -10,12 +10,17 @@ from sglang.srt.arg_groups.model_override_base import (
     _register_for,
     attention_backends_of,
     is_attention_backend_not_set,
+    register_dspark_dp_a2a_backends,
     resolving_view,
 )
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
+
+register_dspark_dp_a2a_backends(
+    "KimiK3ForConditionalGeneration", ("none", "deepep", "megamoe", "mori")
+)
 
 
 def _require_kimi_k3_cutedsl_dcp_support() -> None:

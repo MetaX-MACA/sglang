@@ -208,11 +208,14 @@ class TestDsparkDpAttentionMoeA2aGate(CustomTestCase):
 
     def test_only_megamoe_is_admitted(self):
         """Both sides of the allowlist: megamoe passes, others raise by name."""
+        arch = "UnregisteredMoEForCausalLM"
         with envs.SGLANG_RAGGED_VERIFY_MODE.override("static"):
-            _handle_dspark(self._dp_server_args(moe_a2a_backend="megamoe"))
+            _handle_dspark(self._dp_server_args(moe_a2a_backend="megamoe", arch=arch))
             for backend in ("deepep", "pplx"):
                 with self.assertRaisesRegex(ValueError, backend):
-                    _handle_dspark(self._dp_server_args(moe_a2a_backend=backend))
+                    _handle_dspark(
+                        self._dp_server_args(moe_a2a_backend=backend, arch=arch)
+                    )
 
     def test_ernie55_admits_deepep_and_rejects_megamoe(self):
         with envs.SGLANG_RAGGED_VERIFY_MODE.override("static"):
@@ -225,6 +228,29 @@ class TestDsparkDpAttentionMoeA2aGate(CustomTestCase):
                         moe_a2a_backend="megamoe", arch=ERNIE5_5_MOE_ARCH
                     )
                 )
+
+    def test_kimi_k3_admits_deepep_with_static_verify(self):
+        """Kimi K3 DP attention must retain its DeepEP DSpark support."""
+        server_args = self._dp_server_args(
+            moe_a2a_backend="deepep", arch="KimiK3ForConditionalGeneration"
+        )
+        server_args.speculative_draft_model_path = "dummy"
+        with (
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
+            patch(
+                "sglang.srt.speculative.dspark_components.dspark_config.read_draft_checkpoint_config",
+                return_value=None,
+            ),
+        ):
+            _handle_dspark(server_args)
+
+    def test_kimi_k3_deepep_rejects_compact_verify(self):
+        server_args = self._dp_server_args(
+            moe_a2a_backend="deepep", arch="KimiK3ForConditionalGeneration"
+        )
+        with envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"):
+            with self.assertRaisesRegex(ValueError, "static"):
+                _handle_dspark(server_args)
 
     def test_a2a_backend_with_compact_verify_mode_raises(self):
         server_args = self._dp_server_args(moe_a2a_backend="megamoe")
