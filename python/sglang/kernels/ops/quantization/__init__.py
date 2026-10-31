@@ -219,3 +219,12 @@ register_kernel(
         target="sglang.kernels.ops.quantization.dsa_quant_k_cache:act_quant_int8",
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="quantization.per_token_quant_int8_pack",
+        backend=KernelBackend.AOT,
+        target="sglang.kernels.ops.quantization.int8_kernel:per_token_quant_int8_pack",
+        capabilities=CUDA_ONLY,
+    )
+)

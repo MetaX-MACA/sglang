@@ -396,3 +396,12 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="moe.silu_and_mul_masked",
+        backend=KernelBackend.AOT,
+        target="sglang.kernels.ops.moe.ep_moe_kernels:silu_and_mul_masked",
+        capabilities=CUDA_ONLY,
+    )
+)
