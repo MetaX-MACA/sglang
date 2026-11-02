@@ -11,7 +11,7 @@ attend only to the selected top-k blocks with the main head.
 No fp8, no sglang, no project utils. Paged KV via ``req_to_token`` / ``slot_ids``.
 """
 
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 import triton
@@ -22,6 +22,42 @@ from ..common.utils import (
     sparse_out_dtype,
     unit_scale,
 )
+
+# MXC600 tuning targets measured by the ACL kernel team.
+_DECODE_MAIN_TARGET_GRID = 32
+_DECODE_BS1_BS8_MAIN_TARGET_GRID = 512
+
+
+def _prune_decode_main_configs(configs, nargs, **kwargs):
+    """Use measured MXC600 winners for the production decode shape."""
+    is_target_shape = (
+        nargs["gqa_group_size"] == 16
+        and nargs["head_dim"] == 128
+        and nargs["max_topk"] == 16
+        and nargs["sink_ptr"] is None
+        and kwargs["block_size"] == 64
+    )
+    if not is_target_shape:
+        return configs
+
+    batch_size = nargs["batch_size"]
+    if batch_size in (1, 8) and kwargs["NUM_TOPK_CHUNKS"] == 16:
+        num_warps, num_stages = 1, 1
+    elif batch_size <= 1:
+        num_warps, num_stages = 4, 1
+    elif batch_size <= 4:
+        num_warps, num_stages = 4, 2
+    elif batch_size <= 8:
+        num_warps, num_stages = 1, 1
+    elif batch_size <= 16:
+        num_warps, num_stages = 2, 1
+    else:
+        num_warps, num_stages = 1, 1
+    return [
+        config
+        for config in configs
+        if config.num_warps == num_warps and config.num_stages == num_stages
+    ]
 
 
 @triton.heuristics(
@@ -39,10 +75,20 @@ from ..common.utils import (
 @triton.autotune(
     configs=[
         triton.Config({}, num_warps=nw, num_stages=ns)
-        for nw in [4, 8]
+        for nw in [1, 2, 4, 8]
         for ns in [1, 2, 3]
     ],
-    key=["BATCH_SIZE_BUCKET", "gqa_group_size", "head_dim", "BLOCK_SIZE_N", "HAS_SINK"],
+    key=[
+        "BATCH_SIZE_BUCKET",
+        "gqa_group_size",
+        "head_dim",
+        "max_topk",
+        "block_size",
+        "BLOCK_SIZE_N",
+        "NUM_TOPK_CHUNKS",
+        "HAS_SINK",
+    ],
+    prune_configs_by={"early_config_prune": _prune_decode_main_configs},
 )
 @triton.jit
 def _gqa_share_sparse_decode_kernel(
@@ -106,6 +152,7 @@ def _gqa_share_sparse_decode_kernel(
     IS_FP8: tl.constexpr,
     HAS_HISPARSE_SLOTS: tl.constexpr,
 ):
+    sm_scale_log2e = sm_scale * 1.4426950409
     # decode program ids: split-K over the topk dimension to give every SM
     # something to do at small batch. pid(0) folds (batch, chunk) together so
     # the grid size = batch_size * NUM_TOPK_CHUNKS.
@@ -166,7 +213,9 @@ def _gqa_share_sparse_decode_kernel(
             sink = tl.load(sink_ptrs, boundary_check=(0, 1), padding_option="zero").to(
                 tl.float32
             )
-            qsink = tl.sum(q.to(tl.float32) * sink, axis=1) * sm_scale  # (BLOCK_SIZE_H,)
+            qsink = (
+                tl.sum(q.to(tl.float32) * sink, axis=1) * sm_scale_log2e
+            )  # (BLOCK_SIZE_H,)
             m_i = qsink
             lse_i = qsink
         else:
@@ -205,8 +254,10 @@ def _gqa_share_sparse_decode_kernel(
                     + pid_kh * hisparse_slots_stride_h
                     + pid_b * hisparse_slots_stride_b
                     + hisparse_topk_counter * block_size
-                    + s * BLOCK_SIZE_N + off_n,
-                    mask=pos_mask, other=0,
+                    + s * BLOCK_SIZE_N
+                    + off_n,
+                    mask=pos_mask,
+                    other=0,
                 ).to(tl.int64)
             else:
                 slots = tl.load(
@@ -243,13 +294,13 @@ def _gqa_share_sparse_decode_kernel(
             # [H, D], [D, N] -> [H, N]
             if IS_FP8:
                 k = k.to(q.dtype)
-            qk += tl.dot(q, k) * (sm_scale * k_scale)
+            qk += tl.dot(q, k) * (sm_scale_log2e * k_scale)
             # compute m_ij and l_ij
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            p = tl.exp(qk - m_ij[:, None])
+            p = tl.exp2(qk - m_ij[:, None])
             l_ij = tl.sum(p, axis=1)
             # scale acc_o
-            acc_o_scale = tl.exp(m_i - m_ij)
+            acc_o_scale = tl.exp2(m_i - m_ij)
             acc_o = acc_o * acc_o_scale[:, None]
             # load v and update acc_o
             if IS_FP8:
@@ -258,14 +309,14 @@ def _gqa_share_sparse_decode_kernel(
             acc_o += tl.dot(p.to(v.dtype), v) * v_scale
             # update statistics
             m_i = m_ij
-            lse_i = m_ij + tl.log(tl.exp(lse_i - m_ij) + l_ij)
+            lse_i = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
         hisparse_topk_counter = hisparse_topk_counter + 1
     # final scale (matches the old non-split kernel for chunks where lse_i>-inf).
     # For empty chunks the inner loop never runs, so m_i = lse_i = -inf and naive
-    # `tl.exp(m_i - lse_i)` would be NaN; gate with tl.where for a clean zero.
+    # `tl.exp2(m_i - lse_i)` would be NaN; gate with tl.where for a clean zero.
     scale = tl.where(
         lse_i > float("-inf"),
-        tl.exp(m_i - lse_i),
+        tl.exp2(m_i - lse_i),
         tl.zeros_like(lse_i),
     )
     acc_o = acc_o * scale[:, None]
@@ -324,10 +375,9 @@ def _merge_topk_attn_out_kernel(
     lse_ptrs = lse_ptr + pid_b * stride_l_b + pid_h * stride_l_h + off_c * stride_l_c
     o = tl.load(o_ptrs, boundary_check=(0, 1), padding_option="zero")
     lse = tl.load(lse_ptrs)  # empty chunks contribute -inf -> weight 0
-    # standard flash-decoding merge in linear (not log2) space, matching the
-    # decode kernel which uses tl.exp / tl.log.
+    # LSE is produced in log2 space by the decode kernel.
     lse_max = tl.max(lse, axis=0)
-    weights = tl.exp(lse - lse_max)
+    weights = tl.exp2(lse - lse_max)
     weights = weights / tl.sum(weights, axis=0)
     o_merged = tl.sum(o * weights[:, None], axis=0)
     o_out_ptrs = o_ptr + pid_b * stride_o_b + pid_h * stride_o_h + off_d * stride_o_d
@@ -383,10 +433,21 @@ def flash_decode_with_gqa_share_sparse(
     # the merge-as-zero path; capping avoids wasting blocks at tiny topk.
     # Pick NUM_TOPK_CHUNKS so total grid ≈ TARGET_GRID. Must be power of 2 and
     # only depend on shape constants (cuda-graph friendly).
-    TARGET_GRID = 256
+    is_tuned_main_shape = (
+        batch_size in (1, 8)
+        and head_dim == 128
+        and block_size == 64
+        and max_topk == 16
+        and sink is None
+    )
+    target_grid = (
+        _DECODE_BS1_BS8_MAIN_TARGET_GRID
+        if is_tuned_main_shape
+        else _DECODE_MAIN_TARGET_GRID
+    )
     target = max(
         1,
-        min(max_topk, TARGET_GRID // max(1, batch_size * num_kv_heads)),
+        min(max_topk, target_grid // max(1, batch_size * num_kv_heads)),
     )
     NUM_TOPK_CHUNKS = 1 << (target.bit_length() - 1)
     # output tensor: split-K partials, merged into chunk 0 by the merge kernel
@@ -455,8 +516,10 @@ def flash_decode_with_gqa_share_sparse(
         block_size=block_size,
         BLOCK_SIZE_N=min(16, triton.next_power_of_2(block_size)),
         NUM_TOPK_CHUNKS=NUM_TOPK_CHUNKS,
-        IS_FP8=is_fp8
+        IS_FP8=is_fp8,
     )
+    if NUM_TOPK_CHUNKS == 1:
+        return o_partial[0].contiguous()
     # merge partials into chunk 0
     merge_grid = (batch_size, num_q_heads)
     _merge_topk_attn_out_kernel[merge_grid](
