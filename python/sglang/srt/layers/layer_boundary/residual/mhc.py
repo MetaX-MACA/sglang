@@ -22,6 +22,7 @@ from sglang.kernels.ops.layernorm.mhc import hc_contract, hc_expand
 from sglang.srt.layers.layer_boundary.facts import ReadFacts, UpdateFacts
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_maca
 
 
 @dataclass
@@ -55,7 +56,10 @@ class MHCState:
         self, hidden_states, out_norm: Optional[torch.nn.Module] = None
     ):
         residual = hidden_states
-        out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
+        if not is_maca():
+            out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
+        else:
+            out_norm_weight, out_norm_eps = None, None
         hidden_states, self.h_res, self.h_post, norm_fused = self.hc_attn_pre(
             hidden_states, out_norm_weight, out_norm_eps
         )
@@ -66,7 +70,10 @@ class MHCState:
     def update_and_read_ffn_input(
         self, hidden_states, residual, out_norm: Optional[torch.nn.Module] = None
     ):
-        out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
+        if not is_maca():
+            out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
+        else:
+            out_norm_weight, out_norm_eps = None, None
         if self.hc_ffn_post_pre is not None and hidden_states.shape[0] != 0:
             # Returns None when it declines -- no fused kernel for this platform
             # or shape, or a shape the fusion is slower at -- and the chain runs.

@@ -456,6 +456,13 @@ def is_deepseek_v4(config) -> bool:
     )
 
 
+def is_glm5_3(config) -> bool:
+    return _hf_arch(config) in (
+        "Glm5NextForConditionalGeneration",
+        "Glm5NextForConditionalGenerationNextN",
+    )
+
+
 def is_ernie5_5(config) -> bool:
     return _hf_arch(config) in ERNIE5_5_ARCHS
 
