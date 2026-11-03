@@ -152,14 +152,12 @@ def grouped_gemm_nt_int8int8bf16_masked(
     masked_m: torch.Tensor,
     expected_m: int,
 ):
+    # A Tensor is a BF16 byte carrier containing INT8 rows and FP32 scales.
+    # Tuple inputs carry values and per-token scales in separate allocations.
     if not isinstance(lhs, tuple):
         lhs = (lhs.view(torch.int8), None)
-    deep_gemm.m_grouped_gemm_int8_int8_bf16_nt_masked(
-        lhs,
-        rhs,
-        out,
-        masked_m,
-        expected_m,
+    return deep_gemm.m_grouped_gemm_int8_int8_bf16_nt_masked(
+        lhs, rhs, out, masked_m, expected_m
     )
 
 
