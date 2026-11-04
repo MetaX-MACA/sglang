@@ -754,7 +754,10 @@ def dispatch_w8a8_block_fp8_linear(
         weight_block_size == [32, 32]
         and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
         and (
-            (get_platform().is_sm90 and (backend.is_auto() or backend.is_deep_gemm()))
+            (
+                (get_platform().is_sm90 or get_platform().is_maca)
+                and (backend.is_auto() or backend.is_deep_gemm())
+            )
             or (get_platform().is_sm100 and backend.is_deep_gemm() and act_scale_ue8m0)
         )
     ):
@@ -1721,7 +1724,7 @@ def _deepgemm_block_fp8_supported(
         return False
     n, k = weight_shape
     if list(block_size) == [32, 32] and (
-        get_platform().is_sm90 or get_platform().is_sm100
+        get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_maca
     ):
         return n % 8 == 0 and k % 32 == 0
     return list(block_size) == [128, 128] and n % 64 == 0 and k % 128 == 0

@@ -44,7 +44,16 @@ if ENABLE_JIT_DEEPGEMM:
 _SANITY_CHECK = envs.SGLANG_DEEPGEMM_SANITY_CHECK.get()
 
 # MetaX DeepGEMM accepts a backend override; the upstream API does not.
-_deep_gemm_backend_kwargs = {"backend": "torch_bf16"} if is_maca() else {}
+_deep_gemm_backend_kwargs = {}
+if is_maca():
+    import importlib
+
+    try:
+        importlib.import_module("mctlassEx")
+    except ImportError:
+        _deep_gemm_backend_kwargs = {"backend": "torch_bf16"}
+    else:
+        _deep_gemm_backend_kwargs = {"backend": "mctlassEx"}
 
 
 def get_paged_mqa_logits_metadata(
