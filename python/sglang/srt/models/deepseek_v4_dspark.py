@@ -1018,7 +1018,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             assert x.dim() == 2, "V4.1 draft hidden states leave forward() collapsed"
             return x
         last = self.stages[-1]
-        if _is_gfx1250_supported and x.is_cuda and x.numel() > 0:
+        if (
+            (_is_gfx1250_supported and x.is_cuda) or get_platform().is_maca
+        ) and x.numel() > 0:
             from sglang.kernels.ops.layernorm.mhc_head import fused_hc_head
 
             return fused_hc_head(
@@ -1029,6 +1031,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 norm_eps=self.norm_eps,
                 hc_eps=self.hc_eps,
             )
+
         return hc_head_torch(
             x,
             last.hc_head_fn,

@@ -60,7 +60,7 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
-from sglang.srt.utils import is_cuda, is_hip, is_xpu
+from sglang.srt.utils import is_cuda, is_hip, is_maca, is_xpu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -1098,6 +1098,14 @@ class C4IndexerBackendMixin:
                 c4_indexer_kv_cache.shape[0], 64, 1, head_dim_with_sf
             )
 
+            # Only these MACA DeepGEMM scorers accept a backend override.
+            logits_options = {}
+            logits_args = (False,)
+            if is_maca() and not use_bf16_indexer and not uses_fp8_fallback:
+                logits_options["backend"] = envs.MX_DSV4_PAGED_MQA_LOGITS_BACKEND.get()
+                if use_fp4_indexer:
+                    logits_args = ()
+
             def run_paged_indexer(
                 rows: slice,
                 metadata: torch.Tensor,
@@ -1120,7 +1128,8 @@ class C4IndexerBackendMixin:
                     row_pages,
                     metadata,
                     indexer_metadata.max_compressed_seq_len,
-                    False,
+                    *logits_args,
+                    **logits_options,
                 )
                 run_topk_transform(rows, logits, topk_plan)
 

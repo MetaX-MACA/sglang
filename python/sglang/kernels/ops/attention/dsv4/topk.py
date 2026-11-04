@@ -133,6 +133,11 @@ def topk_transform_paged(
         torch.ops.sgl_kernel.topk_transform(
             scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
         )
+    elif (
+        envs.MX_OPT_TOPK_TRANSFORM.get()
+        and (op := getattr(torch.ops.sgl_kernel, "topk_transform_v1", None)) is not None
+    ):
+        op(scores, seq_lens, out_page_indices, page_tables, page_size, out_raw_indices)
     else:
         module = _jit_topk_v1_module()
         module.topk_transform(

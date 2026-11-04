@@ -1039,6 +1039,19 @@ def mhc_pre_big_fuse_with_norm_tilelang(
             T.pdl_trigger()
 
 
+@functools.cache
+def _mcoplib_mhc_op(name: str):
+    if not _is_maca:
+        return None
+    module = f"mcoplib.tilelang_{name}"
+    try:
+        return getattr(importlib.import_module(module), name)
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("mcoplib", module):
+            raise
+        return None
+
+
 def mhc_pre(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -1079,6 +1092,39 @@ def mhc_pre(
     residual_flat = residual.view(-1, hc_mult, hidden_size)
     num_tokens = residual_flat.shape[0]
     fn_flat = fn
+
+    if (
+        num_tokens
+        and norm_weight is None
+        and not eps_outside_sqrt
+        and envs.MX_OPT_MHC_PRE.get()
+        and (pre := _mcoplib_mhc_op("mhc_pre")) is not None
+    ):
+        from deep_gemm import tf32_hc_prenorm_gemm
+
+        splits = 16 if num_tokens >= 512 else 64
+        partials = fn.new_empty((splits, num_tokens, hc_mult3))
+        square_sums = fn.new_empty((splits, num_tokens))
+        tf32_hc_prenorm_gemm(
+            residual_flat.view(num_tokens, hc_hidden_size),
+            fn,
+            partials,
+            square_sums,
+            splits,
+        )
+        return pre(
+            partials,
+            square_sums,
+            hc_scale,
+            hc_base,
+            residual,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            splits,
+        )
 
     post_mix = torch.empty(
         num_tokens, hc_mult, dtype=torch.float32, device=residual.device
@@ -1335,6 +1381,10 @@ def mhc_post(
         residual = strict_contiguous(residual)
         post_layer_mix = strict_contiguous(post_layer_mix)
         comb_res_mix = strict_contiguous(comb_res_mix)
+
+    if envs.MX_OPT_MHC_POST.get() and (post := _mcoplib_mhc_op("mhc_post")) is not None:
+        return post(x, residual, post_layer_mix, comb_res_mix)
+
     out = torch.empty_like(residual)
     hidden_size = residual.shape[-1]
     # Small batches need more parallelism than one CTA per token.
