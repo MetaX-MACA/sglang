@@ -2112,6 +2112,9 @@ class Envs:
     # ===================================================================
     # Multimodal CUDA IPC transport
     # ===================================================================
+    SGLANG_DISABLE_CUDA_IPC = EnvBool(False)
+    # Older ComfyUI launchers use the diffusion-specific spelling.
+    SGLANG_DIFFUSION_DISABLE_CUDA_IPC = EnvBool(False)
     # Reuse the mapping for the already-allocated bounded CUDA IPC pool. This
     # has no effect unless CUDA IPC feature transport is explicitly selected.
     SGLANG_USE_IPC_POOL_HANDLE_CACHE = EnvBool(True)
