@@ -43,9 +43,6 @@ _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_maca = is_maca()
 
 padding_size = get_moe_padding_size(_use_aiter)
-enable_mctlass_fused_moe = _is_maca and (
-    os.getenv("ENABLE_MCTLASS_FUSED_MOE", "0") == "1"
-)
 enable_mctlass_fused_moe_python_api = _is_maca and (
     os.getenv("ENABLE_MCTLASS_FUSED_MOE_PYTHON_API", "1") == "1"
 )
@@ -861,6 +858,9 @@ def invoke_fused_moe_kernel(
     fuse_swiglu: bool = False,
     a_output_slices: int = 1,
     is_fp4_experts: bool = False,
+    use_fp4_w4a8: bool = False,
+    scale_b: Optional[torch.Tensor] = None,
+    scale_t: Optional[torch.Tensor] = None,
 ) -> None:
     """Skip inactive experts, including with filter_expert=False.
 
@@ -926,7 +926,7 @@ def invoke_fused_moe_kernel(
     else:
         swap_ab = False
     padded_size = 0
-    if use_fp8_w8a8:
+    if use_fp8_w8a8 or use_fp4_w4a8:
         assert B_scale is not None
         if block_shape is None:
             # activation tensor-wise fp8 quantization, dynamic or static
@@ -939,7 +939,10 @@ def invoke_fused_moe_kernel(
             # activation block-wise fp8 quantization
             assert len(block_shape) == 2
             block_n, block_k = block_shape[0], block_shape[1]
-            if A.dtype == torch.float8_e4m3fn:
+            if isinstance(A, tuple):
+                A, A_scale = A
+                assert A.dtype == torch.float8_e4m3fn and A_scale is not None
+            elif A.dtype == torch.float8_e4m3fn:
                 # Pre-quantized activation (SGLANG_OPT_MOE_QUANT_ONCE): the
                 # caller already ran the per-token-group quant; A_scale holds
                 # the matching scales (row- or column-major, strides are
@@ -956,8 +959,9 @@ def invoke_fused_moe_kernel(
                 else:
                     A, A_scale = per_token_group_quant_fp8(A, block_k)
             assert triton.cdiv(A.shape[-1], block_k) == A_scale.shape[-1]
-            assert triton.cdiv(B.shape[-2], block_n) == B_scale.shape[-2]
-            assert triton.cdiv(B.shape[-1], block_k) == B_scale.shape[-1]
+            if not use_fp4_w4a8:
+                assert triton.cdiv(B.shape[-2], block_n) == B_scale.shape[-2]
+                assert triton.cdiv(B.shape[-1], block_k) == B_scale.shape[-1]
     elif use_int8_w8a8 or use_int4_w4a8:
         assert B_scale is not None
         if block_shape is None:
@@ -1036,7 +1040,43 @@ def invoke_fused_moe_kernel(
             or fuse_swiglu
         )
     )
-    if is_fp4_experts or (
+    if use_fp4_w4a8:
+        assert is_fp4_experts and block_shape == [128, 128]
+        assert enable_mctlass_fused_moe_python_api and mctlass_output_supported
+        assert scale_b is not None and scale_t is not None
+        C1 = C.view(-1, C.size(-1)).contiguous()
+        A_scale = A_scale.T.contiguous()
+        gemm(
+            A.shape[0],
+            B.shape[1],
+            A.shape[1],
+            B.shape[0],
+            sorted_token_ids.shape[0],
+            top_k,
+            A,
+            B.view(dtype=torch.quint4x2),
+            C1,
+            A_scale,
+            scale_b,
+            None,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            is_blockwise=True,
+            group_size=128,
+            filter_expert=filter_expert,
+            use_fp8=True,
+            is_scale_a_1d=True,
+            is_scale_b_1d=False,
+            scale_a_layout="m-major",
+            scale_b_layout="n-major",
+            scale_t=scale_t,
+            is_b_e2m1fp4x2=True,
+            use_hier_scale=True,
+        )
+    elif is_fp4_experts or (
         _is_maca
         and envs.ENABLE_MACA_SGLANG_FUSED_MOE_MCTLASS_W4A16.get()
         and use_int4_w4a16
@@ -1135,7 +1175,6 @@ def invoke_fused_moe_kernel(
         )
     elif (
         use_int8_w8a8
-        and enable_mctlass_fused_moe
         and enable_mctlass_fused_moe_python_api
         and mctlass_output_supported
         and block_shape is None
@@ -1166,10 +1205,24 @@ def invoke_fused_moe_kernel(
         and enable_mctlass_fused_moe_python_api
         and mctlass_output_supported
         # The vendor FP8 kernel supports square block quantization.
-        and block_shape is not None
-        and block_shape[0] == block_shape[1]
+        and (block_shape is None or block_shape[0] == block_shape[1])
     ):
         C1 = C.view(-1, C.size(-1)).contiguous()
+        fp8_kwargs = {
+            "filter_expert": filter_expert,
+            "use_fp8": True,
+        }
+        if block_shape is not None:
+            A_scale = A_scale.T.contiguous()
+            B_scale = B_scale.transpose(1, 2).contiguous()
+            fp8_kwargs.update(
+                is_blockwise=True,
+                group_size=block_shape[0],
+                is_scale_a_1d=True,
+                is_scale_b_1d=False,
+                scale_a_layout="m-major",
+                scale_b_layout="n-major",
+            )
         gemm(
             A.shape[0],
             B.shape[1],
@@ -1180,22 +1233,15 @@ def invoke_fused_moe_kernel(
             A,
             B,
             C1,
-            A_scale.T.contiguous(),
-            B_scale.transpose(1, 2).contiguous(),
+            A_scale,
+            B_scale,
             None,
             topk_weights,
             sorted_token_ids,
             expert_ids,
             num_tokens_post_padded,
             mul_routed_weight,
-            filter_expert=filter_expert,
-            use_fp8=True,
-            is_blockwise=True,
-            group_size=block_shape[0],
-            is_scale_a_1d=True,
-            is_scale_b_1d=False,
-            scale_a_layout="m-major",
-            scale_b_layout="n-major",
+            **fp8_kwargs,
         )
     elif use_int4_w4a8:
         assert enable_mctlass_fused_moe_python_api, (

@@ -622,6 +622,11 @@ def _fused_moe_kernel_sequence(
     w2_block_shape: Optional[List[int]] = None,
     use_int4_w4a8: bool = False,
     is_fp4_experts: bool = False,
+    use_fp4_w4a8: bool = False,
+    w13_scale_b: Optional[torch.Tensor] = None,
+    w13_scale_t: Optional[torch.Tensor] = None,
+    w2_scale_b: Optional[torch.Tensor] = None,
+    w2_scale_t: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run the MoE kernel/activation/kernel/combine sequence in a single shot.
 
@@ -641,6 +646,13 @@ def _fused_moe_kernel_sequence(
         assert not (no_combine or inplace or apply_router_weight_on_input)
         assert hooks is None
         assert not any((use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16, use_int4_w4a16))
+    if use_fp4_w4a8:
+        assert is_fp4_experts and block_shape == [128, 128]
+        assert enable_mctlass_fused_moe_python_api, (
+            "MXFP4 W4A8 requires the MCTlass Python API"
+        )
+        down_moe_use_tma = up_moe_use_tma = False
+
     num_tokens = hidden_states.shape[0]
     E, N, _ = w1.shape
     topk = topk_ids.shape[1]
@@ -700,6 +712,8 @@ def _fused_moe_kernel_sequence(
         and (not use_int8_w8a16)
         and (not use_int4_w4a16)
         and (not (hooks and hooks.after_down is not None))
+        and (not is_fp4_experts)
+        and (not use_fp4_w4a8)
     )
 
     if fuse_swiglu_interleaved:
@@ -737,7 +751,7 @@ def _fused_moe_kernel_sequence(
     stage2_config = dict(
         down_config["stage2"] if "stage2" in down_config else down_config
     )
-    #  and envs.MACA_VLLM_ENABLE_MCTLASS_FUSED_MOE
+
     if use_int4_w4a8:
         assert enable_mctlass_fused_moe_python_api, (
             "int4_w4a8 only support enable_mctlass_fused_moe_python_api now"
@@ -766,7 +780,6 @@ def _fused_moe_kernel_sequence(
 
     elif (
         use_int8_w8a8
-        and enable_mctlass_fused_moe
         and enable_mctlass_fused_moe_python_api
         and hidden_states.dtype == torch.bfloat16
     ):
@@ -785,6 +798,35 @@ def _fused_moe_kernel_sequence(
         # override kernel_m to config["BLOCK_SIZE_M"]
         stage1_config["BLOCK_SIZE_M"] = kernel_m
         stage2_config["BLOCK_SIZE_M"] = kernel_m
+
+    elif use_fp4_w4a8:
+        hidden_states_fp8 = torch.empty_strided(
+            hidden_states.shape,
+            hidden_states.stride(),
+            dtype=torch.float8_e4m3fn,
+            device=hidden_states.device,
+        )
+        kernel_m = gemm.get_kernel_m(
+            hidden_states_fp8,
+            w1.view(dtype=torch.quint4x2),
+            intermediate_cache1,
+            w1.shape[0],
+            hidden_states_fp8.shape[0],
+            w1.shape[1],
+            hidden_states_fp8.shape[1],
+            topk_ids.shape[1],
+            is_blockwise=True,
+            group_size=block_shape[0],
+            is_b_e2m1fp4x2=True,
+            use_hier_scale=True,
+        )
+        assert kernel_m > 0, (
+            "FusedMoeGEMM.get_kernel_m kernel_m  must greater than zero."
+        )
+        # Routing metadata and both GEMMs must use the same vendor tile size.
+        stage1_config["BLOCK_SIZE_M"] = kernel_m
+        stage2_config["BLOCK_SIZE_M"] = kernel_m
+        del hidden_states_fp8
 
     elif (
         enable_mctlass_fused_moe_python_api
@@ -826,8 +868,7 @@ def _fused_moe_kernel_sequence(
     elif (
         use_fp8_w8a8
         and enable_mctlass_fused_moe_python_api
-        and block_shape is not None
-        and block_shape[0] == block_shape[1]
+        and (block_shape is None or block_shape[0] == block_shape[1])
     ):
         hidden_states_fp8 = torch.empty_strided(
             hidden_states.shape,
@@ -855,6 +896,7 @@ def _fused_moe_kernel_sequence(
         assert kernel_m > 0, (
             "fp8_w8a8 FusedMoeGEMM.get_kernel_m kernel_m must greater than zero."
         )
+        # Routing metadata and both GEMMs must use the same vendor tile size.
         stage1_config["BLOCK_SIZE_M"] = kernel_m
         stage2_config["BLOCK_SIZE_M"] = kernel_m
         del hidden_states_fp8
@@ -928,6 +970,10 @@ def _fused_moe_kernel_sequence(
         b_use_tma=up_moe_use_tma,
         filter_expert=filter_expert,
         fuse_swiglu=fuse_swiglu_interleaved,
+        is_fp4_experts=is_fp4_experts,
+        use_fp4_w4a8=use_fp4_w4a8,
+        scale_b=w13_scale_b,
+        scale_t=w13_scale_t,
     )
 
     if hooks and hooks.after_gate_up:
@@ -1144,6 +1190,40 @@ def _fused_moe_kernel_sequence(
         dtype=hidden_states.dtype,
     )
 
+    if (is_fp4_experts and not use_fp4_w4a8) or (
+        enable_mctlass_fused_moe_python_api
+        and envs.ENABLE_MACA_SGLANG_FUSED_MOE_MCTLASS_W4A16.get()
+        and use_int4_w4a16
+        and w1_zp is None
+        and w2_zp is None
+        and block_shape == [0, 32]
+        and b1 is None
+        and b2 is None
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+    ):
+        # Gate/up and down can select different tiles (N, K and weighting differ).
+        down_m = gemm.get_kernel_m(
+            intermediate_cache2,
+            w2.view(dtype=torch.quint4x2),
+            intermediate_cache3.view(-1, w2.shape[1]),
+            E,
+            intermediate_cache2.shape[0],
+            w2.shape[1],
+            intermediate_cache2.shape[1],
+            1,
+            is_blockwise=True,
+            group_size=32,
+            mul_weight=not apply_router_weight_on_input and not no_combine,
+            is_scale_ue8m0=is_fp4_experts,
+            is_b_e2m1fp4x2=is_fp4_experts,
+        )
+        assert down_m > 0, "FusedMoeGEMM.get_kernel_m must return a positive down tile"
+        stage2_config["BLOCK_SIZE_M"] = down_m
+        if down_m != stage1_config["BLOCK_SIZE_M"]:
+            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+                topk_ids, down_m, E
+            )
+
     # LoRA hooks force the second kernel to write to intermediate_cache3 so
     # hooks.after_down can inspect/modify it before reduction. Non-unit routed
     # scaling also needs the intermediate because the reduction applies it.
@@ -1213,6 +1293,10 @@ def _fused_moe_kernel_sequence(
         filter_expert=filter_expert,
         fuse_sum_all_reduce=use_fused_moe_sum_all_reduce,
         router_topk=topk,
+        is_fp4_experts=is_fp4_experts,
+        use_fp4_w4a8=use_fp4_w4a8,
+        scale_b=w2_scale_b,
+        scale_t=w2_scale_t,
     )
 
     if hooks and hooks.after_down:
