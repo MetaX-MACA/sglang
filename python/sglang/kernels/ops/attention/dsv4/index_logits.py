@@ -158,15 +158,19 @@ def flat_index_logits_tiles(
     from deep_gemm import fp8_fp4_mqa_logits
 
     weights = weights.to(index_weights_dtype())
-    if weights.dtype == torch.bfloat16:
+    if is_maca():
+        logits_args = ()
+        logits_kwargs = {
+            "max_seqlen_k": width,
+            "clean_logits": False,
+            "backend": maca_fp4_mqa_backend(),
+            "logits_dtype": index_logits_dtype(),
+        }
+    elif weights.dtype == torch.bfloat16:
         logits_args, logits_kwargs = (width,), {}
     else:
-        logits_args = ()
-        logits_kwargs = {"max_seqlen_k": width, "clean_logits": False}
-        if is_maca():
-            logits_kwargs["backend"] = maca_fp4_mqa_backend()
-        else:
-            logits_kwargs["logits_dtype"] = index_logits_dtype()
+        logits_args = (False, width)
+        logits_kwargs = {"logits_dtype": index_logits_dtype()}
     for offset in range(0, rows, rows_per_chunk):
         tile = slice(offset, min(offset + rows_per_chunk, rows))
         tile_starts = starts[tile]
@@ -207,7 +211,7 @@ def deep_gemm_fp4_paged_mqa_logits(
         sl = sl.unsqueeze(-1)
     maca = is_maca()
     backend = maca_fp4_mqa_backend() if maca else None
-    if maca and q_fp4[0].shape[1] > 2:
+    if maca and indices is None and q_fp4[0].shape[1] > 2:
         # MACA DeepGEMM supports next_n <= 2. Flatten long DSPARK verify groups
         # into independent queries, retaining request-major order and each
         # token's own causal length.
@@ -236,7 +240,10 @@ def deep_gemm_fp4_paged_mqa_logits(
         max_seq_len,
     )
     if maca:
-        return fp8_fp4_paged_mqa_logits(*args, clean_logits=False, backend=backend)
+        options = {"backend": backend, "logits_dtype": index_logits_dtype()}
+        if indices is not None:
+            options["indices"] = indices
+        return fp8_fp4_paged_mqa_logits(*args, **options)
     if indices is not None:
         return fp8_fp4_paged_mqa_logits(*args, indices=indices)
     return fp8_fp4_paged_mqa_logits(*args, False, logits_dtype=index_logits_dtype())

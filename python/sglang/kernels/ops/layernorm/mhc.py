@@ -22,6 +22,7 @@ from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
 from sglang.srt.utils.device import is_gfx1250_supported, is_maca, is_npu
 
+_is_maca = is_maca()
 _is_hip = is_hip()
 if _is_hip:
     from sglang.kernels.ops.layernorm.mhc_boundary_hip import (
@@ -780,6 +781,14 @@ def mhc_pre_gemm_sqrsum_splitk_kernel(
 
 
 def _compute_num_split_for_mhc_pre(num_tokens: int, hc_hidden_size: int) -> int:
+    if _is_maca:
+        n_split = 16 if num_tokens >= 512 else 64
+        # deep_gemm.tf32_hc_prenorm_gemm requirement
+        assert hc_hidden_size % 8 == 0
+        assert hc_hidden_size % n_split == 0
+        assert (hc_hidden_size // n_split) % 8 == 0
+        return n_split
+
     block_m, block_k = 64, 64
     grid_size = (num_tokens + block_m - 1) // block_m
     num_block_k = (hc_hidden_size + block_k - 1) // block_k
@@ -787,16 +796,6 @@ def _compute_num_split_for_mhc_pre(num_tokens: int, hc_hidden_size: int) -> int:
     n_sms = current_arch().num_sms
 
     return max(1, min(n_sms // max(grid_size, 1), num_block_k // 4))
-
-
-@functools.cache
-def compute_num_split(num_tokens: int, hc_hidden_size: int) -> int:
-    n_split = 16 if num_tokens >= 512 else 64
-    # deep_gemm.tf32_hc_prenorm_gemm requirement
-    assert hc_hidden_size % 8 == 0
-    assert hc_hidden_size % n_split == 0
-    assert (hc_hidden_size // n_split) % 8 == 0
-    return n_split
 
 
 def get_mhc_pre_token_count_representatives(
@@ -1145,11 +1144,7 @@ def mhc_pre(
         )
 
     if _use_deep_gemm_hc_prenorm():
-        n_splits = (
-            compute_num_split(num_tokens, hc_hidden_size)
-            if is_maca()
-            else _compute_num_split_for_mhc_pre(num_tokens, hc_hidden_size)
-        )
+        n_splits = _compute_num_split_for_mhc_pre(num_tokens, hc_hidden_size)
 
         gemm_out_mul = torch.empty(
             n_splits, num_tokens, hc_mult3, dtype=torch.float32, device=residual.device
@@ -1739,11 +1734,7 @@ def mhc_fused_post_pre(
         tile_n = 2 if num_tokens < 8 else 3
         n_splits = 8 if (num_tokens < 8 and hidden_size <= 4096) else 4
     else:
-        n_splits = (
-            compute_num_split(num_tokens, hc_hidden_size)
-            if is_maca()
-            else _compute_num_split_for_mhc_pre(num_tokens, hc_hidden_size)
-        )
+        n_splits = _compute_num_split_for_mhc_pre(num_tokens, hc_hidden_size)
 
     gemm_out_mul = torch.empty(
         n_splits,

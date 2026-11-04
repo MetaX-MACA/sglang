@@ -1332,6 +1332,49 @@ class TestMacaPagedFP4Verify(CustomTestCase):
                     )
                     torch.testing.assert_close(actual, reference)
 
+    def test_varlen_decode_forwards_request_ids_and_logits_dtype(self):
+        from sglang.kernels.ops.attention.dsv4 import index_logits
+
+        ids = torch.tensor([0, 0, 1], dtype=torch.int32)
+        q = (torch.empty(3, 1, 2, 64, dtype=torch.int8), torch.ones(3, 1, 2))
+        weights = torch.ones(3, 2)
+        table = torch.tensor([[0], [0], [1]], dtype=torch.int32)
+        cache = torch.empty(2, 64, 1, 68, dtype=torch.uint8)
+        lengths = torch.tensor([3, 4, 5], dtype=torch.int32)
+
+        def vendor(
+            q,
+            cache,
+            weights,
+            lengths,
+            pages,
+            plan,
+            width,
+            *,
+            indices,
+            backend,
+            logits_dtype,
+        ):
+            self.assertIs(indices, ids)
+            self.assertEqual(backend, "maca_c")
+            return pages[indices.long()].to(logits_dtype)
+
+        with (
+            patch.dict(
+                sys.modules,
+                {"deep_gemm": SimpleNamespace(fp8_fp4_paged_mqa_logits=vendor)},
+            ),
+            patch.object(index_logits, "is_maca", return_value=True),
+            patch.object(index_logits, "maca_fp4_mqa_backend", return_value="maca_c"),
+            patch.object(
+                index_logits, "index_logits_dtype", return_value=torch.bfloat16
+            ),
+        ):
+            out = index_logits.deep_gemm_fp4_paged_mqa_logits(
+                q, cache, weights, lengths, table, None, 64, indices=ids
+            )
+        torch.testing.assert_close(out, table[ids.long()].bfloat16())
+
     def test_prefill_without_native_fp4_conversion(self):
         """MXC500 must score packed FP4 prefill via the software backend."""
         from sglang.kernels.ops.attention.dsv4 import index_logits

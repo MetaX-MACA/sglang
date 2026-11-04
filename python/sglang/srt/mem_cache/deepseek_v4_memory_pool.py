@@ -708,6 +708,9 @@ class DeepSeekV4IndexerPool(KVCache):
             raise ValueError(
                 "BF16 V4 index cache is incompatible with FP4 indexer storage"
             )
+        if self.use_fp4_indexer:
+            # FP4 readers consume packed bytes even when c4 index keys use INT8.
+            self.index_k_with_scale_buffer_dtype = torch.uint8
         self.uses_aiter_fp4_layout = _is_hip and self.use_fp4_indexer
         # Low-ratio pools round to nearest even; c4 keeps threshold rounding.
         self.index_k_rne = False
@@ -1970,6 +1973,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 len(sources),
                 device,
                 enable_memory_saver,
+                # The c1/c2 writers and scorers require the packed FP4 layout,
+                # independently of the main KV and c4 index-cache dtypes.
                 force_fp4=True,
                 # only the candidate consumers (ratio 1) score a subset of blocks
                 index_k_page8=ratio == 1 and index_k_page8,

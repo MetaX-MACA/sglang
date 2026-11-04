@@ -16,6 +16,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     build_dspark_swa_page_indices,
     compute_dspark_window_gather,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     SparsePrefillChunkCache,
@@ -411,7 +412,7 @@ class TestV41KVPoolLayouts(CustomTestCase):
             c128_state_pool_size=sizes.get("c128_state_pool_size", 0),
             page_size=PAGE_SIZE,
             swa_page_size=PAGE_SIZE,
-            dtype=torch.float8_e4m3fn,
+            dtype=sizes.get("dtype", torch.float8_e4m3fn),
             c4_state_dtype=torch.float32,
             c128_state_dtype=torch.float32,
             qk_nope_head_dim=HEAD_DIM - ROPE_DIM,
@@ -485,6 +486,49 @@ class TestV41KVPoolLayouts(CustomTestCase):
         pool.swa_kv_pool.kv_buffer.pop()
         with self.assertRaisesRegex(ValueError, "PP-stage-local"):
             pool.get_device_pool_infos()
+
+    @patch("sglang.srt.mem_cache.deepseek_v4_memory_pool._is_maca", True)
+    @patch("sglang.srt.mem_cache.dsv4_index_cache.is_maca", return_value=True)
+    def test_low_ratio_fp4_layout_with_int8_main_kv(self, _platform):
+        """INT8 main KV/c4 index selection must not change the c1/c2 FP4 ABI.
+
+        The compressor and sparse scorer require 68-byte FP4 slots; allocating
+        132-byte INT8 slots made graph warmup fail in the FP4 cache writer.
+        """
+        for index_dtype in ("int8", "fp8", "fp4"):
+            with (
+                self.subTest(index_dtype=index_dtype),
+                envs.SGLANG_DSV4_INDEX_CACHE_TYPE.override(index_dtype),
+            ):
+                pool = self.make_pool(
+                    [4, 2, 1],
+                    [1, 2],
+                    KVLayout.V4,
+                    dtype=torch.int8,
+                    c4_size=256,
+                    c4_state_pool_size=256,
+                )
+                self.assertIs(pool.dtype, torch.int8)
+                for ratio in (1, 2):
+                    indexer = pool.index_pools[ratio]
+                    self.assertTrue(indexer.use_fp4_indexer)
+                    cache = indexer.get_index_k_with_scale_buffer(0)
+                    self.assertIs(cache.dtype, torch.uint8)
+                    self.assertEqual(cache.shape[1], indexer.page_size * 68)
+                    # HiCache must mirror the same physical page width.
+                    info = indexer.indexer_buffer_info().key
+                    self.assertEqual(info.page_bytes, indexer.page_size * 68)
+                # The ordinary c4 pool keeps the configured index format.
+                c4 = pool.index_pools[4]
+                self.assertIs(
+                    c4.index_k_with_scale_buffer_dtype,
+                    torch.int8 if index_dtype == "int8" else torch.uint8,
+                )
+                c4_width = 68 if c4.use_fp4_indexer else 132
+                self.assertEqual(
+                    c4.indexer_buffer_info().key.page_bytes,
+                    c4.page_size * c4_width,
+                )
 
     def test_root_inventory_describes_shared_ced_owners_once(self):
         pool = self.make_pool([0, 2, 2, 1, 1, 2], [1, 3, 5], KVLayout.V41)
