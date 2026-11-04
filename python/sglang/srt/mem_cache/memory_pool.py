@@ -35,8 +35,6 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
-
-from sglang.srt.utils.common import is_maca
 import triton
 import triton.language as tl
 
@@ -5580,6 +5578,36 @@ class MHATokenToKOnlyPool(KVCache):
         k_size_bytes = sum(get_tensor_size_bytes(k) for k in self.k_buffer)
         return k_size_bytes, 0
 
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        current_platform.synchronize()
+        k_cache_cpu = []
+        chunk_size = self.cpu_offloading_chunk_size
+        for layer_id in range(self.layer_num):
+            k_cache_cpu.append([])
+            for i in range(0, len(indices), chunk_size):
+                chunk_indices = indices[i : i + chunk_size]
+                k_cpu = self.k_buffer[layer_id][chunk_indices].to(
+                    "cpu", non_blocking=True
+                )
+                k_cache_cpu[-1].append(k_cpu)
+        current_platform.synchronize()
+        return k_cache_cpu
+
+    def load_cpu_copy(
+        self, k_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        current_platform.synchronize()
+        chunk_size = self.cpu_offloading_chunk_size
+        for layer_id in range(self.layer_num):
+            for i in range(0, len(indices), chunk_size):
+                chunk_indices = indices[i : i + chunk_size]
+                k_cpu = k_cache_cpu[layer_id][i // chunk_size]
+                assert k_cpu.shape[0] == len(chunk_indices)
+                self.k_buffer[layer_id][chunk_indices] = k_cpu.to(
+                    self.k_buffer[layer_id].device, non_blocking=True
+                )
+        current_platform.synchronize()
+
 
 def get_minimax_sparse_index_dtype(
     *, fp8_attn_gemm: bool, kv_cache_dtype: torch.dtype, model_dtype: torch.dtype
@@ -6018,6 +6046,31 @@ class MiniMaxSparseKVPool(KVCache):
         ]
         sizes = [p.get_kv_size_bytes() for p in sub_pools if p is not None]
         return sum(k for k, _ in sizes), sum(v for _, v in sizes)
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        # Retracted slots can be reused; index state must travel with main K/V.
+        return {
+            "main": self.main_pool.get_cpu_copy(indices),
+            "index_kv": (
+                self.index_kv_pool.get_cpu_copy(indices)
+                if self.index_kv_pool is not None
+                else None
+            ),
+            "index_k": (
+                self.index_k_pool.get_cpu_copy(indices)
+                if self.index_k_pool is not None
+                else None
+            ),
+        }
+
+    def load_cpu_copy(
+        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        self.main_pool.load_cpu_copy(kv_cache_cpu["main"], indices)
+        if self.index_kv_pool is not None:
+            self.index_kv_pool.load_cpu_copy(kv_cache_cpu["index_kv"], indices)
+        if self.index_k_pool is not None:
+            self.index_k_pool.load_cpu_copy(kv_cache_cpu["index_k"], indices)
 
     def get_contiguous_buf_infos(self):
         # Main K/V only; index buffers ride the state-buffer channel.

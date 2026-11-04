@@ -2023,7 +2023,7 @@ class Req(ReqDllmMixin):
         mamba_pool = self._mamba_pool_needing_backup(
             req_to_token_pool, token_to_kv_pool_allocator
         )
-        self.kv.retraction_backup = RetractionBackup(
+        backup = RetractionBackup(
             cpu_tensors=token_to_kv_pool_allocator.get_cpu_copy(
                 token_indices,
                 mamba_indices=self.kv.mamba_pool_idx,
@@ -2035,6 +2035,11 @@ class Req(ReqDllmMixin):
                 else None
             ),
         )
+
+        draft_backup = token_to_kv_pool_allocator.get_draft_cpu_copy(token_indices)
+        # Publish only after all copies succeed, before device slots are released.
+        self.kv.retraction_backup = backup
+        self.draft_kv_cache_cpu = draft_backup
 
     def load_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
         assert self.kv.retraction_backup is not None
@@ -2053,7 +2058,17 @@ class Req(ReqDllmMixin):
             mamba_indices=self.kv.mamba_pool_idx,
             req_pool_index=self.kv.req_pool_idx,
         )
+        token_to_kv_pool_allocator.load_draft_cpu_copy(
+            self.draft_kv_cache_cpu, token_indices
+        )
         self.kv.retraction_backup = None
+        del self.draft_kv_cache_cpu
+
+    def discard_retraction_backup(self):
+        self.kv.retraction_backup = None
+        for name in ("draft_kv_cache_cpu", "retracted_draft_input"):
+            if hasattr(self, name):
+                delattr(self, name)
 
     def build_rebootstrap_payload(self) -> dict:
         """Build the prefill ``/generate`` payload that asks the original prefill
@@ -2264,6 +2279,13 @@ def release_req(
             token_to_kv_pool_allocator,
             get_disagg().disaggregation_decode_retraction_backup,
         )
+        if backup_saved:
+            logger.info(
+                "PD retraction saved: rid=%s, tokens=%s, draft_checkpoint=%s",
+                req.rid,
+                req.seqlen - 1,
+                hasattr(req, "retracted_draft_input"),
+            )
     # TODO (csy): for preempted requests, we may want to insert into the tree
     release_kv_cache(req, tree_cache, is_insert=False)
     # NOTE(lsyin): we should use the newly evictable memory instantly.
@@ -3425,13 +3447,49 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
         return sorted_indices
 
+    def _snapshot_spec_for_retract(self, idx: int):
+        if (
+            get_disagg().disaggregation_mode != "decode"
+            or not self.spec_algorithm.is_eagle()
+        ):
+            return
+        if get_disagg().disaggregation_decode_retraction_backup != "cpu_tensor":
+            raise NotImplementedError(
+                "PD EAGLE retraction requires "
+                "--disaggregation-decode-retraction-backup cpu_tensor"
+            )
+        # Pending overlap results must be settled before a consistent checkpoint.
+        if self.enable_overlap or self.spec_info.future_indices is not None:
+            raise NotImplementedError(
+                "PD EAGLE CPU retraction requires --disable-overlap-schedule"
+            )
+        req = self.reqs[idx]
+        spec = self.spec_info
+        bonus_token = int(spec.bonus_tokens[idx].item())
+        if bonus_token != req.output_ids[-1]:
+            raise RuntimeError(
+                f"Retraction checkpoint token mismatch for {req.rid}: "
+                f"draft={bonus_token}, output={req.output_ids[-1]}"
+            )
+        checkpoint = {}
+        for name in ("topk_p", "topk_index", "hidden_states", "draft_probs"):
+            tensor = getattr(spec, name, None)
+            checkpoint[name] = (
+                tensor[idx].detach().to("cpu", copy=True)
+                if tensor is not None
+                else None
+            )
+        req.retracted_draft_input = checkpoint
+
     def release_req(
         self,
         idx: int,
         remaing_req_count: int,
         offload_kv: bool = True,
     ) -> bool:
-        return release_req(
+        if offload_kv:
+            self._snapshot_spec_for_retract(idx)
+        backup_saved = release_req(
             req=self.reqs[idx],
             remaing_req_count=remaing_req_count,
             req_to_token_pool=self.req_to_token_pool,
@@ -3440,6 +3498,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             hisparse_coordinator=self.hisparse_coordinator,
             offload_kv=offload_kv,
         )
+        if not backup_saved:
+            self.reqs[idx].discard_retraction_backup()
+        return backup_saved
 
     def prepare_encoder_info_decode(self):
         # Reset the encoder cached status
