@@ -428,6 +428,30 @@ class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):
             raise ImportError("Video MoBA Attention backend is not installed. ") from e
 
 
+class _BlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
+    backend = AttentionBackendEnum.BLOCK_SPARSE_ATTN
+
+    @classmethod
+    def resolve(cls, platform) -> str | AttentionBackendEnum:
+        # The unified backend picks the kernel stack by availability: the
+        # MetaX block_sparse_attn package on MACA, the NPU attentions ops
+        # elsewhere.
+        try:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.block_sparse_attn import (  # noqa: F401
+                BlockSparseAttentionBackend,
+            )
+
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.block_sparse_attn.BlockSparseAttentionBackend"
+        except ImportError as e:
+            logger.info(e)
+            logger.info(
+                "block_sparse_attn is not importable (on MACA usually torch's "
+                "lib dir missing from LD_LIBRARY_PATH). Falling back to "
+                "Torch SDPA."
+            )
+            return AttentionBackendEnum.TORCH_SDPA
+
+
 class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
 
@@ -566,6 +590,7 @@ _CUDA_ATTENTION_BACKEND_RESOLVERS = {
         _SparseVideoGen2AttentionBackendResolver,
         _SolAttnBackendResolver,
         _VMOBAAttentionBackendResolver,
+        _BlockSparseAttentionBackendResolver,
         _SubBlockSparseAttentionBackendResolver,
         _FlashAttention2BackendResolver,
         _FlashAttentionBackendResolver,
