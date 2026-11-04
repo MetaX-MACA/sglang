@@ -113,6 +113,34 @@ class MiniMaxH3SamplingParams(SamplingParams):
         instead of the public video admission hook: synthetic warmup disables
         file delivery, while the public H3 contract correctly requires it.
         """
+        if req.is_warmup:
+            req.num_inference_steps = max(2, req.num_inference_steps)
+        def _transformer_backend() -> str | None:
+            component_map = (
+                getattr(server_args, "component_attention_backends", None) or {}
+            )
+            if "transformer" in component_map:
+                return str(component_map["transformer"]).strip().lower()
+            backend = getattr(server_args, "attention_backend", None)
+            if backend is None or isinstance(backend, str):
+                return backend
+            return backend.name.lower()
+
+        if (
+            req.is_warmup
+            and _transformer_backend() == "metax_sol_attn"
+            and not server_args.enable_breakable_cuda_graph
+        ):
+            from sglang.multimodal_gen.runtime.layers.attention.metax_sol.settings import warmup_route_steps
+
+            original_sigma_points = int(
+                req.extra.get("cache_dit_num_inference_steps", self.num_inference_steps)
+            )
+            route_steps = warmup_route_steps(server_args, max(0, original_sigma_points - 1))
+            if route_steps:
+                req.num_inference_steps = len(route_steps) + 1
+                req.extra["minimax_h3_warmup_route_steps"] = route_steps
+
         selected_variant = getattr(server_args, "model_variant", None)
         if selected_variant is not None:
             selected_partition = str(selected_variant).strip().lower()

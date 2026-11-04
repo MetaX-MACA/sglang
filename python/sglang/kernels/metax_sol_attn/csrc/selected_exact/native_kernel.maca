@@ -1,0 +1,884 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <pybind11/pybind11.h>
+#include <mc_runtime.h>
+#include <maca_bfloat16.h>
+#include <cstdint>
+#include <cfloat>
+#include <cmath>
+#include <type_traits>
+#include <mctlass/maca_kernel_utils.hpp>
+namespace py = pybind11;
+
+
+__device__ __forceinline__ uint8_t f2e4m3(float x) {
+  if (x <= 0.f) return 0;
+  // E4M3FN reserves 0x7f/0xff for NaN; largest finite is 0x7e.
+  if (x >= 448.f) return 0x7E;
+  int E; float m2 = frexpf(x, &E);
+  float mf = fmaf(m2, 2.f, -1.f);
+  int m = (int)__fmaf_rn(mf, 8.f, 0.5f);
+  int e = E + 6;
+  if (m >= 8) { m = 0; e++; }
+  if (e <= 0) {
+    uint32_t ms = (uint32_t)__fmaf_rn(x, 512.f, 0.5f);
+    if (ms >= 8) return (uint8_t)(1<<3);
+    return (uint8_t)ms;
+  }
+  if (e >= 15) return 0x7E;
+  return (uint8_t)((e<<3) | m);
+}
+__device__ __forceinline__ uint8_t f2e4m3_signed(float x) {
+  return x < 0.f ? (uint8_t)(f2e4m3(-x) | 0x80) : f2e4m3(x);
+}
+__device__ __forceinline__ void mma_i8(int32_t* C, const int32_t* A, const int32_t* B) {
+  using I2 = __NATIVE_VECTOR__(2, int32_t); using I4 = __NATIVE_VECTOR__(4, int32_t);
+  I2 a={A[0],A[1]}, b={B[0],B[1]}; I4 c={C[0],C[1],C[2],C[3]};
+  auto r=__builtin_mxc_mma_16x16x32i8(b,a,c);
+  C[0]=r[0];C[1]=r[1];C[2]=r[2];C[3]=r[3];
+}
+__device__ __forceinline__ void mma_f8(float* C, const uint32_t* A, const uint32_t* B) {
+  using U2 = __NATIVE_VECTOR__(2, uint32_t);
+  U2 a={A[0],A[1]}, b={B[0],B[1]};
+  auto r=__builtin_mxc_mma_16x16x32f8(b,a,{C[0],C[1],C[2],C[3]});
+  C[0]=r[0];C[1]=r[1];C[2]=r[2];C[3]=r[3];
+}
+__device__ __forceinline__ void mul2_f32(float* p, float x) {
+  using F2=__NATIVE_VECTOR__(2,float);
+  F2 a={p[0],p[1]}, b={x,x};
+  *(F2*)p=__builtin_mxc_pk_mul_f32(a,b);
+}
+__device__ __forceinline__ uint32_t bf162_bits(float a, float b) {
+  __maca_bfloat162 q=__floats2bfloat162_rn(a,b);
+  return *(const uint32_t*)&q;
+}
+__device__ __forceinline__ void copy_i8x16(int8_t* dst, const int8_t* src) {
+  __builtin_mxc_ldg_b128_bsm_predicator(dst, (void*)src, 0, true, true, false, true, 0, 1, MACA_ICMP_SLT);
+}
+__device__ __forceinline__ void copy_u8x16(uint8_t* dst, const uint8_t* src) {
+  __builtin_mxc_ldg_b128_bsm_predicator(dst, (void*)src, 0, true, true, false, true, 0, 1, MACA_ICMP_SLT);
+}
+extern "C" __device__ int rfl_intrinsic(int) __asm("llvm.mxc.rfl");
+__device__ __forceinline__ int vfrag_off(int t) { return ((t&7)<<4)+((t>>3)<<7)+((((t>>3)^t)&7)-(t&7))*16; }
+__device__ __forceinline__ int vtrans_base(int t) { int z=t<<6; return ((t<<3)&8)|(z&3072)|((z&896)>>3)|(z&896); }
+// BSM loads produce the linear fragment layout expected by this hand-written
+// MMA mapping.  Unlike the earlier scalar path, the global-to-shared transfer
+// is issued through C600-U's asynchronous 128-bit BSM load and completed with
+// gvmcnt/barrier before fragment reads.
+__device__ __forceinline__ int swz128(int row, int byte_col) {
+  int sector = byte_col >> 4;
+  return row * 128 + (byte_col & 127);
+}
+// Wheel-compatible K BSM layout.  Each thread owns one 16-byte sector in
+// each of four 32-row stages; kdest is the exact shared-bank permutation
+// recovered from the wheel IR.
+__device__ __forceinline__ int kdest_wheel(int t) {
+  int z=t<<7;
+  return (z&1024) | ((t<<5)&30720) | (((z&896)|(t&48)) ^ ((z&896)>>3));
+}
+__device__ __forceinline__ int kaddr_wheel(int row, int byte_col) {
+  int c=byte_col>>4, b=row&31, d=(b&3)|((b&8)>>1), ts=(b<<3)|(d^c);
+  return kdest_wheel(ts) + (row>>5)*4096 + (byte_col&15);
+}
+__device__ __forceinline__ int wheel_k_src_off(int t) {
+  int lo=t&7, b=t>>3, g=((b&3)|((t>>4)&4))^lo;
+  return (lo<<4)+(b<<7)+((g-lo)<<4);
+}
+__device__ __forceinline__ int wheel_k_base0(int t) {
+  int lo=t&7, g=(t>>4)&3;
+  int b=((t<<8)&3072)|((t<<7)&384)|(t&48);
+  return b+((g^lo)-g)*16;
+}
+__device__ __forceinline__ int wheel_k_base1(int t) {
+  int lo=t&7, g=((t>>4)&3)|4;
+  int b=((t<<8)&3072)|((t<<7)&384)|(t&48);
+  return b+64+((g^lo)-g)*16;
+}
+__device__ __forceinline__ int swz_p64(int row, int byte_col) {
+  int sector = byte_col >> 3;
+  return row * 128 + ((sector ^ (row & 15)) << 3) + (byte_col & 7);
+}
+
+// Fused variable-count Sol-threshold sparse FP8 attention for C600-U/XCORE1600.
+//
+// BM=128 q-rows, BN=128 keys, D=128, 4 warps.  Sparse row metadata
+// directly selects the K/V blocks visited by each (head, query-block) CTA.
+// QK and PV both use native E4M3 mma_16x16x32f8.  The online softmax state
+// remains FP32 and no dense score/probability matrix is materialized.
+// Q/V alias a 16 KiB shared region; K uses the other 16 KiB.
+// P is shifted by 2^8 before E4M3 conversion; the MMA denominator sums the
+// exact same quantized probabilities used in PV.
+template <bool FULL_TILES, int FIXED_COUNT, bool PLAIN_V,
+          bool PROXY=false, bool FUSED=false, bool ONLINE=false,
+          bool ONLINE_REUSE=false, bool BIAS=false, bool BIAS_INIT=false, bool BIAS_RAW=false, bool DIRECT_CODES=false, bool BOUNDED=false, int MODE=0, int OPT=0>
+__global__ void sol_fp8_kernel(
+    const uint8_t* __restrict__ q, const uint8_t* __restrict__ k, const uint8_t* __restrict__ v,
+    const float* __restrict__ sq, const float* __restrict__ sk,
+    const float* __restrict__ sv,
+    const int32_t* __restrict__ sparse_indices,
+    const int32_t* __restrict__ sparse_counts,
+    const uint8_t* __restrict__ selected,
+    const uint8_t* __restrict__ proxy_k,
+    const uint8_t* __restrict__ proxy_v,
+    const float* __restrict__ proxy_sk,
+    const float* __restrict__ proxy_sv,
+    __maca_bfloat16* __restrict__ o,
+    float* __restrict__ lse,
+    int Lq, int Lq_real, int Lk, int Lk_real, int H,
+    int max_sparse_blocks, int fixed_sparse_count, int out_sh, int out_sl,
+    int proxy_len=0, int proxy_real=0,
+    const float* __restrict__ pool_q=nullptr,
+    const float* __restrict__ pool_k=nullptr,
+    const float* __restrict__ threshold=nullptr,
+    int32_t* __restrict__ online_counts=nullptr,
+    const __maca_bfloat16* __restrict__ score_bias=nullptr,
+    int bias_stride=0) {
+  const bool I8=OPT==24 || OPT==25 || OPT==26 || OPT==27 || OPT==30 || OPT==32 || OPT==35 || OPT==36 || OPT==41 || OPT==42 || OPT==44 || OPT==45 || (OPT>=46 && OPT<=76);
+  const bool MAGIC=OPT==26 || OPT==27 || OPT==30 || OPT==32 || OPT==35 || OPT==36 || OPT==41 || OPT==42 || OPT==44 || OPT==45 || (OPT>=46 && OPT<=76);
+  const bool DBL=OPT==28 || OPT==30;
+  const bool FIXEDMAX=OPT==66 || OPT==67;
+  const bool ALPHA_OPT=OPT==41 || OPT==42 || (OPT>=46 && OPT<=76);
+  const bool KDBL=OPT==47 || OPT==48 || (OPT>=54 && OPT<=56);
+  const bool EARLY_K=OPT==47 || OPT==48;
+  const bool VDIRECT=OPT==49 || OPT==50;
+  const int BM=128, ROWS=2, BN=128, D=128, QS=128, KS=128;
+  int bx=blockIdx.x, head=blockIdx.y;
+  if(OPT==72) {bx=blockIdx.y;head=blockIdx.x;}
+  if(OPT==73) {head=blockIdx.x%H;bx=(blockIdx.x/H)*8+blockIdx.y;if(bx>=Lq/128)return;}
+  if(OPT==74) {int id=((const int32_t*)score_bias)[head*(Lq/128)+bx];head=id/(Lq/128);bx=id%(Lq/128);}
+  if(OPT==75) bx=((const int32_t*)score_bias)[head*(Lq/128)+bx];
+  const int t=threadIdx.x, warp=t/64, lane=t%64;
+  const int vgroup=rfl_intrinsic(t)/64;
+  const int vfo=vfrag_off(t);
+  const int qb=head*(Lq*D), kb=head*(Lk*D), vb=head*(Lk*D);
+  const unsigned long long shflmask = ~0ull;
+  extern __shared__ char smem_raw[];
+  uint8_t* q_s=(uint8_t*)smem_raw;
+  uint8_t* k_s=q_s+16384;
+  uint8_t* selected_s=k_s+BN*KS;
+  int32_t* indices_s=(int32_t*)(selected_s+((proxy_real+15)&~15));
+  int32_t* count_s=indices_s+proxy_real;
+  float* route_partial_s=(float*)(count_s+1);
+  // One correction per key is shared by all 128 query rows in a tile.
+  // For PROXY, place it beyond the selected-block mask.
+  __maca_bfloat16* bias_s=(__maca_bfloat16*)(selected_s+
+      (PROXY ? ((Lk_real+15)&~15) : 0));
+  // Q is consumed into qf before the K/V loop starts.  Reuse its 16 KiB
+  // region for V/P so the kernel only reserves 32 KiB dynamic shared memory.
+  uint8_t* v_s=(uint8_t*)q_s;
+  uint8_t* p_s=v_s;
+
+  int i, n, d, j;
+  if (ONLINE) {
+    // Keep routing metadata CTA-local; the FP8 MMA attention shares its
+    // online softmax state between selected tiles and zero-order proxies.
+    if (t==0) *count_s=0;
+    __builtin_mxc_barrier_inst();
+    if (!ONLINE_REUSE) {
+    const float* qbar=pool_q+(head*(Lq/BM)+bx)*D;
+    const float* kbar=pool_k+head*proxy_real*D;
+    const float cut=threshold[head*(Lq/BM)+bx];
+    for (int nb=t;nb<proxy_real;nb+=blockDim.x) {
+      float pilot=0.f;
+      for (int d0=0;d0<D;d0++)
+        pilot=fmaf(qbar[d0],kbar[nb*D+d0],pilot);
+      bool keep=(pilot>cut) || (abs(nb-bx)<=1);
+      selected_s[nb]=keep;
+      if (keep) {
+        int pos=atomicAdd(count_s,1);
+        indices_s[pos]=nb;
+      }
+    }
+    __builtin_mxc_barrier_inst();
+    if (online_counts && !ONLINE_REUSE && t==0)
+      online_counts[head*(Lq/BM)+bx]=*count_s;
+    }
+  } else if (PROXY || FUSED) {
+    int selected_length=PROXY ? Lk_real : proxy_real;
+    const uint8_t* selected_row=selected+(head*(Lq/BM)+bx)*selected_length;
+    for (int key=t;key<selected_length;key+=blockDim.x)
+      selected_s[key]=selected_row[key];
+  }
+  copy_u8x16(q_s+vgroup*1024, q+qb+bx*BM*D+vfo);
+  copy_u8x16(q_s+vgroup*1024+4096, q+qb+bx*BM*D+4096+vfo);
+  if (ROWS==2) copy_u8x16(q_s+vgroup*1024+8192, q+qb+bx*BM*D+8192+vfo);
+  if (ROWS==2) copy_u8x16(q_s+vgroup*1024+12288, q+qb+bx*BM*D+12288+vfo);
+  arrive_gvmcnt(0);
+  __builtin_mxc_barrier_inst();
+  const int qrow0=bx*BM+warp*16;
+  const float sqv=sq[head*(Lq/128)+(qrow0/128)];
+  uint32_t qf[8][2];
+  int qbase=kdest_wheel(t), qadj=(lane&4)?-64:64;
+  int qo[8]={0,8,8192,8200,qadj,qadj+8,qadj+8192,qadj+8200};
+  for (d=0;d<8;d++) if (ROWS==2 || (d!=2 && d!=3 && d!=6 && d!=7)) { qf[d][0]=*(uint32_t*)(q_s+qbase+qo[d]); qf[d][1]=*(uint32_t*)(q_s+qbase+qo[d]+4); }
+  float q_l1[2]={0.f,0.f};
+  float min_bias=0.f;
+  if (BOUNDED) {
+    min_bias=I8 ? 0.f : threshold[head*(Lq/128)+bx/(128/BM)];
+    const uint32_t ones[2]={0x38383838u,0x38383838u};
+    for(int rr=0;rr<ROWS;rr++) {
+      float norm[4]={0.f,0.f,0.f,0.f};
+      for(int kk=0;kk<4;kk++) {
+        int qi=rr*2+(kk&1)+(kk/2)*4;
+        uint32_t a[2];
+        for(int c=0;c<2;c++) {
+          uint32_t w=qf[qi][c],mask=(w&0x80808080u)>>7;
+          a[c]=I8 ? ((w^(mask*255u))+mask) : (w&0x7f7f7f7fu);
+        }
+        if(I8) {
+          const int32_t i_ones[2]={0x01010101,0x01010101};
+          int32_t isum[4]={(int32_t)norm[0],(int32_t)norm[1],(int32_t)norm[2],(int32_t)norm[3]};
+          mma_i8(isum,(const int32_t*)a,i_ones);
+          for(int c=0;c<4;c++) norm[c]=(float)isum[c];
+        } else mma_f8(norm,a,ones);
+      }
+      q_l1[rr]=norm[0];
+    }
+  }
+  uint64_t alpha_votes[2]={0,0};
+  float m[2]={-FLT_MAX,-FLT_MAX},l[2]={0.f,0.f},alpha[2],acc[2][D/4],acc_vscale=1.f;
+  for (int rr=0;rr<ROWS;rr++) for (i=0;i<D/4;i++) acc[rr][i]=0.f;
+
+  if(FIXEDMAX)for(int rr=0;rr<ROWS;rr++)m[rr]=threshold[head*Lq+qrow0+rr*64+lane%16];
+  const int sparse_row=head*(Lq/128)+bx/(128/BM);
+  const int proxy_count=(FUSED || ONLINE) ? (proxy_real+BN-1)/BN : 0;
+  const int sparse_count=PROXY ? (Lk_real+BN-1)/BN :
+      (ONLINE ? proxy_count+*count_s :
+      (FUSED ? proxy_count+sparse_counts[sparse_row] :
+       (FIXED_COUNT>0 ? FIXED_COUNT :
+        (fixed_sparse_count>0 ? fixed_sparse_count : sparse_counts[sparse_row]))));
+  if (sparse_count <= 0) return;
+  const int first_nb=(PROXY || FUSED || ONLINE) ? 0 :
+      (ONLINE ? indices_s[0] : sparse_indices[sparse_row*max_sparse_blocks]);
+  const float* sk_h = sk + head*(Lk/128);
+  const float* sv_h = sv + head*(Lk/128);
+  const float* proxy_sk_h = (FUSED || ONLINE) ? proxy_sk+head*(proxy_len/128) : sk_h;
+  const float* proxy_sv_h = (FUSED || ONLINE) ? proxy_sv+head*(proxy_len/128) : sv_h;
+  {
+    const int k0=first_nb*BN;
+    const uint8_t* first_k=(FUSED || ONLINE) ? proxy_k : k;
+    const int first_kb=(FUSED || ONLINE) ? head*(proxy_len*D) : kb;
+    int ko=wheel_k_src_off(t);
+    copy_u8x16(k_s+vgroup*1024, first_k+first_kb+k0*D+ko);
+    copy_u8x16(k_s+vgroup*1024+4096, first_k+first_kb+k0*D+4096+ko);
+    copy_u8x16(k_s+vgroup*1024+8192, first_k+first_kb+k0*D+8192+ko);
+    copy_u8x16(k_s+vgroup*1024+12288, first_k+first_kb+k0*D+12288+ko);
+  }
+  if(DBL) {
+    __builtin_mxc_arrive_bsmcnt(0); __builtin_mxc_barrier_inst();
+    int ko=wheel_k_src_off(t);int k0=first_nb*128;
+    copy_u8x16(q_s+vgroup*1024, v+vb+k0*D+ko);
+    copy_u8x16(q_s+vgroup*1024+4096, v+vb+k0*D+4096+ko);
+    copy_u8x16(q_s+vgroup*1024+8192, v+vb+k0*D+8192+ko);
+    copy_u8x16(q_s+vgroup*1024+12288, v+vb+k0*D+12288+ko);
+  }
+  if (BIAS_INIT && (MODE==0 || MODE==6) && FULL_TILES) {
+    if (t<16) copy_u8x16((uint8_t*)bias_s+t*16,
+        (const uint8_t*)(score_bias+(uint64_t)sparse_row*(uint64_t)bias_stride+first_nb*BN)+t*16);
+  } else if (BIAS_INIT && (MODE==0 || MODE==6) && t<BN) {
+    int key=first_nb*BN+t;
+    bias_s[t]=key<Lk_real ?
+        score_bias[(uint64_t)sparse_row*(uint64_t)bias_stride+key] :
+        __float2bfloat16_rn(0.f);
+  }
+  uint64_t bias_reg[8];
+  if (BIAS_INIT && (MODE==2 || MODE==4 || MODE==5 || MODE==7)) for (int z=0;z<8;z++) {
+    int chunk=z/2, within=(z&1)*4;
+    bias_reg[z]=*(const uint64_t*)(score_bias+(uint64_t)sparse_row*bias_stride+
+                                 first_nb*128+chunk*32+(lane/16)*8+within);
+  }
+  arrive_gvmcnt(0);
+  __builtin_mxc_barrier_inst();
+  // Sparse FP8 fused path.
+#if 1
+#pragma unroll ((OPT==35 || OPT==42 || OPT==56) ? 1 : (OPT==36 || OPT==46 || OPT==48 || OPT==50 || OPT==55 || OPT>=66) ? 4 : 2)
+  for (int sparse_pos=0;
+       sparse_pos<(ONLINE_REUSE ? proxy_count+*count_s : sparse_count);
+       sparse_pos++) {
+    const bool is_proxy=PROXY || ((FUSED || ONLINE) && sparse_pos<proxy_count);
+    const int nb=is_proxy ? sparse_pos :
+        (ONLINE ? indices_s[sparse_pos-proxy_count] :
+         sparse_indices[sparse_row*max_sparse_blocks+sparse_pos-proxy_count]);
+    const int k0=nb*BN;
+    // Once all warps have consumed the previous tile, start the current V
+    // transfer early and overlap it with QK plus softmax.
+    if (sparse_pos>0) {
+      if(DBL || VDIRECT) arrive_gvmcnt(0);
+      __builtin_mxc_barrier_inst();
+    }
+    v_s=q_s+((DBL && (sparse_pos&1))?32768:0);
+    if(KDBL) {
+      k_s=q_s+16384+((sparse_pos&1)?16384:0);
+      if(EARLY_K && sparse_pos+1<sparse_count) {
+        const int next_nb=sparse_indices[sparse_row*max_sparse_blocks+sparse_pos+1];
+        const int nextk=next_nb*BN;
+        uint8_t* next_ks=q_s+16384+(((sparse_pos+1)&1)?16384:0);
+        const int ko=wheel_k_src_off(t);
+        copy_u8x16(next_ks+vgroup*1024,k+kb+nextk*D+ko);
+        copy_u8x16(next_ks+vgroup*1024+4096,k+kb+nextk*D+4096+ko);
+        copy_u8x16(next_ks+vgroup*1024+8192,k+kb+nextk*D+8192+ko);
+        copy_u8x16(next_ks+vgroup*1024+12288,k+kb+nextk*D+12288+ko);
+      }
+    }
+    const int vko=wheel_k_src_off(t);
+    const uint8_t* cur_v=((FUSED || ONLINE) && is_proxy) ? proxy_v : v;
+    const int cur_vb=((FUSED || ONLINE) && is_proxy) ? head*(proxy_len*D) : vb;
+    if(!DBL && !VDIRECT) {
+    copy_u8x16(v_s+vgroup*1024, cur_v+cur_vb+k0*D+vko);
+    copy_u8x16(v_s+vgroup*1024+4096, cur_v+cur_vb+k0*D+4096+vko);
+    copy_u8x16(v_s+vgroup*1024+8192, cur_v+cur_vb+k0*D+8192+vko);
+    copy_u8x16(v_s+vgroup*1024+12288, cur_v+cur_vb+k0*D+12288+vko);
+    }
+    if (BIAS && !BIAS_INIT && t<BN) {
+      int key=k0+t;
+      bias_s[t]=key<Lk_real ?
+          score_bias[(uint64_t)(head*(Lq/BM)+bx)*(uint64_t)bias_stride+key] :
+          __float2bfloat16_rn(0.f);
+    }
+    typename std::conditional<(OPT==24 || OPT==25 || OPT==26 || OPT==27 || OPT==30 || OPT==32 || OPT==35 || OPT==36 || OPT==41 || OPT==42 || OPT==44 || OPT==45 || (OPT>=46 && OPT<=76)),int32_t,float>::type cs[16][4];
+    int kb0=wheel_k_base0(t), kb1=wheel_k_base1(t);
+    const int koff[16]={0,8,512,520,4096,4104,4608,4616,8192,8200,8704,8712,12288,12296,12800,12808};
+    const float qk_scale = sqv * ((FUSED || ONLINE) && is_proxy ? proxy_sk_h[nb] : sk_h[nb]);
+    if(OPT!=76) {
+    if (BIAS_INIT) {
+      // Bias is invariant across all Q rows: seed both MMA row halves.
+      // Subsequent QK MMA accumulation supplies the addition for free.
+      const float inv_qk=BIAS_RAW ? 1.f : __builtin_mxc_rcpf(qk_scale);
+      const int ci[16]={0,1,2,3,6,7,4,5,8,9,10,11,14,15,12,13};
+      const int z0[4]={0,16,40,48}, z1[4]={8,24,32,56};
+      for (int n0=0;n0<8;n0++) {
+        int chunk=n0/2, within=(n0&1)*4;
+        uint64_t packed;
+        if (MODE==2 || MODE==4 || MODE==5 || MODE==7) packed=bias_reg[n0];
+        else if (MODE!=0) packed=*(const uint64_t*)(score_bias+
+            (uint64_t)sparse_row*bias_stride+k0+chunk*32+(lane/16)*8+within);
+        else packed=*(const uint64_t*)(bias_s+chunk*32+(lane/16)*8+within);
+        for (int j0=0;j0<4;j0++) {
+          float b=__uint_as_float((uint32_t)(packed>>(j0*16))<<16)*inv_qk;
+          int a=z0[chunk]+within+j0, bpos=z1[chunk]+within+j0;
+          cs[ci[a>>2]][a&3]=b;
+          cs[ci[bpos>>2]][bpos&3]=b;
+        }
+      }
+    } else {
+      for (n=0;n<16;n++) for (j=0;j<4;j++) cs[n][j]=MAGIC?0x4b400000:0;
+    }
+#define KLD(K,B,OFF) \
+    kf[K][0]=*(uint32_t*)(k_s+(B)+koff[OFF]); \
+    kf[K][1]=*(uint32_t*)(k_s+(B)+koff[OFF]+4)
+#define WM(C,Q,K) { if(I8) mma_i8((int32_t*)cs[(C)],(const int32_t*)qf[(Q)],(const int32_t*)kf[(K)]); else mma_f8((float*)cs[(C)],qf[(Q)],kf[(K)]); }
+#define KGROUP(G,C,QA,QB,QAH,QBH) { \
+    uint32_t kf[8][2]; \
+    KLD(0,kb0,(G)*4+0); KLD(1,kb0,(G)*4+1); \
+    KLD(2,kb0,(G)*4+2); KLD(3,kb0,(G)*4+3); \
+    KLD(4,kb1,(G)*4+0); KLD(5,kb1,(G)*4+1); \
+    KLD(6,kb1,(G)*4+2); KLD(7,kb1,(G)*4+3); \
+    if (ROWS==2 || (G)==0) { WM((C)+0,(QA)+0,0); WM((C)+0,(QA)+1,1); \
+    WM((C)+1,(QA)+0,2); WM((C)+1,(QA)+1,3); } \
+    if (ROWS==2 || (G)!=0) { WM((C)+2,(QB)+0,0); WM((C)+2,(QB)+1,1); \
+    WM((C)+3,(QB)+0,2); WM((C)+3,(QB)+1,3); } \
+    if (ROWS==2 || (G)==0) { WM((C)+0,(QAH)+0,4); WM((C)+0,(QAH)+1,5); \
+    WM((C)+1,(QAH)+0,6); WM((C)+1,(QAH)+1,7); } \
+    if (ROWS==2 || (G)!=0) { WM((C)+2,(QBH)+0,4); WM((C)+2,(QBH)+1,5); \
+    WM((C)+3,(QBH)+0,6); WM((C)+3,(QBH)+1,7); } \
+  }
+    KGROUP(0,0,0,2,4,6);
+    KGROUP(1,4,2,0,6,4);
+    KGROUP(2,8,2,0,6,4);
+    KGROUP(3,12,2,0,6,4);
+#undef KGROUP
+#undef WM
+#undef KLD
+    }
+    const int cord[16]={0,1,2,3,6,7,4,5,8,9,10,11,14,15,12,13};
+    if(OPT!=76) {
+    // Retire K shared reads before reusing their storage for the next tile.
+    if(!KDBL) __builtin_mxc_arrive_bsmcnt(0);
+    if (!KDBL && !(ONLINE_REUSE && is_proxy)) __builtin_mxc_barrier_inst();
+    if (ONLINE_REUSE && is_proxy) {
+      // Sum both 64-row halves of the proxy QK MMA tile by key column.
+      // The same cs values are then reused below for zero-order softmax/PV.
+      const int rz0[4]={0,16,40,48}, rz1[4]={8,24,32,56};
+      float* route_partial=route_partial_s;
+      for (int chunk=0;chunk<4;chunk++) for (int within=0;within<8;within++) {
+        int p0=rz0[chunk]+within, p1=rz1[chunk]+within;
+        float sum=cs[cord[p0>>2]][p0&3]+cs[cord[p1>>2]][p1&3];
+        sum+=__shfl_xor_sync(shflmask,sum,8,64);
+        sum+=__shfl_xor_sync(shflmask,sum,4,64);
+        sum+=__shfl_xor_sync(shflmask,sum,2,64);
+        sum+=__shfl_xor_sync(shflmask,sum,1,64);
+        if ((lane&15)==0)
+          route_partial[warp*128+chunk*32+(lane/16)*8+within]=sum;
+      }
+      __builtin_mxc_barrier_inst();
+      if (t<128) {
+        float sum=route_partial[t]+route_partial[128+t]
+                 +route_partial[256+t]+route_partial[384+t];
+        int key=sparse_pos*128+t;
+        float route_scale=sqv*proxy_sk_h[sparse_pos];
+        bool keep=key<proxy_real &&
+            ((sum*(1.f/128.f)*route_scale >
+              threshold[head*(Lq/BM)+bx]) || abs(key-bx)<=1);
+        unsigned long long votes=__ballot_sync(shflmask,keep);
+        int rank=__popcll(votes & ((1ull<<lane)-1ull));
+        int warp_count=__popcll(votes);
+        int warp_base=0;
+        if (lane==0 && warp_count) warp_base=atomicAdd(count_s,warp_count);
+        warp_base=__shfl_sync(shflmask,warp_base,0,64);
+        if (key<proxy_real) {
+          selected_s[key]=keep;
+          if (keep) indices_s[warp_base+rank]=key;
+        }
+      }
+      __builtin_mxc_barrier_inst();
+    }
+    if (!EARLY_K && sparse_pos+1<(ONLINE_REUSE ? proxy_count+*count_s : sparse_count)) {
+      bool next_proxy=PROXY || ((FUSED || ONLINE) && sparse_pos+1<proxy_count);
+      int next_nb=next_proxy ? sparse_pos+1 :
+          (ONLINE ? indices_s[sparse_pos+1-proxy_count] :
+           sparse_indices[sparse_row*max_sparse_blocks+sparse_pos+1-proxy_count]);
+      int nextk=next_nb*BN;
+      uint8_t* next_ks=KDBL ? q_s+16384+(((sparse_pos+1)&1)?16384:0) : k_s;
+      if (BIAS_INIT && (MODE==0 || MODE==6) && FULL_TILES) {
+        if (t<16) copy_u8x16((uint8_t*)bias_s+t*16,
+            (const uint8_t*)(score_bias+(uint64_t)sparse_row*(uint64_t)bias_stride+nextk)+t*16);
+      } else if (BIAS_INIT && (MODE==0 || MODE==6) && t<BN) {
+        int key=nextk+t;
+        bias_s[t]=key<Lk_real ?
+            score_bias[(uint64_t)sparse_row*(uint64_t)bias_stride+key] :
+            __float2bfloat16_rn(0.f);
+      }
+      if (BIAS_INIT && (MODE==2 || MODE==4 || MODE==5 || MODE==7)) for (int z=0;z<8;z++) {
+        int chunk=z/2, within=(z&1)*4;
+        bias_reg[z]=*(const uint64_t*)(score_bias+(uint64_t)sparse_row*bias_stride+
+                                     nextk+chunk*32+(lane/16)*8+within);
+      }
+      int ko=wheel_k_src_off(t);
+      const uint8_t* next_k=((FUSED || ONLINE) && next_proxy) ? proxy_k : k;
+      int next_kb=((FUSED || ONLINE) && next_proxy) ? head*(proxy_len*D) : kb;
+      copy_u8x16(next_ks+vgroup*1024, next_k+next_kb+nextk*D+ko);
+      copy_u8x16(next_ks+vgroup*1024+4096, next_k+next_kb+nextk*D+4096+ko);
+      copy_u8x16(next_ks+vgroup*1024+8192, next_k+next_kb+nextk*D+8192+ko);
+      copy_u8x16(next_ks+vgroup*1024+12288, next_k+next_kb+nextk*D+12288+ko);
+      if(DBL) {
+        uint8_t* next_vs=q_s+(((sparse_pos+1)&1)?32768:0);
+        copy_u8x16(next_vs+vgroup*1024,v+vb+nextk*D+ko);
+        copy_u8x16(next_vs+vgroup*1024+4096,v+vb+nextk*D+4096+ko);
+        copy_u8x16(next_vs+vgroup*1024+8192,v+vb+nextk*D+8192+ko);
+        copy_u8x16(next_vs+vgroup*1024+12288,v+vb+nextk*D+12288+ko);
+      }
+    }
+    }
+    uint64_t pfrag_reg[2][4];
+
+    const int valid_keys = (is_proxy && (FUSED || ONLINE) ? proxy_real : Lk_real) - k0;
+    uint64_t bias_pack[8];
+    if (BIAS && !BIAS_INIT) for (int bn=0;bn<8;bn++) {
+      int u=bn*4, chunk=u>>3, within=u&7;
+      int key_in_tile=chunk*32+(lane/16)*8+within;
+      // Four consecutive BF16 corrections per aligned 64-bit shared load.
+      // The same packed values serve both 64-row query halves.
+      bias_pack[bn]=*(const uint64_t*)(bias_s+key_in_tile);
+    }
+    #pragma unroll
+    for (int rr=0;rr<ROWS;rr++) {
+      if(OPT==76) {
+    if (BIAS_INIT) {
+      // Bias is invariant across all Q rows: seed both MMA row halves.
+      // Subsequent QK MMA accumulation supplies the addition for free.
+      const float inv_qk=BIAS_RAW ? 1.f : __builtin_mxc_rcpf(qk_scale);
+      const int ci[16]={0,1,2,3,6,7,4,5,8,9,10,11,14,15,12,13};
+      const int z0[4]={0,16,40,48}, z1[4]={8,24,32,56};
+      for (int n0=0;n0<8;n0++) {
+        int chunk=n0/2, within=(n0&1)*4;
+        uint64_t packed;
+        if (MODE==2 || MODE==4 || MODE==5 || MODE==7) packed=bias_reg[n0];
+        else if (MODE!=0) packed=*(const uint64_t*)(score_bias+
+            (uint64_t)sparse_row*bias_stride+k0+chunk*32+(lane/16)*8+within);
+        else packed=*(const uint64_t*)(bias_s+chunk*32+(lane/16)*8+within);
+        for (int j0=0;j0<4;j0++) {
+          float b=__uint_as_float((uint32_t)(packed>>(j0*16))<<16)*inv_qk;
+          int a=z0[chunk]+within+j0, bpos=z1[chunk]+within+j0;
+          cs[ci[a>>2]][a&3]=b;
+          cs[ci[bpos>>2]][bpos&3]=b;
+        }
+      }
+    } else {
+      for (n=0;n<16;n++) for (j=0;j<4;j++) cs[n][j]=MAGIC?0x4b400000:0;
+    }
+#define KLD(K,B,OFF) \
+    kf[K][0]=*(uint32_t*)(k_s+(B)+koff[OFF]); \
+    kf[K][1]=*(uint32_t*)(k_s+(B)+koff[OFF]+4)
+#define WM(C,Q,K) { if(I8) mma_i8((int32_t*)cs[(C)],(const int32_t*)qf[(Q)],(const int32_t*)kf[(K)]); else mma_f8((float*)cs[(C)],qf[(Q)],kf[(K)]); }
+#define KGROUP(G,C,QA,QB,QAH,QBH) { \
+    uint32_t kf[8][2]; \
+    KLD(0,kb0,(G)*4+0); KLD(1,kb0,(G)*4+1); \
+    KLD(2,kb0,(G)*4+2); KLD(3,kb0,(G)*4+3); \
+    KLD(4,kb1,(G)*4+0); KLD(5,kb1,(G)*4+1); \
+    KLD(6,kb1,(G)*4+2); KLD(7,kb1,(G)*4+3); \
+    if ((rr==0)==((G)==0)) { WM((C)+0,(QA)+0,0); WM((C)+0,(QA)+1,1); \
+    WM((C)+1,(QA)+0,2); WM((C)+1,(QA)+1,3); } \
+    if ((rr==0)!=((G)==0)) { WM((C)+2,(QB)+0,0); WM((C)+2,(QB)+1,1); \
+    WM((C)+3,(QB)+0,2); WM((C)+3,(QB)+1,3); } \
+    if ((rr==0)==((G)==0)) { WM((C)+0,(QAH)+0,4); WM((C)+0,(QAH)+1,5); \
+    WM((C)+1,(QAH)+0,6); WM((C)+1,(QAH)+1,7); } \
+    if ((rr==0)!=((G)==0)) { WM((C)+2,(QBH)+0,4); WM((C)+2,(QBH)+1,5); \
+    WM((C)+3,(QBH)+0,6); WM((C)+3,(QBH)+1,7); } \
+  }
+    KGROUP(0,0,0,2,4,6);
+    KGROUP(1,4,2,0,6,4);
+    KGROUP(2,8,2,0,6,4);
+    KGROUP(3,12,2,0,6,4);
+#undef KGROUP
+#undef WM
+#undef KLD
+        if(rr==ROWS-1) {
+    // Retire K shared reads before reusing their storage for the next tile.
+    if(!KDBL) __builtin_mxc_arrive_bsmcnt(0);
+    if (!KDBL && !(ONLINE_REUSE && is_proxy)) __builtin_mxc_barrier_inst();
+    if (ONLINE_REUSE && is_proxy) {
+      // Sum both 64-row halves of the proxy QK MMA tile by key column.
+      // The same cs values are then reused below for zero-order softmax/PV.
+      const int rz0[4]={0,16,40,48}, rz1[4]={8,24,32,56};
+      float* route_partial=route_partial_s;
+      for (int chunk=0;chunk<4;chunk++) for (int within=0;within<8;within++) {
+        int p0=rz0[chunk]+within, p1=rz1[chunk]+within;
+        float sum=cs[cord[p0>>2]][p0&3]+cs[cord[p1>>2]][p1&3];
+        sum+=__shfl_xor_sync(shflmask,sum,8,64);
+        sum+=__shfl_xor_sync(shflmask,sum,4,64);
+        sum+=__shfl_xor_sync(shflmask,sum,2,64);
+        sum+=__shfl_xor_sync(shflmask,sum,1,64);
+        if ((lane&15)==0)
+          route_partial[warp*128+chunk*32+(lane/16)*8+within]=sum;
+      }
+      __builtin_mxc_barrier_inst();
+      if (t<128) {
+        float sum=route_partial[t]+route_partial[128+t]
+                 +route_partial[256+t]+route_partial[384+t];
+        int key=sparse_pos*128+t;
+        float route_scale=sqv*proxy_sk_h[sparse_pos];
+        bool keep=key<proxy_real &&
+            ((sum*(1.f/128.f)*route_scale >
+              threshold[head*(Lq/BM)+bx]) || abs(key-bx)<=1);
+        unsigned long long votes=__ballot_sync(shflmask,keep);
+        int rank=__popcll(votes & ((1ull<<lane)-1ull));
+        int warp_count=__popcll(votes);
+        int warp_base=0;
+        if (lane==0 && warp_count) warp_base=atomicAdd(count_s,warp_count);
+        warp_base=__shfl_sync(shflmask,warp_base,0,64);
+        if (key<proxy_real) {
+          selected_s[key]=keep;
+          if (keep) indices_s[warp_base+rank]=key;
+        }
+      }
+      __builtin_mxc_barrier_inst();
+    }
+    if (!EARLY_K && sparse_pos+1<(ONLINE_REUSE ? proxy_count+*count_s : sparse_count)) {
+      bool next_proxy=PROXY || ((FUSED || ONLINE) && sparse_pos+1<proxy_count);
+      int next_nb=next_proxy ? sparse_pos+1 :
+          (ONLINE ? indices_s[sparse_pos+1-proxy_count] :
+           sparse_indices[sparse_row*max_sparse_blocks+sparse_pos+1-proxy_count]);
+      int nextk=next_nb*BN;
+      uint8_t* next_ks=KDBL ? q_s+16384+(((sparse_pos+1)&1)?16384:0) : k_s;
+      if (BIAS_INIT && (MODE==0 || MODE==6) && FULL_TILES) {
+        if (t<16) copy_u8x16((uint8_t*)bias_s+t*16,
+            (const uint8_t*)(score_bias+(uint64_t)sparse_row*(uint64_t)bias_stride+nextk)+t*16);
+      } else if (BIAS_INIT && (MODE==0 || MODE==6) && t<BN) {
+        int key=nextk+t;
+        bias_s[t]=key<Lk_real ?
+            score_bias[(uint64_t)sparse_row*(uint64_t)bias_stride+key] :
+            __float2bfloat16_rn(0.f);
+      }
+      if (BIAS_INIT && (MODE==2 || MODE==4 || MODE==5 || MODE==7)) for (int z=0;z<8;z++) {
+        int chunk=z/2, within=(z&1)*4;
+        bias_reg[z]=*(const uint64_t*)(score_bias+(uint64_t)sparse_row*bias_stride+
+                                     nextk+chunk*32+(lane/16)*8+within);
+      }
+      int ko=wheel_k_src_off(t);
+      const uint8_t* next_k=((FUSED || ONLINE) && next_proxy) ? proxy_k : k;
+      int next_kb=((FUSED || ONLINE) && next_proxy) ? head*(proxy_len*D) : kb;
+      copy_u8x16(next_ks+vgroup*1024, next_k+next_kb+nextk*D+ko);
+      copy_u8x16(next_ks+vgroup*1024+4096, next_k+next_kb+nextk*D+4096+ko);
+      copy_u8x16(next_ks+vgroup*1024+8192, next_k+next_kb+nextk*D+8192+ko);
+      copy_u8x16(next_ks+vgroup*1024+12288, next_k+next_kb+nextk*D+12288+ko);
+      if(DBL) {
+        uint8_t* next_vs=q_s+(((sparse_pos+1)&1)?32768:0);
+        copy_u8x16(next_vs+vgroup*1024,v+vb+nextk*D+ko);
+        copy_u8x16(next_vs+vgroup*1024+4096,v+vb+nextk*D+4096+ko);
+        copy_u8x16(next_vs+vgroup*1024+8192,v+vb+nextk*D+8192+ko);
+        copy_u8x16(next_vs+vgroup*1024+12288,v+vb+nextk*D+12288+ko);
+      }
+    }
+        }
+      }
+      uint32_t pword_reg[8];
+      float sreg[8][4]; float mymax=-FLT_MAX;
+      const int zb0[4]={0,16,40,48}, zb1[4]={8,24,32,56};
+      if (is_proxy) {
+        for (n=0;n<8;n++) for (j=0;j<4;j++) {
+          int u=n*4+j, chunk=u>>3, within=u&7;
+          int key=k0+chunk*32+(lane/16)*8+within;
+          int pos=(rr?zb1[chunk]:zb0[chunk])+within;
+          bool keep=key<((FUSED || ONLINE) ? proxy_real : Lk_real) &&
+              !selected_s[key];
+          sreg[n][j]=keep ? cs[cord[pos>>2]][pos&3] : -INFINITY;
+        }
+      } else if (FULL_TILES || k0+BN <= Lk_real) {
+        for (n=0;n<8;n++) {
+          int u=n*4, chunk=u>>3, within=u&7;
+          int base=(rr?zb1[chunk]:zb0[chunk])+within;
+          if(I8) {
+            using I2=__NATIVE_VECTOR__(2,int32_t);using F2=__NATIVE_VECTOR__(2,float);
+            for(j=0;j<4;j+=2) {
+              I2 x={(int32_t)cs[cord[(base+j)>>2]][(base+j)&3],(int32_t)cs[cord[(base+j+1)>>2]][(base+j+1)&3]};
+              F2 y=MAGIC ? F2{__uint_as_float((uint32_t)x[0]),__uint_as_float((uint32_t)x[1])} : __builtin_convertvector(x,F2);sreg[n][j]=y[0];sreg[n][j+1]=y[1];
+            }
+          } else for (j=0;j<4;j++) sreg[n][j]=cs[cord[(base+j)>>2]][(base+j)&3];
+
+        }
+      } else {
+        for (n=0;n<8;n++) for (j=0;j<4;j++) {
+          int u=n*4+j, chunk=u>>3, within=u&7;
+          int key_in_tile=chunk*32+(lane/16)*8+within;
+          bool real=key_in_tile<valid_keys;
+          int pos=(rr?zb1[chunk]:zb0[chunk])+within;
+          float svv=cs[cord[pos>>2]][pos&3];
+          if (!real) svv=-FLT_MAX; sreg[n][j]=svv;
+        }
+      }
+      if(I8 && k0+BN>proxy_real) {
+        for(n=0;n<8;n++) for(j=0;j<4;j++) {
+          int u=n*4+j,chunk=u>>3,within=u&7;
+          if(k0+chunk*32+(lane/16)*8+within>=proxy_real) sreg[n][j]=-INFINITY;
+        }
+      }
+      if (BIAS && !BIAS_INIT) {
+        using F2B=__NATIVE_VECTOR__(2,float);
+        const F2B qks={qk_scale,qk_scale};
+        for (n=0;n<8;n++) {
+          uint64_t packed=bias_pack[n];
+          float d0=__uint_as_float((uint32_t)packed<<16);
+          float d1=__uint_as_float((uint32_t)(packed>>16)<<16);
+          float d2=__uint_as_float((uint32_t)(packed>>32)<<16);
+          float d3=__uint_as_float((uint32_t)(packed>>48)<<16);
+          F2B s01={sreg[n][0],sreg[n][1]}, s23={sreg[n][2],sreg[n][3]};
+          F2B b01={d0,d1}, b23={d2,d3};
+          F2B r01=__builtin_mxc_pk_fma_f32(s01,qks,b01);
+          F2B r23=__builtin_mxc_pk_fma_f32(s23,qks,b23);
+          sreg[n][0]=r01[0]; sreg[n][1]=r01[1];
+          sreg[n][2]=r23[0]; sreg[n][3]=r23[1];
+        }
+      }
+      float m_new=m[rr];alpha[rr]=1.f;
+      if(OPT>=68 && OPT<=71)alpha_votes[rr]=0;
+      const int update_period=OPT==68?4:OPT==69?8:OPT==70?16:2;
+      if(!FIXEDMAX && (OPT<68 || OPT>71 || sparse_pos<4 || sparse_pos%update_period==0)) {
+      float max8[8];
+      for (n=0;n<8;n++) max8[n]=fmaxf(fmaxf(sreg[n][0],sreg[n][1]),fmaxf(sreg[n][2],sreg[n][3]));
+      float max0=fmaxf(fmaxf(max8[0],max8[1]),fmaxf(max8[2],max8[3]));
+      float max1=fmaxf(fmaxf(max8[4],max8[5]),fmaxf(max8[6],max8[7]));
+      float bmax=fmaxf(max0,max1);
+      bmax=fmaxf(bmax,__shfl_sync(shflmask,bmax,lane^16,64));
+      bmax=fmaxf(bmax,__shfl_sync(shflmask,bmax,lane^32,64));
+      if(MAGIC) bmax-=12582912.f;
+      bmax=((BIAS && !BIAS_INIT) ? bmax : bmax*qk_scale)+(((FUSED || ONLINE) && is_proxy) ? 7.f : 0.f);
+      m_new=fmaxf(m[rr],bmax+(OPT==70?1.f:(OPT==68 || OPT==69)?.5f:0.f));
+      if(ALPHA_OPT) {
+        alpha_votes[rr]=__ballot_sync(shflmask,m_new>m[rr]);
+        alpha[rr]=1.f;
+        if(alpha_votes[rr]) {
+          asm volatile("" ::: "memory");
+          alpha[rr]=__builtin_exp2f(m[rr]-m_new);
+        }
+      } else alpha[rr]=__builtin_exp2f(m[rr]-m_new);
+      }
+      using F2=__NATIVE_VECTOR__(2,float);
+      // Positive Q/K scales allow max reduction on raw MMA accumulators.
+      // Fuse score scaling and the softmax shift into one packed FMA.
+      const float offset=((FUSED || ONLINE) && is_proxy) ? 7.f : 0.f;
+      const float score_scale=(BIAS && !BIAS_INIT) ? 1.f : qk_scale;
+      // Linear interpolation of the E4M3 encoding in log2 space. Positive
+      // normal code is RNE(8*log2(p)+56); saturation maps invalid -inf to zero.
+      // This is an accuracy experiment; routing and the quantized denominator
+      // remain unchanged. It is not an additional proxy/Taylor probability bias.
+      const float code_scale=score_scale;
+      const float code_bias0=DIRECT_CODES ? 647.f+offset-m_new : 8.f+offset-m_new;
+      const float code_bias=MAGIC ? fmaf(-12582912.f,code_scale,code_bias0) : code_bias0;
+      const F2 scale2={code_scale,code_scale}, bias2={code_bias,code_bias};
+      bool omit_clamp=false;
+      if(BOUNDED) {
+        // |K8|<=448. The MMA-computed L1 norm bounds every quantized QK.
+        // A conservative 2^-14 allowance covers FP32 summation error, and
+        // an additional log2 unit separates the bound from the bit boundary.
+        const float a=q_l1[rr]*(I8?127.f:448.f);
+        const float low_raw=min_bias-a-(fabsf(min_bias)+a)*0x1p-14f;
+        const float low=fmaf(low_raw,code_scale,MAGIC?code_bias0:code_bias);
+        bool safe=(k0+128<=proxy_real) && low>=513.f;
+        omit_clamp=__ballot_sync(shflmask,safe)==~0ull;
+      }
+      for (n=0;n<8;n++) {
+        F2 a01={sreg[n][0],sreg[n][1]}, a23={sreg[n][2],sreg[n][3]};
+        F2 x01=__builtin_mxc_pk_fma_f32(a01,scale2,bias2);
+        F2 x23=__builtin_mxc_pk_fma_f32(a23,scale2,bias2);
+        if(DIRECT_CODES) {
+          sreg[n][0]=x01[0];sreg[n][1]=x01[1];
+          sreg[n][2]=x23[0];sreg[n][3]=x23[1];
+        } else {
+          sreg[n][0]=__builtin_exp2f(x01[0]); sreg[n][1]=__builtin_exp2f(x01[1]);
+          sreg[n][2]=__builtin_exp2f(x23[0]); sreg[n][3]=__builtin_exp2f(x23[1]);
+        }
+      }
+      if(DIRECT_CODES) {
+        if(!omit_clamp && OPT!=32) {
+          // Preserve a single uniform fallback branch; the per-value select
+          // version was compiled into unconditional max+select instructions.
+          asm volatile("" ::: "memory");
+          for(n=0;n<8;n++) for(j=0;j<4;j++) sreg[n][j]=fmaxf(sreg[n][j],512.f);
+        }
+        for(n=0;n<8;n++) for(j=0;j<4;j++) {
+          if(OPT==67)sreg[n][j]=fminf(sreg[n][j],647.75f);
+          if(OPT!=44 && OPT!=45) sreg[n][j]=__uint_as_float(__float_as_uint(sreg[n][j])<<9);
+        }
+      }
+      for (n=0;n<8;n++) {
+        using V4F=float __attribute__((ext_vector_type(4)));
+        V4F pv={sreg[n][0],sreg[n][1],sreg[n][2],sreg[n][3]};
+        if(OPT==44 || OPT==45) {
+          uint32_t word=0;
+          for(int c=0;c<4;c++) {
+            const float x=pv[c];
+            const float normal=fmaf(x,8.f,-5056.f);
+            const float subnormal=__uint_as_float(__float_as_uint(x)<<9)*512.f;
+            const float code=(OPT==44 && x<633.f) ? subnormal : normal;
+            word=__builtin_mxc_cvt_pk_f32tou8(code,word,c);
+          }
+          pword_reg[n]=word;
+        } else pword_reg[n]=__builtin_mxc_cvt_pk4_f32tof8(pv);
+        if(OPT==66 || (OPT>=68 && OPT<=71)) {
+          uint32_t word=pword_reg[n];
+          pword_reg[n]=word-(((word+0x01010101u)&0x80808080u)>>7);
+        }
+      }
+      for (int pk=0;pk<4;pk++) {
+        if (PLAIN_V) {
+          // Natural QK accumulator pairs match logical plain-V key order.
+          // The quantizer packs that order for ordinary shared loads.
+          pfrag_reg[rr][pk]=(uint64_t)pword_reg[2*pk]
+              |((uint64_t)pword_reg[2*pk+1]<<32);
+        } else {
+        int g=lane>>4;
+        uint32_t even=pword_reg[2*pk], odd=pword_reg[2*pk+1];
+        // Transpose lane-group bits with the register bit in two exchanges.
+        uint32_t exchanged16=__shfl_xor_sync(shflmask,(g&1)?even:odd,16,64);
+        uint32_t a=(g&1)?exchanged16:even;
+        uint32_t b=(g&1)?odd:exchanged16;
+        uint32_t exchanged32=__shfl_xor_sync(shflmask,(g&2)?a:b,32,64);
+        uint32_t lo=(g&2)?exchanged32:a;
+        uint32_t hi=(g&2)?b:exchanged32;
+        pfrag_reg[rr][pk]=(uint64_t)lo|((uint64_t)hi<<32);
+        }
+      }
+      // Tensor-core sum of the same quantized probabilities used by PV.
+      const uint32_t ones[2]={0x38383838u,0x38383838u};
+      const float prior=l[rr]*alpha[rr];
+      float denom[4]={prior,prior,prior,prior};
+      for (int pk=0;pk<4;pk++) {
+        uint64_t pp=pfrag_reg[rr][pk];
+        uint32_t A[2]={(uint32_t)pp,(uint32_t)(pp>>32)};
+        mma_f8(denom,A,ones);
+      }
+      l[rr]=denom[0]; m[rr]=m_new;
+    }
+    if(!DBL && !VDIRECT) { arrive_gvmcnt(0); __builtin_mxc_barrier_inst(); }
+    const int vb0=wheel_k_base0(t), vb1=wheel_k_base1(t);
+    const int vcol[8]={0,512,4096,4608,8192,8704,12288,12800};
+    for (int rr=0;rr<ROWS;rr++) {
+      float vs=((FUSED || ONLINE) && is_proxy) ? proxy_sv_h[nb] : sv_h[nb];
+      if(BIAS_RAW) {
+        // Caller requantizes V with one scale per head. Most online steps
+        // leave the row max unchanged; only those steps that change it
+        // rescale the FP32 accumulator. Re-test after removing per-value SFU.
+        if(ALPHA_OPT ? alpha_votes[rr] : __ballot_sync(shflmask,alpha[rr]!=1.f))
+          for(j=0;j<D/4;j+=2) mul2_f32(&acc[rr][j],alpha[rr]);
+      } else {
+      float acc_factor=alpha[rr]*acc_vscale*__builtin_mxc_rcpf(vs);
+      for (j=0;j<D/4;j+=2) mul2_f32(&acc[rr][j],acc_factor);
+      }
+    }
+    // The quantizer pre-packs V so four ordinary shared loads can be issued
+    // together for each output fragment, then consumed in original MMA order.
+    for (int dout=0;dout<8;dout++) {
+      const int vbase0=vb0+vcol[dout], vbase1=vb1+vcol[dout];
+      const uint8_t* vbase_ptr=VDIRECT ? v+vb+k0*D : v_s;
+      uint64_t vv0=*(const uint64_t*)(vbase_ptr+vbase0);
+      uint64_t vv1=*(const uint64_t*)(vbase_ptr+vbase0+8);
+      uint64_t vv2=*(const uint64_t*)(vbase_ptr+vbase1);
+      uint64_t vv3=*(const uint64_t*)(vbase_ptr+vbase1+8);
+      uint32_t B0[2]={(uint32_t)vv0,(uint32_t)(vv0>>32)};
+      uint32_t B1[2]={(uint32_t)vv1,(uint32_t)(vv1>>32)};
+      uint32_t B2[2]={(uint32_t)vv2,(uint32_t)(vv2>>32)};
+      uint32_t B3[2]={(uint32_t)vv3,(uint32_t)(vv3>>32)};
+      for (int rr=0;rr<ROWS;rr++) {
+        uint64_t pp0=pfrag_reg[rr][0], pp1=pfrag_reg[rr][1];
+        uint64_t pp2=pfrag_reg[rr][2], pp3=pfrag_reg[rr][3];
+        uint32_t A0[2]={(uint32_t)pp0,(uint32_t)(pp0>>32)};
+        uint32_t A1[2]={(uint32_t)pp1,(uint32_t)(pp1>>32)};
+        uint32_t A2[2]={(uint32_t)pp2,(uint32_t)(pp2>>32)};
+        uint32_t A3[2]={(uint32_t)pp3,(uint32_t)(pp3>>32)};
+        mma_f8(&acc[rr][dout*4],A0,B0);
+        mma_f8(&acc[rr][dout*4],A1,B1);
+        mma_f8(&acc[rr][dout*4],A2,B2);
+        mma_f8(&acc[rr][dout*4],A3,B3);
+      }
+    }
+    acc_vscale=((FUSED || ONLINE) && is_proxy) ? proxy_sv_h[nb] : sv_h[nb];
+  }
+#endif
+  if (ONLINE_REUSE && online_counts && t==0)
+    online_counts[head*(Lq/BM)+bx]=*count_s;
+  for (int rr=0;rr<ROWS;rr++) {
+    const int row=qrow0+rr*64+lane%16;
+    const float inv_l=__builtin_mxc_rcpf(l[rr]);
+    if (lse && (FULL_TILES || row<Lq_real) && lane/16==0)
+      lse[head*Lq_real+row]=m[rr]+__builtin_log2f(l[rr])-8.f;
+    if (FULL_TILES || row<Lq_real) for (int dout=0;dout<8;dout++) {
+      int c=dout*16+4*(lane/16);
+      float out_scale=acc_vscale*inv_l;
+      float x0=acc[rr][dout*4+0]*out_scale, x1=acc[rr][dout*4+1]*out_scale;
+      float x2=acc[rr][dout*4+2]*out_scale, x3=acc[rr][dout*4+3]*out_scale;
+      *(uint32_t*)(o+head*out_sh+row*out_sl+c+0)=bf162_bits(x0,x1);
+      *(uint32_t*)(o+head*out_sh+row*out_sl+c+2)=bf162_bits(x2,x3);
+    }
+  }
+}
+
+
+#define KERNEL(M) sol_fp8_kernel<true,0,true,false,false,false,false,(M==0 || M==28),(M==0 || M==28),true,true,(M==0 || M==28 || M==27 || M>=35),2,M>
+template<int MODE>
+void launch(uint64_t q,uint64_t k,uint64_t v,uint64_t sq,uint64_t sk,uint64_t sv,
+    uint64_t indices,uint64_t counts,uint64_t bias,uint64_t o,uint64_t lse,
+    int Lq,int Lk_real,int H,int max_blocks,int out_sh,int out_sl,
+    uint64_t min_bias,int valid_tokens) {
+  dim3 grid(Lq/128,H);
+  size_t smem=32768;
+  KERNEL(MODE)<<<grid,256,smem>>>(
+      (const uint8_t*)q,(const uint8_t*)k,(const uint8_t*)v,
+      (const float*)sq,(const float*)sk,(const float*)sv,
+      (const int32_t*)indices,(const int32_t*)counts,
+      nullptr,nullptr,nullptr,nullptr,nullptr,
+      (__maca_bfloat16*)o,(float*)lse,
+      Lq,Lq,Lq,Lk_real,H,max_blocks,0,out_sh,out_sl,
+      0,valid_tokens,nullptr,nullptr,(const float*)min_bias,nullptr,
+      (const __maca_bfloat16*)bias,Lq);
+}
+void run(int mode,uint64_t q,uint64_t k,uint64_t v,uint64_t sq,uint64_t sk,uint64_t sv,
+    uint64_t indices,uint64_t counts,uint64_t bias,uint64_t o,uint64_t lse,
+    int Lq,int Lk_real,int H,int max_blocks,int out_sh,int out_sl,
+    uint64_t min_bias,int valid_tokens) {
+  switch(mode) {
+    case 46: launch<46>(q,k,v,sq,sk,sv,indices,counts,bias,o,lse,Lq,Lk_real,H,max_blocks,out_sh,out_sl,min_bias,valid_tokens); break;
+    default: throw std::invalid_argument("unsupported native mode");
+  }
+  auto err=mcGetLastError();
+  if(err!=mcSuccess) throw std::runtime_error(mcGetErrorString(err));
+}
+PYBIND11_MODULE(sol_attn_fp8,m) { m.def("run",&run); }

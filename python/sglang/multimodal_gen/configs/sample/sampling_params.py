@@ -988,6 +988,25 @@ class SamplingParams:
         user_kwargs = dict(kwargs)
         diffusers_kwargs = user_kwargs.pop("diffusers_kwargs", None)
 
+        # Offline callers (bench, engine.generate) pass generic video-API
+        # kwargs that the online path strips through
+        # lower_video_request_kwargs. Constructor-sentinel fields (dataclass
+        # init=False, e.g. MiniMax-H3's num_frames/fps/guidance_scale) cannot
+        # be passed to __init__ and are recomputed from the request target,
+        # so drop them to keep one construction contract for both paths.
+        non_init_field_names = {
+            f.name for f in dataclasses.fields(type(sampling_params)) if not f.init
+        }
+        sentinel_keys = sorted(set(user_kwargs) & non_init_field_names)
+        for key in sentinel_keys:
+            user_kwargs.pop(key)
+        if sentinel_keys:
+            logger.debug(
+                "Dropped constructor-sentinel sampling fields for %s: %s",
+                type(sampling_params).__name__,
+                sentinel_keys,
+            )
+
         user_sampling_params = type(sampling_params)(*args, **user_kwargs)
         # TODO: refactor
         sampling_params._merge_with_user_params(

@@ -428,6 +428,28 @@ class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):
             raise ImportError("Video MoBA Attention backend is not installed. ") from e
 
 
+class _MetaxSolAttentionBackendResolver(_CudaAttentionBackendResolver):
+    backend = AttentionBackendEnum.METAX_SOL_ATTN
+
+    @classmethod
+    def resolve(cls, platform) -> str | AttentionBackendEnum:
+        try:
+            from sglang.multimodal_gen.runtime.layers.attention.metax_sol.service import (
+                extension_available,
+            )
+
+            if not extension_available():
+                raise ImportError(
+                    "metax_sol MACA extensions are not built (run "
+                    "python/sglang/kernels/metax_sol_attn/build.sh)"
+                )
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.metax_sol_attn.MetaxSolAttentionBackend"
+        except ImportError as e:
+            logger.info(e)
+            logger.info("Falling back to FlashAttention.")
+            return AttentionBackendEnum.FA
+
+
 class _BlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.BLOCK_SPARSE_ATTN
 
@@ -589,6 +611,7 @@ _CUDA_ATTENTION_BACKEND_RESOLVERS = {
         _CubeSparseAttentionBackendResolver,
         _SparseVideoGen2AttentionBackendResolver,
         _SolAttnBackendResolver,
+        _MetaxSolAttentionBackendResolver,
         _VMOBAAttentionBackendResolver,
         _BlockSparseAttentionBackendResolver,
         _SubBlockSparseAttentionBackendResolver,
