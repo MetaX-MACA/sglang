@@ -19,9 +19,17 @@ from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SI
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
     finish_paged_indexer_topk,
     flat_selection_slots,
-    fp4_index_logits_decode,
     fp4_index_logits_paged,
 )
+from sglang.srt.utils.device import is_maca
+
+if is_maca():
+    from sglang.kernels.ops.attention.dsv4.fp4_indexer_maca import (
+        fp4_index_logits_decode,
+    )
+else:
+    from sglang.kernels.ops.attention.dsv4.fp4_indexer import fp4_index_logits_decode
+
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import index_q_rope_pack_weights
 from sglang.kernels.ops.attention.dsv4.index_logits import flat_index_logits_tiles
 from sglang.kernels.ops.attention.dsv4.topk import (

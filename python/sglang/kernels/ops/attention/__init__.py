@@ -75,6 +75,15 @@ for _mod, _fn in _TRITON_KERNELS:
     )
 del _mod, _fn
 
+register_kernel(
+    KernelSpec(
+        op="attention.maca_fp4_index_logits_decode",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dsv4.fp4_indexer_maca:fp4_index_logits_decode",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 for _mod, _fn in (("dsa.triton_flashmla_kv", "flash_mla_with_kvcache_triton"),):
     register_kernel(
         KernelSpec(
