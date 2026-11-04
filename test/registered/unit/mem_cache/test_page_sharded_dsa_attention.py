@@ -719,6 +719,9 @@ def _attention_backend(pool, req_to_token, device, prefill_impl="flashmla_sparse
     backend.kv_cache_dim = getattr(pool, "kv_cache_dim", 576)
     backend.kv_cache_dtype = pool.dtype
     backend.dsa_kv_cache_store_fp8 = pool.dsa_kv_cache_store_fp8
+    backend.dsa_kv_cache_is_quantized = backend.dsa_kv_cache_store_fp8 or getattr(
+        pool, "dsa_kv_cache_store_int8", False
+    )
     backend.dsa_prefill_impl = prefill_impl
     backend.dsa_decode_impl = "flashmla_kv"
     backend.flashmla_kv_num_q_heads = 64

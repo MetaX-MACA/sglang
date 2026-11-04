@@ -231,6 +231,7 @@ class TestTritonSparseMLATopkTransformRouting(CustomTestCase):
         backend.dsa_shards_index_k = False
         backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
         backend.dsa_kv_cache_store_fp8 = store_fp8
+        backend.dsa_kv_cache_is_quantized = store_fp8
         backend.dsa_prefill_impl = prefill_impl
         return backend.get_topk_transform_method(
             ForwardMode.EXTEND if mode is None else mode

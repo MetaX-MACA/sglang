@@ -1483,6 +1483,8 @@ class Envs:
     # SM120 FlashMLA decode backend: "flashinfer" (default), "triton", or "torch".
     SGLANG_SM120_FLASHMLA_BACKEND = EnvStr("flashinfer")
     SGLANG_SM120_TRITON_FLASHMLA = EnvBool(True)
+    # Read packed DSA FP8/INT8 KV with Triton instead of MACA FlashMLA.
+    SGLANG_DSA_TRITON_FLASHMLA_KV = EnvBool(False)
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page
     # layout. The scheduler continues to allocate 256-token logical pages.
     SGLANG_OPT_SM120_DIRECT_SWA_KV = EnvBool(False)

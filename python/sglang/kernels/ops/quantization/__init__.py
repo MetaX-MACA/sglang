@@ -228,3 +228,12 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="quantization.quantize_k_cache_int8_separate",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.quantization.dsa_quant_k_cache:quantize_k_cache_int8_separate",
+        capabilities=CUDA_ONLY,
+    )
+)
