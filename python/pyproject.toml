@@ -210,7 +210,9 @@ killall_sglang = "sglang.cli.killall:main"
 "sglang" = [
   "srt/**/*",
   "kernels/**/*",
-  "multimodal_gen/apps/realtime_webui/**/*"
+  "multimodal_gen/apps/realtime_webui/**/*",
+  "multimodal_gen/runtime/layers/attention/metax_sol/*.so",
+  "multimodal_gen/runtime/layers/attention/metax_sol/quantization/*.so"
 ]
 
 [tool.setuptools.exclude-package-data]
@@ -218,6 +220,7 @@ killall_sglang = "sglang.cli.killall:main"
   "kernels/aot/*",
   "kernels/aot/**/*",
   "srt/mem_cache/rust_tree_core/mem_cache_inspection*.so",
+  "**/__pycache__/**",
 ]
 
 [tool.setuptools.packages.find]
@@ -231,6 +234,7 @@ exclude = [
   "scripts*",
   "sglang.kernels.aot*",
   "tests*",
+  "*.__pycache__*",
 ]
 
 [tool.wheel]

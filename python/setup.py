@@ -213,6 +213,29 @@ if build_rust is not None:
                 return
             super().run()
 
+
+def _build_metax_sol_extensions():
+    """Compile the MetaX SOL .maca extensions for this tree, if any.
+
+    Runs during every sglang install/build (editable and wheel) so the
+    runtime .so files exist before the wheel collects its package data.
+    No-op outside a MACA tree; kernels/metax_sol_attn/build_hook.py holds
+    the logic (kept importable-free for setup.py use).
+    """
+    hook = _PYTHON_DIR / "sglang" / "kernels" / "metax_sol_attn" / "build_hook.py"
+    if not hook.is_file():
+        return
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("metax_sol_build_hook", hook)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.ensure_built()
+
+
+_build_metax_sol_extensions()
+
+if build_rust is not None:
     setup(
         use_scm_version={"version_scheme": _version_scheme},
         cmdclass={"build_rust": BuildRust},
