@@ -49,6 +49,13 @@ setup_kwargs = dict(
 if use_mcoplib(is_maca(torch_version) or torch_version == "unknown"):
     from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
+    class MacaBuildExtension(BuildExtension):
+        def run(self):
+            hook = root.parent / "metax_sol_attn/build_hook.py"
+            if hook.is_file():
+                runpy.run_path(str(hook))["ensure_built"]()
+            super().run()
+
     # The Python wrappers are the source of truth for locally exported APIs.
     wrappers = ast.parse((root / "python/sgl_kernel/kvcacheio.py").read_text())
     exports = sorted({
@@ -80,7 +87,7 @@ if use_mcoplib(is_maca(torch_version) or torch_version == "unknown"):
             },
             extra_link_args=["-Wl,-Bsymbolic"],
         )],
-        cmdclass={"build_ext": BuildExtension},
+        cmdclass={"build_ext": MacaBuildExtension},
     )
     sys.exit(0)
 

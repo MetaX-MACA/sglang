@@ -36,6 +36,7 @@ import subprocess
 from pathlib import Path
 
 from setuptools import setup
+from setuptools.command.build_py import build_py
 from setuptools.command.sdist import sdist
 
 try:
@@ -270,10 +271,28 @@ if build_rust is not None:
                 return
             super().run()
 
+
+class BuildPy(build_py):
+    """Build SOL package data for wheels and editable installs, never metadata."""
+
+    def run(self):
+        hook = _PYTHON_DIR / "sglang/kernels/metax_sol_attn/build_hook.py"
+        if hook.is_file():
+            runpy.run_path(str(hook))["ensure_built"]()
+            # Some platform pyprojects omit the generated extension globs.
+            data = self.package_data.setdefault("sglang", [])
+            runtime = "multimodal_gen/runtime/layers/attention/metax_sol"
+            for pattern in (f"{runtime}/*.so", f"{runtime}/quantization/*.so"):
+                if pattern not in data:
+                    data.append(pattern)
+        super().run()
+
+
+if build_rust is not None:
     setup(
         use_scm_version=_SCM_VERSION,
-        cmdclass={"build_rust": BuildRust, "sdist": Sdist},
+        cmdclass={"build_rust": BuildRust, "build_py": BuildPy, "sdist": Sdist},
         rust_extensions=_declared_rust_extensions(),
     )
 else:
-    setup(use_scm_version=_SCM_VERSION, cmdclass={"sdist": Sdist})
+    setup(use_scm_version=_SCM_VERSION, cmdclass={"build_py": BuildPy, "sdist": Sdist})

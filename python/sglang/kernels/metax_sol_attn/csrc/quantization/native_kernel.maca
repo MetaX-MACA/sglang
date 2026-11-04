@@ -1,0 +1,8 @@
+#include <pybind11/pybind11.h>
+#include "native_quant.maca"
+
+PYBIND11_MODULE(sol_attn_fp8,m) {
+  m.def("run_quant_qkv_pool", &sol_quant::run_quant_qkv_pool<true>);
+  m.def("run_quant_qkv_pool_balanced", &sol_quant::run_quant_qkv_pool_balanced<true>);
+  m.def("run_quant_qkv_pool_centered", &sol_quant::run_quant_qkv_pool_centered<true>);
+}
