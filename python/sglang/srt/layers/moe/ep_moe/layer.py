@@ -37,6 +37,9 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
+from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+    CompressedTensorsW4A8Int8MoEMethod,
+)
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
@@ -110,6 +113,7 @@ class GroupedGemmRunner(torch.nn.Module):
         scale_b: torch.Tensor = None,
         block_shape: Optional[List[int]] = None,
         c_dtype=None,
+        use_int4_w4a8: bool = False,
     ):
         if self.use_flashinfer:
             # TODO: flashinfer
@@ -139,6 +143,7 @@ class GroupedGemmRunner(torch.nn.Module):
                 block_shape=block_shape,
                 c_dtype=c_dtype,
                 use_per_token_if_dynamic=self.use_per_token_if_dynamic,
+                use_int4_w4a8=use_int4_w4a8,
             )
         return c
 
@@ -182,6 +187,12 @@ class DeepEPMoE(FusedMoE):
         )
         backend = self.runner_backend
         is_humming = backend is not None and backend.is_humming()
+        maca_normal_quant = is_maca() and (
+            isinstance(quant_config, W8A8Int8Config)
+            or isinstance(
+                getattr(self, "scheme", None), CompressedTensorsW4A8Int8MoEMethod
+            )
+        )
         if get_moe_a2a_backend().is_deepep_v2():
             self.deprecate_flag = True
         elif is_humming:
@@ -196,9 +207,7 @@ class DeepEPMoE(FusedMoE):
             # Only the MACA INT8 normal runner owns route-major outputs here.
             # FP8/FP4 keep using the registered FusedMoE runner contract.
             self.deprecate_flag = not (
-                is_maca()
-                and isinstance(quant_config, W8A8Int8Config)
-                and use_modern_deepep_normal_path()
+                maca_normal_quant and use_modern_deepep_normal_path()
             )
         elif (
             deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
@@ -267,7 +276,7 @@ class DeepEPMoE(FusedMoE):
         self.deepep_mode = get_deepep_mode()
         self.activation = activation
         self.grouped_gemm_runner = None
-        if is_maca() and isinstance(quant_config, W8A8Int8Config):
+        if maca_normal_quant:
             dispatchers = getattr(self.dispatcher, "_inners", [self.dispatcher])
             for dispatcher in dispatchers:
                 normal_dispatcher = getattr(dispatcher, "_normal_dispatcher", None)
@@ -379,7 +388,12 @@ class DeepEPMoE(FusedMoE):
         from sglang.srt.layers.moe.token_dispatcher import DispatchOutputChecker
 
         if DispatchOutputChecker.format_is_deepep_normal(dispatch_output):
-            if is_maca() and isinstance(self.quant_config, W8A8Int8Config):
+            if is_maca() and (
+                isinstance(self.quant_config, W8A8Int8Config)
+                or isinstance(
+                    getattr(self, "scheme", None), CompressedTensorsW4A8Int8MoEMethod
+                )
+            ):
                 output = self.forward_normal(dispatch_output)
             elif self.quant_config is None:
                 raise NotImplementedError(
@@ -432,6 +446,13 @@ class DeepEPMoE(FusedMoE):
         seg_indptr = dispatch_output.seg_indptr
         assert self.quant_method is not None
         assert self.activation == "silu"
+
+        use_int4_w4a8 = isinstance(
+            getattr(self, "scheme", None), CompressedTensorsW4A8Int8MoEMethod
+        )
+        w13_weight = self.w13_weight_packed if use_int4_w4a8 else self.w13_weight
+        w2_weight = self.w2_weight_packed if use_int4_w4a8 else self.w2_weight
+
         if self.grouped_gemm_runner is None:
             self.grouped_gemm_runner = GroupedGemmRunner(
                 hidden_states.device,
@@ -455,7 +476,7 @@ class DeepEPMoE(FusedMoE):
         # GroupGemm-0
         gateup_output = torch.empty(
             hidden_states.shape[0],
-            self.w13_weight.shape[1],
+            w13_weight.shape[1],
             device=hidden_states.device,
             dtype=hidden_states.dtype,
         )
@@ -470,7 +491,7 @@ class DeepEPMoE(FusedMoE):
             scale_a_ptr = None
             gateup_output = self.grouped_gemm_runner(
                 a=hidden_states_int8,
-                b=self.w13_weight,
+                b=w13_weight,
                 c=gateup_output,
                 batch_size=self.num_local_experts,
                 weight_column_major=True,
@@ -484,6 +505,7 @@ class DeepEPMoE(FusedMoE):
                     else self.w13_weight_scale
                 ),
                 block_shape=None,
+                use_int4_w4a8=use_int4_w4a8,
             )
 
         # Act
@@ -510,6 +532,13 @@ class DeepEPMoE(FusedMoE):
                 dtype=torch.float32,
             )
             if gateup_output.shape[0] > 0:
+                # # DS-V4 clamps gate/up before SiLU multiplication and quantization.
+                swiglu_limit = self.moe_runner_config.swiglu_limit
+                if swiglu_limit is not None:
+                    gate, up = gateup_output.chunk(2, dim=-1)
+                    gate.clamp_(max=swiglu_limit)
+                    up.clamp_(min=-swiglu_limit, max=swiglu_limit)
+
                 fused_silu_mul_dq_reorder_quant(
                     down_input,
                     down_input_scale,
@@ -525,14 +554,14 @@ class DeepEPMoE(FusedMoE):
         # GroupGemm-1
         down_output = torch.empty(
             down_input.shape[0],
-            self.w2_weight.shape[1],
+            w2_weight.shape[1],
             device=hidden_states.device,
             dtype=hidden_states.dtype,
         )
         if down_input.shape[0] > 0:
             down_output = self.grouped_gemm_runner(
                 a=down_input,
-                b=self.w2_weight,
+                b=w2_weight,
                 c=down_output,
                 batch_size=self.num_local_experts,
                 weight_column_major=True,
@@ -546,6 +575,7 @@ class DeepEPMoE(FusedMoE):
                     else self.w2_weight_scale
                 ),
                 block_shape=None,
+                use_int4_w4a8=use_int4_w4a8,
             )
         return down_output
 
