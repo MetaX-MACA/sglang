@@ -153,10 +153,34 @@ class TestMiniMaxSparseLinearVerify(unittest.TestCase):
         backend, batch = make_backend(), make_verify_batch()
         backend._msa_owns_decode = True
         backend._prepare_msa_decode_meta = Mock()
-        initialize(backend, batch)
+        module = types.ModuleType("sglang.srt.layers.attention.minimax_sparse_ops.msa")
+        module.MSAUnavailableError = RuntimeError
+        with patch.dict(sys.modules, {module.__name__: module}):
+            initialize(backend, batch)
         view = backend._prepare_msa_decode_meta.call_args.args[0]
         self.assertEqual(view.seq_lens.values, [9, 10, 11, 13, 14, 15])
         self.assertEqual(view.req_pool_indices.values, [2, 2, 2, 7, 7, 7])
+
+    def test_unavailable_msa_plan_falls_back_to_triton(self):
+        backend, batch = make_backend(), make_verify_batch()
+        backend._msa_owns_decode = backend._use_msa_decode = backend.use_msa = True
+        module = types.ModuleType("sglang.srt.layers.attention.minimax_sparse_ops.msa")
+        module.MSAUnavailableError = type("MSAUnavailableError", (RuntimeError,), {})
+        backend._prepare_msa_decode_meta = Mock(
+            side_effect=module.MSAUnavailableError("unsupported planner layout")
+        )
+        with (
+            patch.dict(sys.modules, {module.__name__: module}),
+            patch.dict(
+                backend.init_forward_metadata_out_graph.__globals__, logger=Mock()
+            ),
+        ):
+            initialize(backend, batch)
+        self.assertFalse(backend.use_msa)
+        self.assertFalse(backend._msa_owns_decode)
+        self.assertFalse(backend._use_msa_decode)
+        self.assertIsNone(backend._msa_dec_meta)
+        self.assertEqual(backend._linear_verify_metadata.seq_lens.numel(), 6)
 
     def test_invalid_tree_or_missing_metadata_fails_explicitly(self):
         backend, batch = make_backend(), make_verify_batch()

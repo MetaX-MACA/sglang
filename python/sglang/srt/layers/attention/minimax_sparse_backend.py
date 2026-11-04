@@ -169,8 +169,12 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
         self._decode_seq_lens_i32_cg: dict[int, torch.Tensor] = {}
         self._verify_meta_cg: dict[tuple, SimpleNamespace] = {}
 
-        self.block_size_q = 2 if is_maca() else 1
-        self.block_size_k = 32 if is_maca() else sparse_cfg["sparse_block_size"]
+        if self.is_npu or (is_maca() and envs.SGLANG_DISABLE_MSA.get()):
+            self.block_size_q = 2
+            self.block_size_k = 32
+        else:
+            self.block_size_q = 1
+            self.block_size_k = sparse_cfg["sparse_block_size"]
         if "sparse_init_block" in sparse_cfg:
             self.init_blocks = sparse_cfg["sparse_init_block"]
         else:
@@ -199,8 +203,8 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
         else:
             self._loc_mapping = None
 
-        # MSA (fmha_sm100) is SM100-only; fall back to the Triton sparse path when
-        # the kernel is unavailable or its constraints don't hold.
+        # FMHA MSA supports Blackwell and MetaX; retain the Triton fallback
+        # when the installed kernel or its constraints are unavailable.
         if self.is_npu:
             self.use_msa = False
             # Prime the native sparse op probe before cuda-graph capture.
@@ -233,7 +237,7 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 not envs.SGLANG_DISABLE_MSA.get()
                 and self.hisparse_coordinator is None
                 and msa_available()
-                and self.block_size_k == 128
+                and self.block_size_k in (32, 128)
                 and self.kv_pool.page_size == self.block_size_k
                 and self.topk_blocks in (4, 8, 16, 32)
                 and (not _main_kv_is_fp8 or _msa_fp8_ok)
@@ -242,13 +246,13 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 not self.use_msa
                 and not envs.SGLANG_DISABLE_MSA.get()
                 and msa_available()
-                and self.block_size_k == 128
+                and self.block_size_k in (32, 128)
                 and self.kv_pool.page_size != self.block_size_k
             ):
                 logger.warning(
                     "MiniMax-M3 MSA decode disabled: page_size=%d != sparse block size "
-                    "%d. Pass --page-size 128 (with an attention backend that allows it, "
-                    "e.g. fa4 or trtllm_mha) to enable the faster MSA kernel; falling "
+                    "%d. Match --page-size to the sparse block size (with an attention "
+                    "backend that allows it) to enable the MSA kernel; falling "
                     "back to the Triton sparse path.",
                     self.kv_pool.page_size,
                     self.block_size_k,
@@ -260,6 +264,12 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 runner.model_config.num_attention_heads // get_parallel().attn_tp_size
             )
             self.num_kv_heads = self.kv_pool.main_pool.head_num
+            num_idx_heads = max(
+                sparse_cfg["sparse_num_index_heads"] // get_parallel().attn_tp_size, 1
+            )
+            self._msa_topk = self.topk_blocks * max(
+                num_idx_heads // self.num_kv_heads, 1
+            )
             self._msa_nb_max = (
                 self.max_context_len + self.block_size_k - 1
             ) // self.block_size_k
@@ -468,13 +478,23 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
         # Build plan + page table eager (outside capture) so captured forward_decode
         # runs only device-side ops; host-side code can't be captured.
         if self._msa_owns_decode:
-            if forward_batch.forward_mode.is_decode_or_idle():
-                self._prepare_msa_decode_meta(forward_batch)
-            elif gpu_verify:
-                # MSA's eager plan uses one decode row per verify query as well.
-                # The existing MSA + speculative CUDA-graph startup guard remains.
-                self._init_linear_verify_metadata(forward_batch)
-                self._prepare_msa_decode_meta(self._linear_verify_batch(forward_batch))
+            from sglang.srt.layers.attention.minimax_sparse_ops.msa import (
+                MSAUnavailableError,
+            )
+
+            try:
+                if forward_batch.forward_mode.is_decode_or_idle():
+                    self._prepare_msa_decode_meta(forward_batch)
+                elif gpu_verify:
+                    # Eager verify plans have one decode row per draft query.
+                    self._init_linear_verify_metadata(forward_batch)
+                    self._prepare_msa_decode_meta(
+                        self._linear_verify_batch(forward_batch)
+                    )
+            except MSAUnavailableError as err:
+                logger.warning("MSA decode plan unavailable; using Triton: %s", err)
+                self._msa_dec_meta = None
+                self.use_msa = self._use_msa_decode = self._msa_owns_decode = False
 
         # ---- REPLAY-FRESH native verify block_table ----
         if (
@@ -533,7 +553,7 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 self.num_q_heads,
                 self.num_kv_heads,
                 self.block_size_k,
-                self.topk_blocks,
+                self._msa_topk,
                 bs,
                 device=device,
                 is_fp8=self.fp8_attn_gemm,
@@ -551,7 +571,7 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
             forward_batch.req_pool_indices,
             forward_batch.seq_lens,
             self.block_size_k,
-            self.topk_blocks,
+            self._msa_topk,
             self.num_q_heads,
             self.num_kv_heads,
         )
