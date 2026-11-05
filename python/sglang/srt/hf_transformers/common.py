@@ -59,6 +59,7 @@ from sglang.srt.configs.all_configs import (
     JetNemotronConfig,
     JetVLMConfig,
     K2HorizonConfig,
+    KimiK2Config,
     KimiK3Config,
     KimiK25Config,
     KimiK31Config,
@@ -179,6 +180,7 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         JetNemotronConfig,
         JetVLMConfig,
         KimiK25Config,
+        KimiK2Config,
         Step3p5Config,
         Step3p7Config,
         MiniCPMHybridConfig,
@@ -232,11 +234,6 @@ try:
         {cls.model_type: cls for cls in DEEPSEEK_V41_CONFIG_CLASSES}
     )
 
-    # For kimi_k25_eagle3
-    class _KimiK2ConfigAlias(_HFDeepseekV3Config):
-        model_type = "kimi_k2"
-
-    _CONFIG_REGISTRY["kimi_k2"] = _KimiK2ConfigAlias
 except ImportError:
     pass
 

@@ -1464,6 +1464,7 @@ class ModelConfig:
                 if (
                     envs.SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN.get()
                     or envs.SGLANG_IS_IN_CI.get()  # FIXME: fix this special case
+                    or is_draft_model  # draft and target may use different weight quantization
                 ):
                     logger.warning(msg)
                     self.context_len = context_length
