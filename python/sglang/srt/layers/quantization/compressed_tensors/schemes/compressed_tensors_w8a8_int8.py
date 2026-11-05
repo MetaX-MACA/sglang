@@ -173,10 +173,18 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         self, layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor]
     ) -> torch.Tensor:
         if isinstance(x, tuple):
-            out_dtype, x_q, x_scale = x
+            if isinstance(x[0], torch.dtype):
+                # custom quantization
+                out_dtype = x[0]
+                x_q     = x[1]
+                x_scale = x[2]
+            else:
+                out_dtype = torch.bfloat16
+                x_q     = x[0]
+                x_scale = x[1]
         else:
             x_q, x_scale = per_token_quant_int8(x)
-            out_dtype = x.dtype
+            out_dtype=x.dtype
 
         if is_maca():
             assert self.input_symmetric, "MACA W8A8 requires symmetric activations"

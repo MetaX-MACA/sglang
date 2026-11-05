@@ -862,7 +862,7 @@ class MqaAttentionBase(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("wkv", prefix),
             )
-        self.fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+        self.fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get() or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
         self.q_norm = RMSNorm(
             self.q_lora_rank, 
             eps=self.eps,
@@ -2674,7 +2674,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
-            fused_quant=self.fused_quant,
+            fused_quant=self.fused_quant or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get(),
             return_quant_tuple=envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get(),
         )
         self.post_attention_layernorm = RMSNorm(
@@ -2716,6 +2716,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             )
         self._input_layernorm_weight_bf16 = None
         self._post_attention_layernorm_weight_bf16 = None
+        self.use_fused_mhc_pre = envs.MX_ENABLE_FUSE_MHC_PRE.get()
 
     def _build_self_attn(
         self,
@@ -3539,6 +3540,80 @@ class DeepseekV4DecoderLayer(nn.Module):
             return updated, combined, None
         return self.hc_post(x, residual, post, comb), None, None
 
+    def _forward_fused_mhc_pre(
+        self, positions, hidden_states, input_ids,
+        forward_batch, input_ids_global, prev_pre,
+    ):
+        from mcoplib.mhc import mhc_pre, mhc_post
+
+        def fused_mhc_pre(residual, previous_pre, fn, scale, base, norm, quant_mode, fused_quant):
+            # Match _hc_combine's first-layer residual[:, 0] semantics.
+            if previous_pre is None:
+                previous_pre = torch.zeros(
+                    (residual.shape[0], self.hc_mult),
+                    device=residual.device, dtype=torch.float32,
+                )
+                previous_pre[:, 0] = 1
+            next_pre = torch.empty_like(previous_pre)
+
+            mode = quant_mode if fused_quant else "none"
+            if mode not in ("none", "int8", "pack_int8"):
+                raise ValueError(f"Unsupported mhc_pre quant_mode: {mode}")
+
+            post, comb, x, *extras = mhc_pre(
+                residual=residual,
+                fn=fn,
+                hc_scale=scale,
+                hc_base=base,
+                rms_eps=self.rms_norm_eps,
+                hc_pre_eps=self.hc_eps,
+                hc_sinkhorn_eps=self.hc_eps,
+                hc_post_mult_value=_MHC_POST_MULT_VALUE,
+                sinkhorn_repeat=self.hc_sinkhorn_iters,
+                norm_weight=norm.weight,
+                norm_eps=norm.variance_epsilon,
+                pre_mix_in=previous_pre,
+                pre_mix_out=next_pre,
+                quant_mode=mode,
+            )
+
+            if mode == "int8":
+                quant_scales, output_rms = extras
+                layer_input = (x, quant_scales, output_rms)
+            elif mode == "pack_int8":
+                quant_scales, output_rms, output_int8 = extras
+                layer_input = (x, output_rms, (output_int8, quant_scales))
+            else:
+                layer_input = x
+
+            return layer_input, next_pre, post.reshape(-1, self.hc_mult), comb
+
+        residual = hidden_states
+        x, attn_pre, post, comb = fused_mhc_pre(
+            residual, prev_pre, self.hc_attn_fn, self.hc_attn_scale,
+            self.hc_attn_base, self.input_layernorm, "int8",
+            fused_quant=self.fused_quant or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+        )
+        if isinstance(x, tuple):
+            x_quant = x[:2]
+            x = x[2]
+        else:
+            x_quant = None
+        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+            x = self.self_attn(
+                x=x, positions=positions, forward_batch=forward_batch, x_quant=x_quant,
+            )
+        residual = mhc_post(x, residual, post, comb)
+        x, ffn_pre, post, comb = fused_mhc_pre(
+            residual, attn_pre, self.hc_ffn_fn, self.hc_ffn_scale,
+            self.hc_ffn_base, self.post_attention_layernorm, "pack_int8",
+            fused_quant=self.fused_quant
+        )
+        x = self._run_moe_ffn_dp_sync(
+            x, forward_batch, input_ids=input_ids, input_ids_global=input_ids_global,
+        )
+        return mhc_post(x, residual, post, comb), ffn_pre
+
     def forward_hc_pre_from_prev(
         self,
         positions: torch.Tensor,
@@ -3556,6 +3631,12 @@ class DeepseekV4DecoderLayer(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Layer forward where each sublayer consumes the previous sublayer's
         pre-mix. Returns (hidden_states, ffn_pre)."""
+        if self.use_fused_mhc_pre:
+            return self._forward_fused_mhc_pre(
+                positions, hidden_states, input_ids,
+                forward_batch, input_ids_global, prev_pre,
+            )
+
         from functools import partial
 
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
