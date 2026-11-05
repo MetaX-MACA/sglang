@@ -671,6 +671,9 @@ class Envs:
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)
 
+    # Use regular TP all-gather without multicast initialization.
+    SGLANG_DISABLE_MULTIMEM_ALL_GATHER = EnvBool(False)
+
     # ===================================================================
     # Radix and sparse KV caches
     # ===================================================================
