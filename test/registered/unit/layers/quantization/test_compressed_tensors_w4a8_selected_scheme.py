@@ -1,4 +1,5 @@
 import unittest
+from itertools import product
 
 import torch
 
@@ -17,12 +18,15 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 class TestW4A8SelectedScheme(CustomTestCase):
     def test_expert_scheme_without_linear_target(self):
-        for target in ("FusedMoE", "re:.*mlp.experts.*", "Linear"):
-            with self.subTest(target=target):
+        for target, quant_format in product(
+            ("FusedMoE", "re:.*mlp.experts.*", "Linear"),
+            ("int-quantized", "pack-quantized"),
+        ):
+            with self.subTest(target=target, quant_format=quant_format):
                 config = CompressedTensorsConfig.from_config(
                     {
                         "quant_method": "compressed-tensors",
-                        "format": "int-quantized",
+                        "format": quant_format,
                         "config_groups": {
                             "experts": {
                                 "targets": [target],

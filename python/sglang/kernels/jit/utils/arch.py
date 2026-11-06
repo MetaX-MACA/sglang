@@ -18,6 +18,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils.common import (
     cache_once,
     is_hip_runtime,
+    is_maca_runtime,
     is_musa_runtime,
     is_sail_runtime,
 )
@@ -163,7 +164,7 @@ def get_default_target_flags(arch: CompileArch | None = None) -> List[str]:
 
 @cache_once
 def is_arch_support_pdl() -> bool:
-    return current_arch().supports_pdl
+    return not is_maca_runtime() and current_arch().supports_pdl
 
 
 def get_activation_cuda_cflags() -> list[str]:
