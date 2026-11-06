@@ -5,7 +5,7 @@ import torch
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
-from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_maca, is_npu, is_xpu
 
 _is_hip = is_hip()
 if _is_hip:
@@ -19,9 +19,15 @@ if not is_cpu():
     from sglang.kernels.ops.attention.linear.fused_recurrent_linear_replayssm import (
         fused_recurrent_linear_replayssm_decode,
     )
-    from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
-        fused_sigmoid_gating_delta_rule_update,
-    )
+
+    if is_maca():
+        from mcoplib.triton_fused_sigmoid_gating_delta_rule_update import (
+            fused_sigmoid_gating_delta_rule_update,
+        )
+    else:
+        from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+            fused_sigmoid_gating_delta_rule_update,
+        )
 
 
 class TritonKDAKernel(LinearAttnKernelBase):
@@ -194,6 +200,9 @@ class TritonKDAKernel(LinearAttnKernelBase):
         # the committed pool (disable_state_update=True), and handles chain + tree
         # (retrieve_parent_token). The verify kernel for the Triton / CuTe DSL KDA
         # decode backends, and the reference the KDA correctness tests assert against.
+        # mcoplib 0.4.16 has no ring_indices keyword. Its default ring mapping is
+        # already correct when no separate request-ring indices are supplied.
+        ring_kwargs = {} if ring_indices is None else {"ring_indices": ring_indices}
         return fused_sigmoid_gating_delta_rule_update(
             A_log=A_log,
             dt_bias=dt_bias,
@@ -220,7 +229,7 @@ class TritonKDAKernel(LinearAttnKernelBase):
             replayssm_rawk=replayssm_rawk,
             replayssm_g=replayssm_g,
             replayssm_beta=replayssm_beta,
-            ring_indices=ring_indices,
+            **ring_kwargs,
         )
 
     def extend(

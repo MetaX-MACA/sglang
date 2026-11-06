@@ -749,5 +749,96 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                 )
 
 
+class TestMambaBudgetDiagnostic(CustomTestCase):
+    """A weight-only threshold below the configured fraction must not be
+    recommended when fixed KDA/replay buffers exhaust the remaining budget.
+    """
+
+    @staticmethod
+    def _profile(
+        fraction, *, free_gib=64 * (1 - 0.7424), post_capture=False, ring_bytes=0
+    ):
+        from sglang.srt import runtime_context as rc
+        from sglang.srt.configs.mamba_utils import (
+            KimiLinearCacheParams,
+            KimiLinearStateShape,
+            Mamba2StateDType,
+        )
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+
+        config = SimpleNamespace(
+            mamba2_cache_params=KimiLinearCacheParams(
+                shape=KimiLinearStateShape.create(
+                    tp_world_size=16, num_heads=96, head_dim=128
+                ),
+                dtype=Mamba2StateDType(conv=torch.bfloat16, temporal=torch.bfloat16),
+                layers=list(range(69)),
+            )
+        )
+        fake = SimpleNamespace(
+            mambaish_config=config,
+            hybrid_kda_config=config,
+            hybrid_gdn_config=None,
+            extra_mamba_cache_bytes_per_req=0,
+            extra_mamba_cache_bytes_per_request_row=0,
+            _dflash_draft_kv_ring_bytes=lambda: ring_bytes,
+            allocate_intermediate_ssm=True,
+            fused_entry_bytes=lambda name: None,
+            spec_algorithm=SimpleNamespace(is_none=lambda: False),
+            attn_dp_size=2,
+            pp_size=1,
+            model_config=SimpleNamespace(num_hidden_layers=93, is_multimodal=True),
+            device="cpu",
+            gpu_id=0,
+            post_capture_kv_active=post_capture,
+        )
+        fake._handle_max_mamba_cache = MethodType(
+            KVCacheConfigurator._handle_max_mamba_cache, fake
+        )
+        module = "sglang.srt.mem_cache.kv_cache_configurator"
+        with (
+            rc.get_context().override_server_args(
+                model_path="dummy",
+                cuda_graph_config=CudaGraphConfig(),
+                mem_fraction_static=fraction,
+                max_mamba_cache_size=80,
+                max_running_requests=8,
+                speculative_num_draft_tokens=8,
+                enable_linear_replayssm_spec=True,
+                linear_replayssm_cache_len=16,
+                enable_unified_memory=False,
+                mm_feature_transport="cpu",
+            ),
+            rc.get_parallel().override(world_group=SimpleNamespace(cpu_group=None)),
+            envs.SGLANG_VLM_CACHE_SIZE_MB.override(100),
+            patch(f"{module}.get_available_gpu_memory", return_value=free_gib),
+            patch(f"{module}.get_device_memory_capacity", return_value=64),
+            patch(f"{module}.pre_capture_activation_reserve_mb", return_value=2048),
+        ):
+            return KVCacheConfigurator._profile_available_bytes(fake, 64)
+
+    def test_threshold_includes_fixed_state_and_multimodal_reservations(self):
+        with self.assertRaises(ValueError) as raised:
+            self._profile(0.75)
+        message = str(raised.exception)
+        self.assertIn("above 0.759", message)
+        self.assertIn("linear-state/replay reservation=0.944 GiB", message)
+        self.assertIn("multimodal reservation=0.098 GiB", message)
+        self.assertIn("remaining KV budget=-0.555 GiB", message)
+        # The recommended threshold must actually leave a positive budget.
+        self.assertGreater(self._profile(0.76), 0)
+
+    def test_activation_reserve_cannot_be_reduced_by_raising_static_fraction(self):
+        with self.assertRaisesRegex(ValueError, "raising .* alone cannot reduce it"):
+            self._profile(0.99, free_gib=1.5, post_capture=True)
+
+    def test_threshold_includes_draft_ring(self):
+        with self.assertRaisesRegex(ValueError, "above 0.775"):
+            self._profile(0.76, ring_bytes=1 << 30)
+        self.assertGreater(self._profile(0.775, ring_bytes=1 << 30), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

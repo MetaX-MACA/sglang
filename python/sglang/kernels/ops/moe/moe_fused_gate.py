@@ -8,7 +8,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.jit.utils import is_arch_support_pdl, is_maca_runtime
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.moe import moe_route_radix, moe_route_warp
 
@@ -363,7 +363,7 @@ def moe_fused_gate(
             routed_scaling_factor,
             apply_routed_scaling_factor_on_output,
         )
-        if moe_route_radix.covered(scores, bias, topk):
+        if not is_maca_runtime() and moe_route_radix.covered(scores, bias, topk):
             return moe_route_radix.route_radix(*radix_args, sorted=False)
 
     # One-warp-per-token CUDA router: same selection, order and padding contract

@@ -493,6 +493,7 @@ def _prepare_fused_moe_run(
     use_fp8_w8a8: bool,
     use_int8_w8a8: bool,
     use_int8_w8a16: bool,
+    use_int4_w4a8: bool,
     use_int4_w4a16: bool,
     per_channel_quant: bool,
     block_shape: Optional[List[int]],
@@ -513,6 +514,7 @@ def _prepare_fused_moe_run(
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
+        use_int4_w4a8=use_int4_w4a8,
         use_int4_w4a16=use_int4_w4a16,
         dtype=hidden_states.dtype,
     )
@@ -963,6 +965,7 @@ def _fused_moe_kernel_sequence(
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
+        use_int4_w4a8=use_int4_w4a8,
         use_int4_w4a16=use_int4_w4a16,
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
@@ -1136,16 +1139,26 @@ def _fused_moe_kernel_sequence(
                 d = x.shape[-1] // 2
                 intermediate_cache2.copy_(F.silu(x[..., :d]) * x[..., d:])
     elif activation == "situ" and is_gated:
-        d = N // 2
-        x = intermediate_cache1.view(-1, N)
-        gate = x[..., :d].float()
-        up = x[..., d:].float()
-        situ_beta = gemm1_alpha if gemm1_alpha is not None else 4.0
-        gate = situ_beta * torch.tanh(gate / situ_beta) * torch.sigmoid(gate)
-        situ_linear_beta = gemm1_limit
-        if situ_linear_beta is not None:
-            up = situ_linear_beta * torch.tanh(up / situ_linear_beta)
-        intermediate_cache2.copy_((gate * up).to(intermediate_cache1.dtype))
+        if is_maca():
+            from mcoplib.triton_situ_and_mul import situ_and_mul
+
+            situ_and_mul(
+                intermediate_cache1.view(-1, N),
+                situ_beta=(gemm1_alpha if gemm1_alpha is not None else 4.0),
+                situ_linear_beta=gemm1_limit,
+                out=intermediate_cache2.view(-1, N // 2),
+            )
+        else:
+            d = N // 2
+            x = intermediate_cache1.view(-1, N)
+            gate = x[..., :d].float()
+            up = x[..., d:].float()
+            situ_beta = gemm1_alpha if gemm1_alpha is not None else 4.0
+            gate = situ_beta * torch.tanh(gate / situ_beta) * torch.sigmoid(gate)
+            situ_linear_beta = gemm1_limit
+            if situ_linear_beta is not None:
+                up = situ_linear_beta * torch.tanh(up / situ_linear_beta)
+            intermediate_cache2.copy_((gate * up).to(intermediate_cache1.dtype))
     elif activation in ("gelu", "gelu_tanh") and is_gated:
         assert gemm1_alpha is None, "gemm1_alpha is not supported for gelu"
         assert gemm1_limit is None, "gemm1_limit is not supported for gelu"
@@ -1285,6 +1298,7 @@ def _fused_moe_kernel_sequence(
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
+        use_int4_w4a8=use_int4_w4a8,
         use_int4_w4a16=use_int4_w4a16,
         per_channel_quant=per_channel_quant,
         block_shape=down_block_shape,
@@ -1468,7 +1482,9 @@ def fused_experts_impl(
         padded_size = 0
 
     # Check constraints.
-    if use_int4_w4a16:
+    if use_int4_w4a8:
+        assert hidden_states.size(1) // 8 == w1.size(2), "hidden size mismatch"
+    elif use_int4_w4a16 or is_fp4_experts:
         assert hidden_states.shape[1] // 2 == w1.shape[2], "Hidden size mismatch"
     else:
         assert hidden_states.shape[1] == w1.shape[2] - padded_size, (
@@ -1496,6 +1512,7 @@ def fused_experts_impl(
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
+        use_int4_w4a8=use_int4_w4a8,
         use_int4_w4a16=use_int4_w4a16,
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,

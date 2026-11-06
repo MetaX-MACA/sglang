@@ -26,6 +26,7 @@ from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.models.utils import bind_or_assign
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils.device import is_maca
 
 _is_gfx95 = is_gfx95_supported()
 _BLOCK_H: int = 1024  # H = 7168 = 7 x 1024
@@ -238,6 +239,54 @@ def _mix_fused(
             cw,
             score_norm.variance_epsilon,
         )
+    if is_maca():
+        n_h_blocks = H // _BLOCK_H
+
+        from mcoplib.triton_sglang_score_kernel import (
+            _combine_kernel as _maca_combine_kernel,
+        )
+        from mcoplib.triton_sglang_score_kernel import (
+            _score_kernel as _maca_score_kernel,
+        )
+
+        # Step 1: score each row (2D grid, full row-parallelism)
+        scores = torch.empty(
+            (T, _MAX_ROWS), dtype=torch.float32, device=prefix_sum.device
+        )
+        maxr = 1 << (nvb + 1 - 1).bit_length()  # next_pow2(nvb+1)
+        _maca_score_kernel[(T,)](
+            prefix_sum,
+            bank,
+            cw,
+            scores,
+            nvb,
+            score_norm.variance_epsilon,
+            prefix_sum.stride(0),
+            bank.stride(0),
+            bank.stride(1),
+            scores.stride(0),
+            H=H,
+            MAXR=maxr,
+        )
+
+        # Step 2: softmax + weighted sum (2D grid, full H-parallelism)
+        out = torch.empty_like(prefix_sum)
+        _maca_combine_kernel[(T, n_h_blocks)](
+            prefix_sum,
+            bank,
+            scores,
+            out,
+            prefix_sum.stride(0),
+            bank.stride(0),
+            bank.stride(1),
+            scores.stride(0),
+            out.stride(0),
+            NVB=nvb,
+            BLOCK_H=_BLOCK_H,
+            MAX_ROWS=_MAX_ROWS,
+            num_warps=4,
+        )
+        return out
     n_h_blocks = H // _BLOCK_H
 
     # Step 1: score each row (2D grid, full row-parallelism)

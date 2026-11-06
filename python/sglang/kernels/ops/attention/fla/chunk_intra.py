@@ -5,9 +5,17 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.attention.fla.chunk_intra_token_parallel import (
-    chunk_kda_fwd_intra_token_parallel,
-)
+from sglang.srt.utils.device import is_maca
+
+if is_maca():
+    from mcoplib.triton_sglang_chunk_intra_token_parallel import (
+        chunk_kda_fwd_intra_token_parallel,
+    )
+else:
+    from sglang.kernels.ops.attention.fla.chunk_intra_token_parallel import (
+        chunk_kda_fwd_intra_token_parallel,
+    )
+
 from sglang.kernels.ops.attention.fla.index import (
     prepare_chunk_indices,
 )

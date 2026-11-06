@@ -3343,26 +3343,50 @@ class KVCacheConfigurator:
             mm_feature_transport=get_mm().mm_feature_transport,
         )
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        linear_state_reservation_gb = 0.0
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
-            rest_memory = self._handle_max_mamba_cache(rest_memory)
-        rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
+            after_linear_state = self._handle_max_mamba_cache(rest_memory)
+            linear_state_reservation_gb = rest_memory - after_linear_state
+            rest_memory = after_linear_state
+        draft_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        rest_memory -= draft_ring_gb
 
-        # Loaded weights (target + draft) can exceed the static budget
+        # Fixed post-loading allocations also count against the static budget.
         if rest_memory <= 0:
+            fixed_reservation_gb = (
+                mm_reservation_gb + linear_state_reservation_gb + draft_ring_gb
+            )
             minimum_mem_fraction_static = (
-                1 - available_gpu_memory / pre_model_load_memory
+                1
+                - (available_gpu_memory - fixed_reservation_gb) / pre_model_load_memory
             )
             suggested_mem_fraction_static = (
                 math.ceil(minimum_mem_fraction_static * 1000) / 1000
             )
+            if slack_gb > pre_model_load_memory * (
+                1 - get_schedule().mem_fraction_static
+            ):
+                advice = (
+                    "The pre-capture activation reserve sets the runtime slack; "
+                    "raising --mem-fraction-static alone cannot reduce it. "
+                    "Reduce fixed allocations or model memory."
+                )
+            else:
+                advice = (
+                    f"With the current reservations, raise --mem-fraction-static "
+                    f"above {suggested_mem_fraction_static:.3f} "
+                    f"(minimum = {minimum_mem_fraction_static:.4f}), or reduce "
+                    f"fixed allocations such as --max-mamba-cache-size."
+                )
             raise ValueError(
-                f"Loaded weights leave no GPU memory for the KV cache under "
+                f"Insufficient GPU memory for the KV cache under "
                 f"--mem-fraction-static={get_schedule().mem_fraction_static}. "
-                f"Raise --mem-fraction-static above "
-                f"{suggested_mem_fraction_static:.3f} "
-                f"(minimum viable = 1 - available/pre = "
-                f"{minimum_mem_fraction_static:.4f}). If using speculative "
-                f"decoding, draft weights are now counted."
+                f"After loading weights (including draft weights), free="
+                f"{available_gpu_memory:.3f} GiB, runtime slack={slack_gb:.3f} GiB, "
+                f"multimodal reservation={mm_reservation_gb:.3f} GiB, "
+                f"linear-state/replay reservation={linear_state_reservation_gb:.3f} GiB, "
+                f"draft KV ring={draft_ring_gb:.3f} GiB, "
+                f"remaining KV budget={rest_memory:.3f} GiB. {advice}"
             )
 
         return int(rest_memory * (1 << 30))  # return in bytes
