@@ -57,6 +57,10 @@ class PoolName(str, Enum):
     MAMBA = "mamba"
     SWA = "swa"
     INDEXER = "indexer"
+    # Prefix reuse also needs QSA selection data and PLE history.
+    QSA_INDEXER = "qsa_indexer"
+    PLE_SHORT_CONV = "ple_short_conv"
+    PLE_NGRAM = "ple_ngram"
     # TODO(hzh0425): Current DeepSeek V4 pool naming is verbose; will be normalized to
     # 'COMPRESSED_KV / COMPRESSED_INDEXER / COMPRESSED_STATE' in the next PR.
     DEEPSEEK_V4_C1 = "deepseek_v4_c1"
