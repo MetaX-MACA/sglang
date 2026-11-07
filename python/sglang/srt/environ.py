@@ -741,6 +741,7 @@ class Envs:
     MX_DSV4_PAGED_MQA_LOGITS_BACKEND = EnvStr("maca_c")
     MX_OPT_DSV4_PREFILL_ATTN = EnvBool(False)
     MX_ENABLE_FUSE_MHC_PRE = EnvBool(False)
+    MX_ENABLE_FUSE_CANDIDATE_BLOCKS = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
