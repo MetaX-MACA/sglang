@@ -1548,6 +1548,9 @@ class HybridReqToTokenPool(ReqToTokenPool):
         return self.short_conv_pool.layer_intermediate_cache(layer_id)
 
     def get_ngram_context(self, ngram_indices: torch.Tensor) -> torch.Tensor:
+        # N-gram history is restored with transfer layer 0.
+        if self.layer_transfer_counter is not None:
+            self.layer_transfer_counter.wait_until(0)
         return self.ngram_pool.get_context(ngram_indices)
 
     def set_ngram_context(
@@ -1567,7 +1570,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
             self.layer_transfer_counter is not None
             and self.layer_transfer_counter.consumer_index >= 0
         ):
-            last_mamba_layer = max(self.mamba_map)
+            # The copy includes short-conv state, so wait for both layer sets.
+            last_mamba_layer = max(self.mamba_map.keys() | self.short_conv_pool.layer_map.keys())
             self.layer_transfer_counter.wait_until(last_mamba_layer - self.start_layer)
         self.mamba_pool.copy_from(src_index, dst_index)
 
