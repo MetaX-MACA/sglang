@@ -1125,6 +1125,7 @@ def build_hybrid_mamba_stack(
     load_cache_event,
     storage_backend: Optional[str],
     use_mla: bool,
+    qsa_pool: Any = None,
     host_mamba_evict_fn: Optional[Callable[[int], Any]] = None,
     device_mamba_evict_fn: Optional[Callable[[int], Any]] = None,
     prefetch_threshold: int = 256,
@@ -1147,6 +1148,11 @@ def build_hybrid_mamba_stack(
         kv_host_size, mamba_host_size = _split_hicache_size(
             get_memory().hicache_size, (kv_pool, mamba_pool)
         )
+    # Reserve part of the KV host budget for the matching QSA pages.
+    if qsa_pool is not None and kv_host_size is not None:
+        kv_bytes = sum(kv_pool.get_kv_size_bytes())
+        qsa_bytes = sum(buf.nbytes for buf in qsa_pool.qsa_compressed_k_buffer_pool)
+        kv_host_size *= kv_bytes / (kv_bytes + qsa_bytes)
     kv_host_pool = build_kv_host_pool(
         kv_pool=kv_pool,
         page_size=params.page_size,
@@ -1199,6 +1205,65 @@ def build_hybrid_mamba_stack(
             device_free_fn=mamba_allocator.free,
         ),
     ]
+    if qsa_pool is not None:
+        import torch
+
+        # Restore compressed selection keys alongside their KV pages.
+        compressed = qsa_pool.qsa_compressed_k_buffer_pool
+        if compressed:
+            compressed_page = qsa_pool.qsa_compressed_page_size
+            # Transfer complete compressed pages using the KV page IDs.
+            slots = compressed[0].shape[0] // compressed_page * compressed_page
+            page_bytes = compressed[0][0].nbytes * compressed_page
+            entries.append(build_pool_entry(
+                name=PoolName.QSA_INDEXER,
+                host_pool=DeepSeekV4PagedHostPool(
+                    pool_name=PoolName.QSA_INDEXER.value,
+                    device_buffers=[buf[:slots].view(torch.uint8).view(-1, page_bytes)
+                                    for buf in compressed],
+                    item_bytes=page_bytes,
+                    num_host_pages=kv_host_pool.size // params.page_size,
+                    slot_page_size=params.page_size,
+                    layout=get_memory().hicache_mem_layout,
+                    allocator_type=_get_allocator_type(),
+                    page_aligned_only=True,
+                ),
+                device_pool=qsa_pool,
+                layer_mapping=full_layer_mapping,
+                transfer_layer_id_max=transfer_layer_id_max,
+            ))
+        # PLE history uses the same checkpoint slots as Mamba state.
+        req_pool = params.req_to_token_pool
+        for name, state in (
+            (PoolName.PLE_SHORT_CONV, req_pool.short_conv_pool),
+            (PoolName.PLE_NGRAM, req_pool.ngram_pool),
+        ):
+            state_entries = list(state.iter_transfer_state_entries())
+            if not state_entries:
+                continue
+            state_buffers = [buf.view(torch.uint8).flatten(1) for _, buf, _, _ in state_entries]
+            # N-gram history belongs to the first transfer layer.
+            layer_mapping = (
+                {0: 0} if name == PoolName.PLE_NGRAM else
+                {layer - qsa_pool.start_layer: i
+                 for i, (_, _, _, layer) in enumerate(state_entries)}
+            )
+            entries.append(build_pool_entry(
+                name=name,
+                host_pool=DeepSeekV4PagedHostPool(
+                    pool_name=name.value,
+                    device_buffers=state_buffers,
+                    item_bytes=state_buffers[0].shape[1],
+                    num_host_pages=mamba_host_pool.size,
+                    slot_page_size=1,
+                    layout=mamba_layout,
+                    allocator_type=_get_allocator_type(),
+                    page_aligned_only=True,
+                ),
+                device_pool=state,
+                layer_mapping=layer_mapping,
+                transfer_layer_id_max=transfer_layer_id_max,
+            ))
     host_pool_group = HostPoolGroup(entries)
     cache_controller = HybridCacheController(
         params.token_to_kv_pool_allocator,
@@ -1805,6 +1870,8 @@ class _MambaStrategy(StackStrategy):
         model_name=None,
         enable_storage_metrics=False,
     ):
+        from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+
         full_layer_mapping = _stage_local_layer_mapping(
             kvcache.full_attention_layer_id_mapping, kvcache.start_layer
         )
@@ -1820,6 +1887,8 @@ class _MambaStrategy(StackStrategy):
             load_cache_event=load_cache_event,
             storage_backend=storage_backend,
             use_mla=kvcache.use_mla,
+            # Only the QSA pool carries the extra state used by this stack.
+            qsa_pool=kvcache if isinstance(kvcache, QSATokenToKVPool) else None,
             host_mamba_evict_fn=lambda n: cache.evict_host(n, ComponentType.MAMBA),
             device_mamba_evict_fn=lambda n: _evict_mamba_for_device_alloc(cache, n),
             prefetch_threshold=prefetch_threshold,
@@ -1835,7 +1904,17 @@ class _MambaStrategy(StackStrategy):
                 ComponentType.MAMBA: host_pool_group.get_pool(PoolName.MAMBA),
             },
             register_req_to_token_counter=True,
-            pools_desc="KV + MAMBA",
+            sidecars=[
+                SidecarPoolSpec(name, source, policy)
+                for name, source, policy in (
+                    # QSA needs every prefix page; PLE needs its final snapshot.
+                    (PoolName.QSA_INDEXER, PoolName.KV, PoolHitPolicy.ALL_PAGES),
+                    (PoolName.PLE_SHORT_CONV, PoolName.MAMBA, PoolHitPolicy.TRAILING_PAGES),
+                    (PoolName.PLE_NGRAM, PoolName.MAMBA, PoolHitPolicy.TRAILING_PAGES),
+                )
+                if name in host_pool_group.entry_map
+            ],
+            pools_desc=" + ".join(entry.name.value for entry in host_pool_group.entries),
         )
 
 
