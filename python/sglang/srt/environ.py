@@ -766,6 +766,7 @@ class Envs:
     MX_ENABLE_DSV41_SKIP_INTERMEDIATE_CHUNK_TAIL = EnvBool(False)
     MX_ENABLE_PREFILL_COMPRESSED_KV_REUSE = EnvBool(False)
     MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL = EnvBool(False)
+    MX_ENABLE_FUSE_CANDIDATE_BLOCKS = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
