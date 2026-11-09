@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.utils.device import is_maca
 
 _H20_CONFIGS = [
     (32, (32, 8, 2)),
@@ -27,7 +28,12 @@ def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
     table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
-    return next(cfg for limit, cfg in table if total_q <= limit)
+    block_n, num_warps, num_stages = next(
+        cfg for limit, cfg in table if total_q <= limit
+    )
+    if is_maca():
+        return min(block_n, 32), num_warps, 1
+    return block_n, num_warps, num_stages
 
 
 @triton.jit
