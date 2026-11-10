@@ -420,7 +420,12 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
     if hf_config.architectures[0] in _MAMBA_EXTRA_BUFFER_ARCHS or (
         spec is not None and spec.support_mamba_cache_extra_buffer
     ):
-        return view.linear_attn_backend == "triton"
+        # This FlashInfer GDN path can produce prefix-cache checkpoints.
+        return view.linear_attn_backend == "triton" or (
+            get_platform().is_maca
+            and hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration"
+            and view.linear_attn_backend == "flashinfer"
+        )
     return False
 
 
