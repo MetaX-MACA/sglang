@@ -548,7 +548,13 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             if num_state_checkpoints > 0
             else None
         )
-        output_fi, output_state_fi = self._prefill_fn(
+        prefill_fn = self._prefill_fn
+        prefill_kwargs = {}
+        # Request segment final states when the wrapper cannot emit checkpoints.
+        if is_maca() and num_state_checkpoints > 0:
+            prefill_fn = self._prefill_with_checkpoints_maca
+            prefill_kwargs["checkpoint_indices"] = kwargs.get("state_checkpoint_indices")
+        output_fi, output_state_fi = prefill_fn(
             q=q_fi,
             k=k_fi,
             v=v_fi,
@@ -564,6 +570,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             state_checkpoints=state_checkpoints,
             checkpoint_cu_starts=state_checkpoint_cu_starts,
             checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
+            **prefill_kwargs,
         )
 
         # Write back state to pool
@@ -579,6 +586,56 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # Match Triton's [1, checkpoints, H, V, K] intermediate-state layout.
         h = state_checkpoints.unsqueeze(0) if state_checkpoints is not None else None
         return core_attn_out, None, h
+
+    def _prefill_with_checkpoints_maca(
+        self, *, q, k, v, g, beta, scale, initial_state, output_final_state,
+        cu_seqlens, use_qk_l2norm_in_kernel, output, output_state,
+        state_checkpoints, checkpoint_cu_starts, checkpoint_every_n_tokens,
+        checkpoint_indices=None,
+    ):
+        # The FLA prefill wrapper exposes only the final state. End a segment
+        # at each tracked checkpoint and leave unused checkpoint slots alone.
+        if output is None:
+            output = torch.empty_like(v)
+        offsets = cu_seqlens.tolist()
+        checkpoint_offsets = checkpoint_cu_starts.tolist()
+        # Tracking supplies offsets into the packed checkpoint buffer.
+        selected = (
+            set(checkpoint_indices.tolist())
+            if checkpoint_indices is not None else None
+        )
+        for row, (begin, end) in enumerate(zip(offsets, offsets[1:])):
+            state = initial_state[row : row + 1]
+            first, last = checkpoint_offsets[row : row + 2]
+            if last - first != (end - begin) // checkpoint_every_n_tokens:
+                raise ValueError("MACA GDN checkpoint count does not match the plan")
+            # Map each segment end to its checkpoint slot.
+            boundaries = {
+                begin + (index - first + 1) * checkpoint_every_n_tokens: index
+                for index in range(first, last)
+                if selected is None or index in selected
+            }
+            start = begin
+            for stop in sorted(set(boundaries) | {end}):
+                if stop == start:
+                    continue
+                segment_cu = cu_seqlens.new_tensor([0, stop - start])
+                # Carry the final state into the next segment without replay.
+                segment_output, state = self._prefill_fn(
+                    q=q[start:stop], k=k[start:stop], v=v[start:stop],
+                    g=g[start:stop], beta=beta[start:stop], scale=scale,
+                    initial_state=state.contiguous(), output_final_state=True,
+                    cu_seqlens=segment_cu,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                    output=output[start:stop],
+                    output_state=torch.empty_like(state),
+                )
+                output[start:stop].copy_(segment_output)
+                if stop in boundaries:
+                    state_checkpoints[boundaries[stop]].copy_(state[0])
+                start = stop
+            output_state[row].copy_(state[0])
+        return output, output_state
 
     # ---- target_verify (MTP) ----
 
