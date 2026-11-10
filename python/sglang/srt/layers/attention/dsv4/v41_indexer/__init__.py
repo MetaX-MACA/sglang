@@ -159,6 +159,7 @@ def make_candidate_indexer(
         candidate_topk_blocks=candidate_topk_blocks,
         candidate_block_size=candidate_block_size,
     )
+
     # A CP rank's rows are an interleaved subset of the batch; the torch prefill
     # env keeps the sparse table on decode only.
     if not use_deep_gemm_prefill or get_parallel().attn_cp_size > 1:
