@@ -183,6 +183,7 @@ class SparseTableBackend:
                 ),
             ),
             out_positions=inputs.out_raw_indices[: data.num_rows],
+            inputs=inputs,
         )
         data.write_page_indices(inputs)
 
@@ -409,7 +410,6 @@ class SparseTableBackend:
             blocks=blocks,
             schedule=schedule,
             phys_blocks=torch.cat(phys_block_chunks),
-            valid_lens=torch.cat(valid_len_chunks),
             ready=ready,
         )
 
@@ -421,17 +421,21 @@ class SparseTableBackend:
         assert published is not None
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         torch.cuda.current_stream().wait_event(published.ready)
-        q_fp4, q_sf = data.query_rows()
+        if data.kind.is_fp4:
+            q, q_sf = data.query_rows()
+        else:
+            q, q_sf = data.query_rows(), None
         logits = sparse_logits(
-            q_fp4,
+            q,
             q_sf,
             data.k_cache,
-            data.weights.to(torch.bfloat16),
+            data.weights,
             published.schedule,
             published.blocks.shape[1],
+            published.valid_lens,
         )
         topk_transform_sparse(
-            logits, published.valid_lens, published.phys_blocks, inputs.out_page_indices
+            logits, published.valid_lens, published.phys_blocks, inputs.out_page_indices, inputs
         )
 
     def _get_request_ids(self, inputs: DecodeInputs, rows: int, device: torch.device):
@@ -580,20 +584,29 @@ def publish_prefill_table(
 
 def _prefill_table_logits(
     table: _SparseTable,
-    q_fp4: torch.Tensor,
+    q: torch.Tensor,
     q_sf: torch.Tensor,
     weights: torch.Tensor,
     k_cache: torch.Tensor,
 ) -> torch.Tensor:
     """Sparse logits of prefill rows (one query row each) over a table's blocks."""
-    rows, heads = q_sf.shape[0], q_sf.shape[1]
+    # Currently, DSV41 only supports int8 and fp4 on MACA. Temporarily, the type is 
+    # inferred based on whether q_sf is provided
+    if q_sf is not None:
+        rows, heads = q_sf.shape[0], q_sf.shape[1]
+        q, q_sf = q.view(rows, 1, heads, 64), q_sf.view(rows, 1, heads)
+    else:
+        rows, heads = q.shape[0], q.shape[1]
+        q, q_sf = q.view(rows, 1, heads, -1), None
+
     return sparse_logits(
-        q_fp4.view(rows, 1, heads, 64),
-        q_sf.view(rows, 1, heads),
+        q,
+        q_sf,
         k_cache,
-        weights.to(torch.bfloat16),
+        weights,
         table.schedule,
         table.blocks.shape[1],
+        table.valid_lens,
     )
 
 
@@ -603,7 +616,13 @@ def select_prefill_table(
     data: DeepGEMMPrefillData,
     k_cache: torch.Tensor,
     out_positions: torch.Tensor,
+    inputs: PrefillInputs,
 ) -> None:
-    logits = _prefill_table_logits(table, data.q_fp4, data.q_sf, data.weights, k_cache)
+    if data.kind.is_fp4:
+        logits = _prefill_table_logits(table, data.q_fp4, data.q_sf, data.weights, k_cache)
+    elif data.kind.is_int8:
+        logits = _prefill_table_logits(table, data.q_int8, None, data.weights, k_cache)
+    else:
+        raise ValueError(f"DSV41 does not support type: {data.kind}")
     # request-relative compressed positions, -1 padded
-    topk_transform_sparse(logits, table.valid_lens, table.blocks, out_positions)
+    topk_transform_sparse(logits, table.valid_lens, table.blocks, out_positions, inputs)

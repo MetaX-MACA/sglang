@@ -177,9 +177,9 @@ def make_candidate_indexer(
         # The sparse FP4 API has no software backend on pre-xcore1600 devices.
         if (
             not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS
-            or dsv4_index_cache_kind().is_int8
-            or maca_fp4_mqa_backend() == "triton"
+            or (maca_fp4_mqa_backend() == "triton" and dsv4_index_cache_kind().is_fp4)
         ):
+            logger.info(f"candidate indexer: prefill=dense_blocks decode=dense_blocks")
             return dense_blocks, dense_blocks
     if not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
         raise RuntimeError(

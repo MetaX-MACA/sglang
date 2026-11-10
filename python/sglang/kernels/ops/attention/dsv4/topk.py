@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
@@ -514,11 +514,12 @@ def topk_transform_sparse(
     valid_lens: torch.Tensor,
     blocks: torch.Tensor,
     out_indices: torch.Tensor,
+    inputs: Any = None,
 ) -> None:
     """Top-``k`` (``k = out_indices.shape[1]``) of each row of the bf16 sparse
     ``logits`` within its first ``valid_lens[b]`` columns, ``-1`` padded, unordered;
     column ``j`` is written as ``blocks[b, j // 8] * 8 + j % 8``: pool slots for the
     published blocks as pool slots / 8, compressed positions for logical ids."""
     topk_transform_bf16_small(
-        logits, valid_lens, blocks, out_indices, CANDIDATE_BLOCK_SIZE
+        logits.to(torch.bfloat16), valid_lens, blocks, out_indices, CANDIDATE_BLOCK_SIZE
     )

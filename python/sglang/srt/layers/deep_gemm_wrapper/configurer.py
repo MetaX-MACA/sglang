@@ -1,6 +1,7 @@
 import logging
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import (
     get_device_sm,
@@ -73,6 +74,15 @@ def _supports_paged_sparse_mqa_logits() -> bool:
         import deep_gemm
     except (ImportError, OSError, RuntimeError):
         return False
+
+    if dsv4_index_cache_kind().is_int8 and is_maca():
+        return all(
+            callable(getattr(deep_gemm, name, None))
+            for name in (
+                "get_paged_sparse_mqa_logits_metadata",
+                "int8_paged_sparse_mqa_logits",
+            )
+        )
 
     return all(
         callable(getattr(deep_gemm, name, None))
