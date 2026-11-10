@@ -4,7 +4,7 @@ memory budget), the paged pool, or the published blocks of a sparse table."""
 
 from __future__ import annotations
 
-from typing import Iterator, Tuple
+from typing import Iterator, Optional, Tuple
 
 import torch
 
@@ -158,12 +158,13 @@ def deep_gemm_fp4_paged_mqa_logits(
 
 
 def sparse_logits(
-    q_fp4: torch.Tensor,
-    q_sf: torch.Tensor,
+    q: torch.Tensor,
+    q_sf: Optional[torch.Tensor],
     k_cache: torch.Tensor,
     weights: torch.Tensor,
     schedule: torch.Tensor,
     topk_blocks: int,
+    context_lens: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """bf16 logits ``[rows, topk_blocks * 8]`` of the published blocks: ``q_fp4``
     ``[rows, 1, heads, 64]`` int8 with ``q_sf`` ``[rows, 1, heads]`` int32 (packed
@@ -172,10 +173,23 @@ def sparse_logits(
     ``build_sparse_indexer_schedule`` of the ``topk_blocks`` published blocks."""
     import deep_gemm
 
+    if dsv4_index_cache_kind().is_int8 and is_maca():
+        logits = deep_gemm.int8_paged_sparse_mqa_logits(
+            q,
+            k_cache,
+            weights,
+            None,
+            context_lens,
+            None,
+            CANDIDATE_BLOCK_SIZE,
+            metadata=schedule,
+        )
+        return logits
+    
     return deep_gemm.fp8_fp4_paged_sparse_mqa_logits(
-        (q_fp4, q_sf),
+        (q, q_sf),
         k_cache,
-        weights,
+        weights.to(torch.bfloat16),
         schedule,
         topk_blocks,
         CANDIDATE_BLOCK_SIZE,
