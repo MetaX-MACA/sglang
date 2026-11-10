@@ -118,7 +118,19 @@ def situ_and_mul(
     return impl(input, out, beta, linear_beta, cast)
 
 
+def masked_situ_quant_int8_pack(
+    input: torch.Tensor,
+    masked_m: torch.Tensor,
+    beta: float,
+    linear_beta: Optional[float],
+) -> torch.Tensor:
+    from .kimi_k3_situ_and_mul import masked_situ_quant_int8_pack as impl
+
+    return impl(input, masked_m, beta, linear_beta)
+
+
 __all__ = [
+    "masked_situ_quant_int8_pack",
     "situ_and_mul",
     "SiluAndMulOp",
     "silu_and_mul",
@@ -212,5 +224,14 @@ register_kernel(
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.activation.silu_and_mul_block_quant:silu_and_mul_block_quant_two_group",
         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="activation.masked_situ_quant_int8_pack",
+        backend=KernelBackend.AOT,
+        target="sglang.kernels.ops.activation.kimi_k3_situ_and_mul:masked_situ_quant_int8_pack",
+        capabilities=CUDA_ONLY,
     )
 )

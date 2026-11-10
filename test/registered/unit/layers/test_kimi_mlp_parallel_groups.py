@@ -47,7 +47,9 @@ class _Gate(torch.nn.Module):
         self.e_score_correction_bias = None
 
 
-def build_shared_experts(*, ep_a2a=True, width=16, shared=1, quant_config=None):
+def build_shared_experts(
+    *, ep_a2a=True, width=16, shared=1, quant_config=None, is_maca=False
+):
     # Routed experts and their router do not participate in this placement
     # test. The real MoE constructor still builds its real shared MLP.
     backend = SimpleNamespace(
@@ -79,6 +81,11 @@ def build_shared_experts(*, ep_a2a=True, width=16, shared=1, quant_config=None):
         patch.object(kimi_k3, "MoEGate", _Gate),
         patch.object(kimi_k3, "get_moe_impl_class", return_value=_RoutedExperts),
         patch.object(kimi_k3, "get_moe_a2a_backend", return_value=backend),
+        patch.object(
+            kimi_k3,
+            "get_platform",
+            return_value=SimpleNamespace(is_maca=is_maca),
+        ),
     ):
         module = kimi_k3.KimiK3MoE(config, quant_config=quant_config)
     return module, module.shared_experts
@@ -215,12 +222,14 @@ class TestKimiMLPParallelGroups(CustomTestCase):
                 attn_tp = 4 // dp
                 attn = SimpleNamespace(world_size=attn_tp, rank_in_group=rank % attn_tp)
                 shared = SimpleNamespace(world_size=2, rank_in_group=rank % 2)
-                for ep, requested, enabled, expected_size in (
-                    (False, None, False, 4),
-                    (True, None, False, 1),
-                    (True, 1, False, 1),
-                    (True, 2, False, 2),
-                    (True, None, True, attn_tp),
+                for ep, requested, enabled, is_maca, expected_size in (
+                    (False, None, False, False, 4),
+                    (True, None, False, False, 1),
+                    (True, 1, False, False, 1),
+                    (True, 2, False, False, 2),
+                    (True, None, True, False, attn_tp),
+                    (True, None, False, True, attn_tp),
+                    (True, 1, False, True, 1),
                 ):
                     with parallel_scope(
                         shared_experts_tp_size=requested,
@@ -228,7 +237,7 @@ class TestKimiMLPParallelGroups(CustomTestCase):
                         shared_experts_tp_group=shared,
                         attn_tp_group=attn,
                     ):
-                        owner, module = build_shared_experts(ep_a2a=ep)
+                        owner, module = build_shared_experts(ep_a2a=ep, is_maca=is_maca)
                         comm = ep and expected_size > 1
                         self.assertEqual(owner._shared_experts_tp_comm, comm)
                         self.assertEqual(

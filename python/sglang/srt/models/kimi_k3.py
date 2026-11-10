@@ -99,6 +99,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
@@ -378,6 +379,70 @@ def _dense_mlp_parallel_group() -> str:
     )
 
 
+def _use_attn_tp_sharded_latent_proj(quant_config) -> bool:
+    return (
+        _use_maca_expert_attn_tp()
+        and envs.SGLANG_K3_ATTN_TP_SHARDED_LATENT_PROJ.get()
+        and get_parallel().attn_tp_size > 1
+        and quant_config is None
+    )
+
+
+class _AttnTpShardedLatentProj(RowParallelLinear):
+    """Column-sharded latent weights applied to attention-TP token shards.
+
+    Port of dd94cb0882's latent projection: gather token rows, compute each
+    rank's input-column partial, then reduce-scatter back to the local rows.
+    Keeping RowParallelLinear's parameter names and loaders lets the ordinary
+    K3 checkpoint loader slice full weights without a separate remapping path.
+    """
+
+    def __init__(
+        self,
+        input_size: int,
+        output_size: int,
+        *,
+        bias: bool = False,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+        params_dtype: Optional[torch.dtype] = None,
+    ):
+        if bias or quant_config is not None:
+            raise ValueError(
+                "Attention-TP latent projections require unquantized, bias-free weights."
+            )
+        super().__init__(
+            input_size,
+            output_size,
+            bias=False,
+            input_is_parallel=True,
+            reduce_results=False,
+            params_dtype=params_dtype,
+            prefix=prefix,
+            parallel_group="attn_tp",
+        )
+        self.attn_tp_rank, self.attn_tp_size = resolve_linear_parallel_group("attn_tp")
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, None]:
+        if self.attn_tp_size == 1:
+            return self.quant_method.apply(self, x), None
+        group = self.tp_group
+        with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
+            gathered = x.new_empty((x.shape[0] * self.attn_tp_size, self.input_size))
+        group.all_gather_into_tensor(gathered, x.contiguous())
+        local_input = gathered.narrow(
+            1,
+            self.attn_tp_rank * self.input_size_per_partition,
+            self.input_size_per_partition,
+        ).contiguous()
+        # This projection owns its collectives. Bypass RowParallelLinear's
+        # sequence-parallel and all-reduce hooks so rows are reduced once.
+        partial = self.quant_method.apply(self, local_input)
+        output = x.new_empty((x.shape[0], self.output_size))
+        group.reduce_scatter_tensor(output, partial.contiguous())
+        return output, None
+
+
 class KimiK3MLP(nn.Module):
     """K3 MLP; SiLU or SiTU activation."""
 
@@ -537,11 +602,15 @@ def _uses_ep_a2a() -> bool:
     )
 
 
+def _use_maca_expert_attn_tp() -> bool:
+    backend = get_moe_a2a_backend()
+    return get_platform().is_maca and (backend.is_deepep() or backend.is_megamoe())
+
+
 def _shared_experts_tp_size() -> Optional[int]:
     parallel = get_parallel()
-    if (
-        parallel.shared_experts_tp_size is None
-        and parallel.enable_shared_experts_attn_tp
+    if parallel.shared_experts_tp_size is None and (
+        parallel.enable_shared_experts_attn_tp or _use_maca_expert_attn_tp()
     ):
         return parallel.attn_tp_size
     return parallel.shared_experts_tp_size
@@ -619,7 +688,10 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         # Routed experts (operate in moe_hidden_size space)
         # gate_up_interleaved=False: K3 loads per-expert w1/w3 into non-interleaved layout
         self.experts = get_moe_impl_class(moe_quant_config)(
-            num_experts=getattr(config, "n_routed_experts", config.num_experts),
+            num_experts=(
+                getattr(config, "n_routed_experts", config.num_experts)
+                + get_exec().moe.ep_num_redundant_experts
+            ),
             top_k=config.num_experts_per_token,
             hidden_size=self.moe_hidden_size,
             intermediate_size=config.moe_intermediate_size,
@@ -783,7 +855,12 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 )
                 else None
             )
-            self.routed_expert_down_proj = ReplicatedLinear(
+            latent_projection = (
+                _AttnTpShardedLatentProj
+                if _use_attn_tp_sharded_latent_proj(latent_quant_config)
+                else ReplicatedLinear
+            )
+            self.routed_expert_down_proj = latent_projection(
                 hidden_size,
                 self.moe_hidden_size,
                 bias=False,
@@ -795,7 +872,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 if config.latent_moe_use_norm
                 else None
             )
-            self.routed_expert_up_proj = ReplicatedLinear(
+            self.routed_expert_up_proj = latent_projection(
                 self.moe_hidden_size,
                 hidden_size,
                 bias=False,
@@ -843,6 +920,9 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         quantized or mixed-dtype checkpoints keep the unfused path.
         """
         if not self.use_latent_moe:
+            return
+        if isinstance(self.routed_expert_down_proj, _AttnTpShardedLatentProj):
+            # Fused fronts require a replicated latent projection's full rows.
             return
         # These merged layouts feed CUDA and ROCm fused front kernels. Keeping the
         # regular parameters on other devices avoids a large transient copy
@@ -2685,6 +2765,11 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             reduce_results=False,
             alt_stream=alt_stream,
         )
+        # Unquantized q_b_proj consumes a Tensor, not the fused INT8 tuple.
+        if self.q_lora_rank is not None and isinstance(
+            self.q_b_proj.quant_method, UnquantizedLinearMethod
+        ):
+            self.q_a_layernorm.fused_quant = False
         if split_gguf_kv_b:
             del self.fused_qkv_a_proj_with_mqa
             del self.kv_b_proj
