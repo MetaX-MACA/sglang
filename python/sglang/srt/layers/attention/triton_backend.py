@@ -294,6 +294,12 @@ class TritonAttnBackend(AttentionBackend):
             and self.page_size == 1
             and not self.runner_ids.is_translating
         )
+        self.mla_kv_pool = getattr(
+            self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool
+        )
+        self.mla_kv_cache_store_int8 = self.use_mla and getattr(
+            self.mla_kv_pool, "mla_kv_cache_store_int8", False
+        )
         self.dcp_size = attention_dcp_size(
             backend="triton",
             model_config=model_runner.model_config,
@@ -1811,6 +1817,29 @@ class TritonAttnBackend(AttentionBackend):
         )
         return True
 
+    def _get_kv_buffers(
+        self,
+        layer: RadixAttention,
+        kv_indices: torch.Tensor,
+        kv_indptr: Optional[torch.Tensor] = None,
+    ):
+        k_buffer = self.kv_layers.read(layer.layer_id).key()
+        if not self.mla_kv_cache_store_int8:
+            return k_buffer, self.kv_layers.read(layer.layer_id).value()
+
+        from sglang.kernels.ops.kvcache.kimi_k3_int8 import (
+            dequantize_k_cache_paged_int8_to_workspace,
+        )
+
+        kv_buffer = self.mla_kv_pool.get_mla_int8_dequant_workspace()
+        dequantize_k_cache_paged_int8_to_workspace(
+            k_buffer,
+            kv_indices,
+            kv_buffer,
+            kv_indptr[-1:] if kv_indptr is not None else None,
+        )
+        return kv_buffer, kv_buffer[..., : layer.v_head_dim]
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2029,6 +2058,7 @@ class TritonAttnBackend(AttentionBackend):
             verify_fwd = None
         if (
             verify_fwd is not None
+            and not self.mla_kv_cache_store_int8
             and score_mod is None
             and forward_batch.forward_mode.is_target_verify()
             and verify_fwd(
@@ -2060,14 +2090,15 @@ class TritonAttnBackend(AttentionBackend):
         ):
             return o
 
+        k_buffer, v_buffer = self._get_kv_buffers(layer, kv_indices, kv_indptr)
         self._forward_extend_kernel(
             layer,
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             k.contiguous() if self.dllm_attention is None else k,
             v.contiguous() if self.dllm_attention is None else v,
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-            self.kv_layers.read(layer.layer_id).key(),
-            self.kv_layers.read(layer.layer_id).value(),
+            k_buffer,
+            v_buffer,
             self.forward_metadata.qo_indptr,
             kv_indptr,
             kv_indices,
@@ -2644,10 +2675,11 @@ class TritonAttnBackend(AttentionBackend):
             o = cp_lse_ag_out_rs_mha(o_for_decode, local_lse, group)
             return o.reshape(-1, layer.tp_q_head_num * layer.v_head_dim).to(q.dtype)
 
+        k_buffer, v_buffer = self._get_kv_buffers(layer, kv_indices, kv_indptr)
         self.decode_attention_fwd(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
-            self.kv_layers.read(layer.layer_id).key(),
-            self.kv_layers.read(layer.layer_id).value(),
+            k_buffer,
+            v_buffer,
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
             kv_indptr,
             kv_indices,

@@ -95,6 +95,11 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
             torch.float8_e4m3fn,
             torch.float8_e5m2,
         }
+        self.is_int8_kvcache = self.mla_kv_cache_store_int8
+        if self.is_int8_kvcache:
+            if self.page_size != PAGE_SIZE or self.q_data_type != torch.bfloat16:
+                raise ValueError("FlashMLA INT8 requires BF16 Q and page_size=64")
+            self.kv_cache_dim = 656
 
         self.num_draft_tokens = get_spec().speculative_num_draft_tokens
 
@@ -134,6 +139,8 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         in_capture: bool = False,
     ):
         forward_mode = forward_batch.forward_mode
+        if self.is_int8_kvcache and not forward_mode.is_decode_or_idle():
+            raise ValueError("FlashMLA INT8 requires FlashInfer for prefill and verify")
         if (
             forward_mode.is_decode_or_idle()
             or forward_mode.is_target_verify()
@@ -167,6 +174,8 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         return buf[:bs, :max_seqlen_pad]
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        if self.is_int8_kvcache and not forward_batch.forward_mode.is_decode_or_idle():
+            raise ValueError("FlashMLA INT8 requires FlashInfer for prefill and verify")
         bs = forward_batch.batch_size
         # Host max only sizes the block table: CPU mirror when published,
         # else the static bound (kernel reads are capped by seq_lens_k).
@@ -201,6 +210,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 self.num_q_heads,
                 1,
                 is_fp8_kvcache=self.is_fp8_kvcache,
+                **({"is_int8_kvcache": True} if self.is_int8_kvcache else {}),
             )
             self.forward_metadata = FlashMLADecodeMetadata(
                 mla_metadata,
@@ -398,7 +408,26 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 q_head_mult * self.num_q_heads,
                 1,
                 is_fp8_kvcache=self.is_fp8_kvcache,
+                **({"is_int8_kvcache": True} if self.is_int8_kvcache else {}),
             )
+
+            from sglang.kernels.ops.attention.flash_mla_interface import (
+                FlashMLASchedMeta,
+            )
+
+            seq_lens_k = None
+            if not self.is_int8_kvcache and forward_mode.is_draft_extend_v2():
+                seq_lens_k = self.cuda_graph_draft_extend_seq_lens_k[:bs]
+                seq_lens_k.copy_(seq_lens)
+
+            if self.is_int8_kvcache or isinstance(mla_metadata, FlashMLASchedMeta):
+                self.forward_metadata = FlashMLADecodeMetadata(
+                    mla_metadata,
+                    num_splits,
+                    self.cuda_graph_kv_indices[:bs, :max_seqlen_pad],
+                    seq_lens_k,
+                )
+                return
 
             actual_num_sm_parts = mla_metadata.shape[0]
             assert actual_num_sm_parts <= self.cuda_graph_mla_metadata.shape[0], (
@@ -426,12 +455,6 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
             self.cuda_graph_mla_metadata[:actual_num_sm_parts].copy_(mla_metadata)
             self.cuda_graph_num_splits[: bs + 1].copy_(num_splits)
 
-            seq_lens_k = None
-            if forward_mode.is_draft_extend_v2():
-                # The graph kernel binds this static buffer; refresh per replay.
-                self.cuda_graph_draft_extend_seq_lens_k[:bs].copy_(seq_lens)
-                seq_lens_k = self.cuda_graph_draft_extend_seq_lens_k[:bs]
-
             self.forward_metadata = FlashMLADecodeMetadata(
                 self.cuda_graph_mla_metadata_view,
                 self.cuda_graph_num_splits_view,
@@ -441,6 +464,17 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
 
     def get_cuda_graph_seq_len_fill_value(self):
         return 1
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        from sglang.kernels.ops.attention.flash_mla_interface import (
+            FlashMLASchedMeta,
+        )
+
+        metadata = self.forward_metadata.flashmla_metadata
+        if self.is_int8_kvcache or isinstance(metadata, FlashMLASchedMeta):
+            # A warm-up call fills the schedule tensors. Capture must record
+            # their creation so replay recomputes them for the new lengths.
+            self.forward_metadata.flashmla_metadata = type(metadata)()
 
     def forward_decode(
         self,
@@ -465,6 +499,24 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         k_cache = self.kv_layers.read(layer.layer_id).key()
 
         reshape_q = q.view(bs, -1, layer.tp_q_head_num, layer.head_dim)
+        if self.is_int8_kvcache:
+            if reshape_q.dtype != torch.bfloat16 or reshape_q.shape[1] != 1:
+                raise ValueError("FlashMLA INT8 decode requires single-token BF16 Q")
+            o, _ = flash_mla_with_kvcache(
+                q=reshape_q,
+                k_cache=k_cache.view(-1, PAGE_SIZE, 1, 656),
+                block_table=self.forward_metadata.block_kv_indices[:bs],
+                cache_seqlens=forward_batch.seq_lens.to(torch.int32),
+                head_dim_v=self.kv_lora_rank,
+                tile_scheduler_metadata=self.forward_metadata.flashmla_metadata,
+                num_splits=self.forward_metadata.num_splits,
+                softmax_scale=layer.scaling,
+                causal=True,
+                is_int8_kvcache=True,
+            )
+            if o.dtype != torch.bfloat16:
+                raise RuntimeError("FlashMLA dense INT8 kernel must return BF16 output")
+            return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         if self.is_fp8_kvcache:
             assert self.dcp_world_size == 1, (
                 "FlashMLA does not support DCP for FP8 kv cache"
@@ -531,6 +583,8 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         forward_batch: ForwardBatch,
         save_kv_cache: bool = True,
     ):
+        if self.is_int8_kvcache:
+            raise ValueError("FlashMLA INT8 requires FlashInfer for prefill and verify")
         if forward_batch.forward_mode == ForwardMode.EXTEND:
             return super().forward_extend(q, k, v, layer, forward_batch, save_kv_cache)
         else:
