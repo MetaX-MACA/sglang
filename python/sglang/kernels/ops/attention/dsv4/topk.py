@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
@@ -336,11 +336,32 @@ def topk_transform_sparse(
     valid_lens: torch.Tensor,
     blocks: torch.Tensor,
     out_indices: torch.Tensor,
+    inputs: Any = None,
 ) -> None:
     """Top-``k`` (``k = out_indices.shape[1]``) of each row of the bf16 sparse
     ``logits`` within its first ``valid_lens[b]`` columns, ``-1`` padded, unordered;
     column ``j`` is written as ``blocks[b, j // 8] * 8 + j % 8``: pool slots for the
     published blocks as pool slots / 8, compressed positions for logical ids."""
+
+    if logits.dtype == torch.float32:
+        metadata = getattr(inputs, "paged_metadata", None)
+        if metadata is None:
+            topk_transform_paged(
+                logits, valid_lens, blocks, out_indices, CANDIDATE_BLOCK_SIZE
+            )
+            return
+        seq_lens = metadata.compressed_seq_lens.reshape(-1)
+        topk_transform_paged_v2(
+            logits,
+            seq_lens,
+            metadata.page_table,
+            inputs.out_page_indices,
+            metadata.compressed_page_size,
+            metadata.topk_metadata,
+            inputs.out_raw_indices,
+        )
+        return
+    assert logits.dtype == torch.bfloat16, f"sparse logits are {logits.dtype}"
     topk_transform_bf16_small(
-        logits, valid_lens, blocks, out_indices, CANDIDATE_BLOCK_SIZE
+        logits.to(torch.bfloat16), valid_lens, blocks, out_indices, CANDIDATE_BLOCK_SIZE
     )

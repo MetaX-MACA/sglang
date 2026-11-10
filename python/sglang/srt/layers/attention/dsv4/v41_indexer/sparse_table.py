@@ -165,6 +165,7 @@ class SparseTableBackend:
                 ),
             ),
             out_positions=inputs.out_raw_indices[: data.num_rows],
+            inputs=inputs,
         )
         data.write_page_indices(inputs)
 
@@ -292,7 +293,6 @@ class SparseTableBackend:
             blocks=blocks,
             schedule=schedule,
             phys_blocks=torch.cat(phys_block_chunks),
-            valid_lens=torch.cat(valid_len_chunks),
             ready=ready,
         )
 
@@ -304,17 +304,21 @@ class SparseTableBackend:
         assert published is not None
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         torch.cuda.current_stream().wait_event(published.ready)
-        q_fp4, q_sf = data.query_rows()
+        if data.kind.is_fp4:
+            q, q_sf = data.query_rows()
+        else:
+            q, q_sf = data.query_rows(), None
         logits = sparse_logits(
-            q_fp4,
+            q,
             q_sf,
             data.k_cache,
-            data.weights.to(torch.bfloat16),
+            data.weights,
             published.schedule,
             published.blocks.shape[1],
+            published.valid_lens,
         )
         topk_transform_sparse(
-            logits, published.valid_lens, published.phys_blocks, inputs.out_page_indices
+            logits, published.valid_lens, published.phys_blocks, inputs.out_page_indices, inputs
         )
 
     def _get_request_ids(self, inputs: DecodeInputs, rows: int, device: torch.device):
@@ -445,16 +449,22 @@ def select_prefill_table(
     data: DeepGEMMPrefillData,
     k_cache: torch.Tensor,
     out_positions: torch.Tensor,
+    inputs: PrefillInputs,
 ) -> None:
     rows, heads = data.num_rows, data.num_heads
-    q_fp4, q_sf = data.query_rows()
+    if data.kind.is_fp4:
+        q_fp4, q_sf = data.query_rows()
+        q, q_sf = q_fp4.view(rows, 1, heads, 64), q_sf.view(rows, 1, heads)
+    else:
+        q, q_sf = data.query_rows().view(rows, 1, heads, -1), None
     logits = sparse_logits(
-        q_fp4.view(rows, 1, heads, 64),
-        q_sf.view(rows, 1, heads),
+        q,
+        q_sf,
         k_cache,
-        data.weights.to(torch.bfloat16),
+        data.weights,
         table.schedule,
         table.blocks.shape[1],
+        table.valid_lens,
     )
     # request-relative compressed positions, -1 padded
-    topk_transform_sparse(logits, table.valid_lens, table.blocks, out_positions)
+    topk_transform_sparse(logits, table.valid_lens, table.blocks, out_positions, inputs)
