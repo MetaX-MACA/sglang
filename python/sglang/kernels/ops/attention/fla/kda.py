@@ -662,20 +662,23 @@ def precompile_k3_recompute_w_u_kernel(
     *, num_heads: int, dtype: torch.dtype, device: torch.device
 ) -> bool:
     device = torch.device(device)
-    if (
-        not is_nvidia
-        or device.type != "cuda"
-        or torch.cuda.get_device_capability(device) not in _K3_RECOMPUTE_W_U_CONFIGS
-    ):
+    if device.type != "cuda":
         return False
+    # Run on every CUDA-compatible stack. Where the static config does not
+    # apply (e.g. MACA) this pays the Triton autotune during engine init
+    # instead of stalling the first serving batch.
 
     shape = (1, 1, num_heads, 128)
     k = torch.zeros(shape, dtype=dtype, device=device)
     v = torch.zeros_like(k)
-    beta = torch.zeros((1, 1, num_heads), dtype=dtype, device=device)
+    # Extend pre-activates beta and keeps it fp32 (see KimiK3DeltaAttention.forward),
+    # so the dtype here must match or the compiled variant is never hit.
+    beta = torch.zeros((1, 1, num_heads), dtype=torch.float32, device=device)
     A = torch.zeros((1, 1, num_heads, 64), dtype=dtype, device=device)
     gk = torch.zeros(shape, dtype=torch.float32, device=device)
-    cu_seqlens = torch.tensor([0, 1], dtype=torch.int64, device=device)
+    # Serving builds query_start_loc as int32 (see hybrid_linear_attn_backend),
+    # and Triton keys on tensor dtypes; an int64 dummy would never be hit.
+    cu_seqlens = torch.tensor([0, 1], dtype=torch.int32, device=device)
     recompute_w_u_fwd(k, v, beta, A, gk=gk, cu_seqlens=cu_seqlens)
     return True
 
