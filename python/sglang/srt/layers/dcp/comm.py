@@ -283,8 +283,12 @@ def all_gather_kv_cache_for_mla_extend(
     k_nope,
     k_pe,
 ):
-    # On hip, skip the all-gather when there is no cached prefix to avoid crash
-    if not _is_hip or dcp_extend_prefix_lens_sum > 0:
+    mla_pool = getattr(token_to_kv_pool, "full_kv_pool", token_to_kv_pool)
+    # All ranks must enter when any prefix exists, including empty local shards.
+    # HIP and INT8 MLA cannot issue a zero-count prefix collective.
+    if dcp_extend_prefix_lens_sum > 0 or (
+        not _is_hip and not getattr(mla_pool, "mla_kv_cache_store_int8", False)
+    ):
         cache_k_nope, cache_k_rope = token_to_kv_pool.get_mla_kv_buffer(
             attn_mqa,
             dcp_local_prefix_kv_indices,
@@ -299,17 +303,20 @@ def all_gather_kv_cache_for_mla_extend(
         )
         dcp_kv_buffer[:dcp_extend_prefix_lens_sum] = gathered_kv
 
-    # copy local kv cache into forward_batch.attn_dcp_metadata.dcp_kv_buffer
+    # Model-side KV projections may include DP/TP padding, while the DCP
+    # buffer describes only real prefix and extend tokens. Copy its valid
+    # extend extent; attention trims the padded query rows separately.
+    num_extend_tokens = dcp_kv_buffer.shape[0] - dcp_extend_prefix_lens_sum
     dcp_kv_buffer[
         dcp_extend_prefix_lens_sum:,
         ...,
         :kv_lora_rank,
-    ] = k_nope
+    ] = k_nope[:num_extend_tokens]
     dcp_kv_buffer[
         dcp_extend_prefix_lens_sum:,
         ...,
         kv_lora_rank:,
-    ] = k_pe
+    ] = k_pe[:num_extend_tokens]
 
 
 # all gather kv cache and re-org to query orders

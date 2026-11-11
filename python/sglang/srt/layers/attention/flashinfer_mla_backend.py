@@ -227,6 +227,8 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         skip_prefill: bool = False,
         kv_indptr_buf: Optional[torch.Tensor] = None,
         q_indptr_decode_buf: Optional[torch.Tensor] = None,
+        *,
+        native_int8_kv: bool = False,
     ):
         super().__init__()
 
@@ -242,7 +244,14 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         self.mla_kv_cache_store_int8 = getattr(
             mla_pool, "mla_kv_cache_store_int8", False
         )
+        self.mla_kv_pool = mla_pool
+        self.kv_index_translator = model_runner.kv_index_translator
+        self.page_size = model_runner.page_size
         if self.mla_kv_cache_store_int8:
+            if native_int8_kv:
+                self.enable_chunk_kv = False
+                return
+
             from sglang.srt.runtime_context import attention_backends
 
             if not (
@@ -255,7 +264,6 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                     "prefill paired with FlashMLA decode; "
                     "other INT8 backend combinations are not supported."
                 )
-        self.kv_index_translator = model_runner.kv_index_translator
         self.enable_chunk_kv = (
             not skip_prefill
             and get_disagg().disaggregation_mode != "decode"
@@ -263,7 +271,6 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             and not get_exec().kernel.flashinfer_mla_disable_ragged
             and not self.mla_kv_cache_store_int8
         )
-        self.page_size = model_runner.page_size
 
         # Allocate buffers
         # different from flashinfer zero_init_global_workspace_buffer
@@ -788,7 +795,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                     qall[:, :, layer.v_head_dim :],
                 )
             o = q.new_empty(q.shape)
-            if self.mla_kv_cache_store_int8:
+            if self.mla_kv_cache_store_int8 and k_buf.dtype != torch.bfloat16:
                 from sglang.kernels.ops.kvcache.kimi_k3_int8 import (
                     dequantize_k_cache_paged_int8,
                 )
@@ -1170,7 +1177,11 @@ class FlashInferMLAIndicesUpdaterPrefill:
             )
 
         self.attn_backend.extend_bf16_kv_indices = kv_indices
-        if self.attn_backend.mla_kv_cache_store_int8 and not use_ragged:
+        if (
+            self.attn_backend.mla_kv_cache_store_int8
+            and not use_ragged
+            and attn_dcp_metadata is None
+        ):
             kv_indices = self.attn_backend._prepare_int8_prefill_indices(
                 wrapper_paged, kv_indices, kv_indptr
             )
