@@ -13,7 +13,7 @@ from sglang.kernels.ops.diffusion.common.platform import (
     lazy_fallback,
     select_impl,
 )
-from sglang.srt.utils import is_gfx1250_supported
+from sglang.srt.utils import is_gfx1250_supported, is_maca
 
 
 @triton.jit
@@ -43,7 +43,8 @@ def try_fused_scaled_residual_add_exact(
 ) -> torch.Tensor | None:
     """Fuse ``residual + x * scale`` without changing eager FP32 rounding."""
     if (
-        not is_cuda()
+        is_maca()
+        or not is_cuda()
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
         or residual.dtype != torch.float32

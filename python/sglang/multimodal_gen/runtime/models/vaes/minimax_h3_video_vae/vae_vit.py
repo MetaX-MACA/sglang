@@ -33,9 +33,9 @@ def _cuda_autocast_disabled(tensor: torch.Tensor):
 def _fused_blocks_available(blocks, hidden_states) -> bool:
     if not _env_flag("MINIMAX_H3_VAE_DECODER_FUSED_NORM", "1"):
         return False
-    # The fused Triton norms decode to all-NaN on ROCm (MI300), where
-    # tensor.is_cuda is also true; keep ROCm on the unfused fp32-norm path.
-    if not current_platform.is_cuda():
+    # CUDA-compatible does not mean NVIDIA: ROCm produces NaNs and MACA
+    # rejects the fused norm binary. Keep both on the existing fp32-norm path.
+    if not current_platform.is_cuda() or current_platform.is_maca():
         return False
     if (
         not hidden_states.is_cuda
