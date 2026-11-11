@@ -126,7 +126,8 @@ def make_full_topk_indexer(
         token_to_kv_pool=token_to_kv_pool,
         req_to_token=req_to_token,
         use_deep_gemm_prefill=_use_deep_gemm_prefill() or _use_sm90_prefill_scores(),
-        use_deep_gemm_decode=is_sm100_or_newer(),
+        use_deep_gemm_decode=is_sm100_or_newer()
+        or (is_maca() and envs.SGLANG_DSV41_FORCE_DEEPGEMM_INDEXER.get()),
         use_prefill_lite_topk=use_prefill_lite_topk,
     )
 
@@ -170,10 +171,16 @@ def make_candidate_indexer(
         DEEPGEMM_PAGED_SPARSE_MQA_LOGITS,
     )
 
-    if is_maca() and (
-        dsv4_index_cache_kind().is_int8 or not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS
-    ):
-        return dense_blocks, dense_blocks
+    if is_maca():
+        from sglang.kernels.ops.attention.dsv4.index_logits import maca_fp4_mqa_backend
+
+        # The sparse FP4 API has no software backend on pre-xcore1600 devices.
+        if (
+            not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS
+            or dsv4_index_cache_kind().is_int8
+            or maca_fp4_mqa_backend() == "triton"
+        ):
+            return dense_blocks, dense_blocks
     if not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
         raise RuntimeError(
             "the candidate indexer needs DeepGEMM's paged sparse MQA logits "

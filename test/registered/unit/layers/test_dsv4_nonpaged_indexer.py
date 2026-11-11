@@ -1241,6 +1241,142 @@ class TestGroupedVerifyRows(CustomTestCase):
         self.assertTrue(torch.equal(table, per_request_table[1:]))
 
 
+class TestMacaPagedFP4Verify(CustomTestCase):
+    def test_long_verify_preserves_query_order_lengths_and_pages(self):
+        """MACA DeepGEMM rejects next_n > 2; adapting it must keep each row's KV."""
+        from sglang.kernels.ops.attention.dsv4 import index_logits
+
+        def vendor(q, cache, weights, lens, table, plan, width, **kwargs):
+            if not native_fp4:
+                if kwargs.get("backend") != "triton":
+                    raise NotImplementedError("device has no native FP4 conversion")
+                # The software backend consumes the schedule; stale grouped
+                # metadata must not survive flattening a long verify group.
+                torch.testing.assert_close(plan, lens)
+            batch, steps, heads, dim = q[0].shape
+            if steps > 2:
+                raise ValueError(f"supports next_n <= 2, got {steps}")
+            self.assertTrue(table.is_contiguous())
+            self.assertTrue(q[0].is_contiguous())
+            self.assertTrue(q[1].is_contiguous())
+            self.assertTrue(lens.is_contiguous())
+            self.assertEqual(tuple(lens.shape), (batch, steps))
+            self.assertEqual(tuple(table.shape), (batch, 2))
+            values = q[0].float().reshape(batch * steps, heads, dim).sum((1, 2))
+            values += q[1].float().reshape(batch * steps, heads).sum(1)
+            values += weights.sum(1)
+            columns = torch.arange(width)
+            row_tables = table[:, None, :].expand(-1, steps, -1).reshape(-1, 2)
+            pages = row_tables[:, columns // 4].long()
+            keys = cache[pages, columns % 4, 0, 0].float()
+            scores = values[:, None] * keys
+            return scores.masked_fill(columns >= lens.reshape(-1, 1), -torch.inf)
+
+        cache = torch.arange(6 * 4 * 68, dtype=torch.int32).remainder(127)
+        cache = cache.to(torch.uint8).view(6, 4, 1, 68)
+        table = torch.tensor([[2, 0], [5, 3]], dtype=torch.int32)
+        # Reproduce the strided per-request page-table view from DSPARK metadata.
+        table_storage = torch.zeros(2, 4, dtype=torch.int32)
+        table_storage[:, ::2] = table
+        table_view = table_storage[:, ::2]
+        vendor_module = SimpleNamespace(
+            fp8_fp4_paged_mqa_logits=vendor,
+            get_num_sms=lambda: 1,
+            get_paged_mqa_logits_metadata=lambda lens, *_: lens.clone(),
+        )
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "deep_gemm": vendor_module,
+                    "deep_gemm._common": SimpleNamespace(
+                        support_cvt_fp4=lambda: native_fp4
+                    ),
+                },
+            ),
+            patch.object(index_logits, "is_maca", return_value=True),
+        ):
+            for native_fp4, steps in product((True, False), (1, 2, 3, 6)):
+                with self.subTest(native_fp4=native_fp4, next_n=steps):
+                    q = torch.arange(2 * steps * 2 * 64).remainder(16)
+                    q = q.to(torch.uint8).view(2, steps, 2, 64)
+                    sf = torch.arange(2 * steps * 2, dtype=torch.int32).view(
+                        2, steps, 2
+                    )
+                    weights = torch.arange(2 * steps * 2).float().view(-1, 2)
+                    lens = (torch.arange(2 * steps) % 8).view(2, steps).int()
+                    plan = lens.clone()
+                    actual = index_logits.deep_gemm_fp4_paged_mqa_logits(
+                        (q, sf), cache, weights, lens, table_view, plan, 8
+                    )
+                    # A single-token call per request/step is valid on the old
+                    # API and defines the request-major ordering of the result.
+                    reference = torch.cat(
+                        [
+                            vendor(
+                                (
+                                    q[b : b + 1, t : t + 1].contiguous(),
+                                    sf[b : b + 1, t : t + 1].contiguous(),
+                                ),
+                                cache,
+                                weights[b * steps + t : b * steps + t + 1],
+                                lens[b : b + 1, t : t + 1].contiguous(),
+                                table[b : b + 1],
+                                lens[b : b + 1, t : t + 1].contiguous(),
+                                8,
+                                backend="maca_c" if native_fp4 else "triton",
+                            )
+                            for b in range(2)
+                            for t in range(steps)
+                        ]
+                    )
+                    torch.testing.assert_close(actual, reference)
+
+    def test_prefill_without_native_fp4_conversion(self):
+        """MXC500 must score packed FP4 prefill via the software backend."""
+        from sglang.kernels.ops.attention.dsv4 import index_logits
+
+        expected = torch.arange(128).float().view(2, 64)
+
+        def vendor(*args, backend="maca_c", **kwargs):
+            if backend != "triton":
+                raise NotImplementedError("device has no native FP4 conversion")
+            return expected
+
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "deep_gemm": SimpleNamespace(fp8_fp4_mqa_logits=vendor),
+                    "deep_gemm._common": SimpleNamespace(support_cvt_fp4=lambda: False),
+                },
+            ),
+            patch.object(index_logits, "is_maca", return_value=True),
+            patch.object(
+                index_logits, "index_weights_dtype", return_value=torch.float32
+            ),
+        ):
+            tiles = list(
+                index_logits.flat_index_logits_tiles(
+                    q=(
+                        torch.zeros(2, 2, 64, dtype=torch.uint8),
+                        torch.zeros(2, 2, dtype=torch.int32),
+                    ),
+                    kv=(
+                        torch.zeros(8, 64, dtype=torch.uint8),
+                        torch.zeros(8, dtype=torch.int32),
+                    ),
+                    weights=torch.ones(2, 2),
+                    starts=torch.zeros(2, dtype=torch.int32),
+                    lengths=torch.tensor([4, 8], dtype=torch.int32),
+                    context_lengths=[8],
+                    budget_bytes=1 << 20,
+                )
+            )
+        self.assertEqual(len(tiles), 1)
+        torch.testing.assert_close(tiles[0][1], expected)
+
+
 class TestCandidateIndexerGating(CustomTestCase):
     def test_candidate_indexer_gating(self):
         from sglang.srt.layers.attention.dsv4 import v41_indexer
@@ -1253,7 +1389,10 @@ class TestCandidateIndexerGating(CustomTestCase):
 
         def make(topk_blocks, block_size):
             # The prefill choice reads the real DeepGEMM build and is cached.
-            with patch.object(v41_indexer, "_use_deep_gemm_prefill", lambda: False):
+            with (
+                patch.object(v41_indexer, "_use_deep_gemm_prefill", lambda: False),
+                patch.object(v41_indexer, "is_maca", return_value=False),
+            ):
                 return v41_indexer.make_candidate_indexer(
                     token_to_kv_pool=None,
                     req_to_token=torch.zeros((1, 1), dtype=torch.int32),
@@ -1276,6 +1415,40 @@ class TestCandidateIndexerGating(CustomTestCase):
         with sm100(True), patch(flag, False):
             with self.assertRaises(RuntimeError):
                 make(2048, 8)
+
+    def test_mxc500_sparse_fp4_uses_dense_blocks(self):
+        """An exported sparse API still needs native FP4 conversion on MACA."""
+        from sglang.srt.layers.attention.dsv4 import v41_indexer
+        from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
+            DenseBlocksBackend,
+        )
+
+        with (
+            patch.object(v41_indexer, "_use_deep_gemm_prefill", return_value=True),
+            patch.object(v41_indexer, "is_sm100", return_value=False),
+            patch.object(v41_indexer, "is_maca", return_value=True),
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(attn_cp_size=1),
+            ),
+            patch(
+                "sglang.srt.layers.deep_gemm_wrapper.configurer.DEEPGEMM_PAGED_SPARSE_MQA_LOGITS",
+                True,
+            ),
+            patch.dict(
+                sys.modules,
+                {"deep_gemm._common": SimpleNamespace(support_cvt_fp4=lambda: False)},
+            ),
+        ):
+            prefill, decode = v41_indexer.make_candidate_indexer(
+                token_to_kv_pool=None,
+                req_to_token=torch.zeros((1, 1), dtype=torch.int32),
+                page_size=256,
+                candidate_topk_blocks=2048,
+                candidate_block_size=8,
+            )
+        self.assertIsInstance(prefill, DenseBlocksBackend)
+        self.assertIs(prefill, decode)
 
 
 if __name__ == "__main__":

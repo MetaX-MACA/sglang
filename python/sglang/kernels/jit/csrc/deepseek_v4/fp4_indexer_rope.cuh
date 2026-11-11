@@ -135,7 +135,7 @@ SGL_DEVICE IndexPacked index_rope_quant_pack(fp32x2_t head, fp32x2_t tail, fp32x
     // `inv_scale_ue8m0` instead of the reference's division: the scale is a
     // power of two, so both are exact except at the unreachable exponent 254.
     const auto inv_scale = deepseek_v4::fp8::inv_scale_ue8m0(static_cast<int32_t>(out.exponent[half]));
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(__MACACC__)
     const auto code = __nv_cvt_float2_to_fp4x2(
         fp32x2_t{data[half * 2] * inv_scale, data[half * 2 + 1] * inv_scale}, __NV_E2M1, cudaRoundNearest);
 #else
@@ -153,7 +153,7 @@ SGL_DEVICE IndexPacked index_rope_quant_pack(fp32x2_t head, fp32x2_t tail, fp32x
 /// the warp. Every lane must reach it: the shuffles are warp-wide.
 SGL_DEVICE uint32_t index_scale_word(const uint32_t (&exponent)[2]) {
   using namespace device;
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(__MACACC__)
   const auto exp_1 = __shfl_sync(warp::kFullMask, exponent[0], kWarpThreads / 2);
   const auto exp_3 = __shfl_sync(warp::kFullMask, exponent[1], kWarpThreads / 2);
 #else
@@ -295,7 +295,7 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
   }
 }
 
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(__MACACC__)
 /// Threads per CTA of `index_q_block_kernel`: 64 (token, head) rows.
 constexpr uint32_t kIndexQBlockThreads = 256;
 
@@ -434,7 +434,7 @@ __global__ __launch_bounds__(kIndexQBlockThreads) void index_q_block_kernel(cons
     }
   }
 }
-#endif  // USE_ROCM
+#endif  // !USE_ROCM && !__MACACC__
 
 /// \brief Host side of `index_k_kernel`.
 template <int64_t kHeadDim, int64_t kRopeDim, uint32_t kPageSize, uint32_t kRatio, bool kUsePDL>
@@ -503,7 +503,7 @@ struct IndexQKernel {
 
   template <typename PosT, bool kWeights>
   static constexpr auto kernel = index_q_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights>;
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(__MACACC__)
   template <typename PosT, bool kWeights>
   static constexpr auto block_kernel = index_q_block_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights>;
   /// (token, head) rows from which SM100-family GPUs take `index_q_block_kernel`:
@@ -593,7 +593,7 @@ struct IndexQKernel {
         .heads = static_cast<uint32_t>(H.unwrap()),
     };
     const auto i32 = pos_dtype.is_type<int32_t>();
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(__MACACC__)
     if (num_rows >= kBlockKernelMinRows && runtime::get_cc_major(device_.unwrap().device_id) == 10) {
       // The block kernel moves input and freqs_cis rows in 32-byte vectors and payload
       // rows in 16-byte vectors; a misaligned view fails here instead of faulting.

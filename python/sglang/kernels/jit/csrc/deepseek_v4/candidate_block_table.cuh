@@ -35,9 +35,16 @@ struct CandidateBlockTableConfig {
   static constexpr uint32_t kMaxSeqLen = kWords * 32 * kBlockSize;  // blocks
   static constexpr uint32_t kMaxTopK = 2048;
   static constexpr uint32_t kWordsPerThread = kMaxSeqLen / 32 / kBlockSize;
+  // The 2M-token bitmap needs eight words per thread. Split its transfers on
+  // devices limited to 16-byte vectors, retaining each thread's contiguous words.
+  static constexpr uint32_t kWordsPerVec = kWordsPerThread * sizeof(uint32_t) <= device::kMaxVecBytes
+                                               ? kWordsPerThread
+                                               : device::kMaxVecBytes / sizeof(uint32_t);
+  static constexpr uint32_t kVecsPerThread = kWordsPerThread / kWordsPerVec;
   static_assert((kWords == 4 || kWords == 8) && kNumWarps == device::kWarpThreads);
+  static_assert(kWordsPerThread % kWordsPerVec == 0);
   static constexpr int32_t kPad = std::numeric_limits<int32_t>::max();
-  using word_vec_t = device::AlignedVector<uint32_t, kWordsPerThread>;
+  using word_vec_t = device::AlignedVector<uint32_t, kWordsPerVec>;
   struct WriteItem {
     uint32_t start;  // rank of the word's first bit | word index << 16
     uint32_t bits;
@@ -106,9 +113,12 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
   }
 
   // 1. the selected blocks as a bitmap
-  typename C::word_vec_t words;
-  words.fill(0u);
-  words.store(smem.bitmap, tx);
+  typename C::word_vec_t words[C::kVecsPerThread];
+#pragma unroll
+  for (uint32_t v = 0; v < C::kVecsPerThread; ++v) {
+    words[v].fill(0u);
+    words[v].store(smem.bitmap, tx * C::kVecsPerThread + v);
+  }
   if (tx == 0) smem.queue_size = 0;
   __syncthreads();
   for (uint32_t t = tx; t < params.topk; t += C::kBlockSize) {
@@ -118,12 +128,15 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
   __syncthreads();
 
   // 2. rank of every word's first bit: block-wide exclusive scan of the popcounts
-  words.load(smem.bitmap, tx);
+#pragma unroll
+  for (uint32_t v = 0; v < C::kVecsPerThread; ++v) {
+    words[v].load(smem.bitmap, tx * C::kVecsPerThread + v);
+  }
   uint32_t count[C::kWordsPerThread];
   uint32_t local = 0;
 #pragma unroll
   for (uint32_t j = 0; j < C::kWordsPerThread; ++j) {
-    count[j] = __popc(words[j]);
+    count[j] = __popc(words[j / C::kWordsPerVec][j % C::kWordsPerVec]);
     local += count[j];
   }
   const auto warp_inc = warp::inclusive_sum(local, lane_id);
@@ -139,11 +152,12 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
 #pragma unroll
   for (uint32_t j = 0; j < C::kWordsPerThread; ++j) {
     const auto word_idx = tx * C::kWordsPerThread + j;
+    const auto bits = words[j / C::kWordsPerVec][j % C::kWordsPerVec];
     if (count[j] == 1) {
-      emit(base, word_idx * 32 + __ffs(words[j]) - 1);
+      emit(base, word_idx * 32 + __ffs(bits) - 1);
     } else if (count[j] >= 2) {
       const auto slot = atomicAdd(&smem.queue_size, 1u);
-      smem.write_queue[slot] = {base | (word_idx << 16), words[j]};
+      smem.write_queue[slot] = {base | (word_idx << 16), bits};
     }
     base += count[j];
   }

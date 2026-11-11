@@ -17,6 +17,7 @@ from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_rows_per_chunk,
 )
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils import is_maca
 from sglang.srt.utils.common import ceil_align
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
@@ -48,6 +49,13 @@ def deep_gemm_paged_varlen() -> bool:
     """Whether paged DeepGEMM logits take the current API: SM100 with bf16 weights
     and logits, query rows as varlen tokens grouped by request ``indices``."""
     return index_weights_dtype() == torch.bfloat16
+
+
+def maca_fp4_mqa_backend() -> str:
+    """The native MACA FP4 scorer requires the xcore1600 conversion builtin."""
+    from deep_gemm._common import support_cvt_fp4
+
+    return "maca_c" if support_cvt_fp4() else "triton"
 
 
 # Width alignment of the flat logits: covers block-wise reads of up to 64 columns, and 128 B of bf16, which
@@ -153,8 +161,12 @@ def flat_index_logits_tiles(
     if weights.dtype == torch.bfloat16:
         logits_args, logits_kwargs = (width,), {}
     else:
-        logits_args = (False, width)
-        logits_kwargs = {"logits_dtype": index_logits_dtype()}
+        logits_args = ()
+        logits_kwargs = {"max_seqlen_k": width, "clean_logits": False}
+        if is_maca():
+            logits_kwargs["backend"] = maca_fp4_mqa_backend()
+        else:
+            logits_kwargs["logits_dtype"] = index_logits_dtype()
     for offset in range(0, rows, rows_per_chunk):
         tile = slice(offset, min(offset + rows_per_chunk, rows))
         tile_starts = starts[tile]
@@ -193,6 +205,27 @@ def deep_gemm_fp4_paged_mqa_logits(
     sl = seq_lens.to(torch.int32)
     if sl.dim() == 1:
         sl = sl.unsqueeze(-1)
+    maca = is_maca()
+    backend = maca_fp4_mqa_backend() if maca else None
+    if maca and q_fp4[0].shape[1] > 2:
+        # MACA DeepGEMM supports next_n <= 2. Flatten long DSPARK verify groups
+        # into independent queries, retaining request-major order and each
+        # token's own causal length.
+        next_n = q_fp4[0].shape[1]
+        q_fp4 = tuple(t.flatten(0, 1).unsqueeze(1) for t in q_fp4)
+        sl = sl.reshape(-1, 1).contiguous()
+        page_table = page_table.repeat_interleave(next_n, dim=0)
+        if backend == "triton":
+            # Unlike maca_c, Triton consumes the schedule. Its query cursors
+            # must refer to the flattened rows, including during graph replay.
+            from deep_gemm import get_num_sms, get_paged_mqa_logits_metadata
+
+            deep_gemm_metadata = get_paged_mqa_logits_metadata(
+                sl, k_cache.shape[1], get_num_sms()
+            )
+    # deep_gemm FP4 paged MQA requires contiguous block_table; DSPARK verify
+    # and some slicing paths hand us non-contiguous views.  (eager path: safe copy)
+    page_table = page_table.contiguous()
     args = (
         q_fp4,
         k_cache,
@@ -202,6 +235,8 @@ def deep_gemm_fp4_paged_mqa_logits(
         deep_gemm_metadata,
         max_seq_len,
     )
+    if maca:
+        return fp8_fp4_paged_mqa_logits(*args, clean_logits=False, backend=backend)
     if indices is not None:
         return fp8_fp4_paged_mqa_logits(*args, indices=indices)
     return fp8_fp4_paged_mqa_logits(*args, False, logits_dtype=index_logits_dtype())
