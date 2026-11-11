@@ -1,7 +1,6 @@
 import logging
 from array import array
 from contextlib import nullcontext
-from functools import partial
 from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -15,7 +14,11 @@ from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
 from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
-from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
+from sglang.srt.configs.glm5_next import (
+    Glm5NextConfig,
+    Glm5NextTextConfig,
+    get_glm5_kda_head_shard,
+)
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
@@ -37,6 +40,11 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.residual import access as residual_access
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.cp.utils import (
+    cp_gather_full_sequence_states,
+    cp_shard_hidden_states,
+    is_cp_active,
+)
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelBatchedLinear,
@@ -122,6 +130,7 @@ from sglang.srt.utils.common import (
     BumpAllocator,
     LazyValue,
     add_prefix,
+    align_packed_tensor_size,
     log_info_on_rank0,
     make_layers,
     set_weight_attrs,
@@ -354,6 +363,33 @@ class Glm5NextLinearAttention(nn.Module):
             return False
         if quant_config is None:
             return True
+        from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
+
+        if isinstance(quant_config, W8A8Int8Config):
+            from sglang.srt.layers.quantization.compressed_tensors.utils import (
+                should_ignore_layer,
+            )
+
+            # W8A8Int8Config has no packed mapping for qkv_proj: check the BF16
+            # source projections (q/k/v unpacked) against the ignore list
+            # directly.
+            return all(
+                should_ignore_layer(
+                    f"{prefix}.{n}",
+                    ignore=quant_config.ignore,
+                    fused_mapping=quant_config.packed_modules_mapping,
+                )
+                for n in (
+                    "q_proj",
+                    "k_proj",
+                    "v_proj",
+                    "b_proj",
+                    "f_a_proj",
+                    "f_b_proj",
+                    "g_a_proj",
+                    "g_b_proj",
+                )
+            )
         if quant_config.get_name() not in {
             "fp8",
             "mxfp8",
@@ -392,9 +428,11 @@ class Glm5NextLinearAttention(nn.Module):
     ) -> None:
         super().__init__()
         self.tp_size = get_parallel().tp_size
-        head_shard_size = get_parallel().attn_tp_size
-        head_shard_rank = get_parallel().attn_tp_rank
-        _head_shard_rank_getter = partial(getattr, get_parallel(), "attn_tp_rank")
+        head_shard_size, head_shard_rank = get_glm5_kda_head_shard()
+        self.cp_head_sharded = head_shard_size != get_parallel().attn_tp_size
+
+        def _head_shard_rank_getter():
+            return get_glm5_kda_head_shard()[1]
 
         self.hidden_size = hidden_size
         self.config = config
@@ -412,6 +450,7 @@ class Glm5NextLinearAttention(nn.Module):
         projection_size = self.head_dim * self.num_heads
         self.conv_size = config.linear_attn_config["short_conv_kernel_size"]
 
+        self._fused_qkvbfg_original_n = None
         self.do_fuse_qkvbfg = self._can_fuse_proj(
             quant_config, prefix, "fused_qkvbfg_a_proj", "fused_fg_b_proj"
         )
@@ -427,10 +466,19 @@ class Glm5NextLinearAttention(nn.Module):
             ]
             self.fg_sizes = [self.head_dim, self.head_dim]
 
+            # Allocate the fused weight with N already padded to a multiple of 128:
+            # the extra rows are a never-loaded partition, zeroed after load and
+            # sliced off in forward, so no second copy of the weight is created.
+            local_n = sum(x // head_shard_size for x in self.qkvb_sizes) + sum(
+                self.fg_sizes
+            )
+            pad_n = (-local_n) % 128
+            self._fused_qkvbfg_original_n = local_n if pad_n else None
             self.fused_qkvbfg_a_proj = MergedColumnParallelRepeatedLinear(
                 self.hidden_size,
                 self.qkvb_sizes,
-                self.fg_sizes,
+                self.fg_sizes + ([pad_n] if pad_n else []),
+                # Eligibility is resolved using the original projection names.
                 quant_config=None,
                 prefix=f"{prefix}.fused_qkvbfg_a_proj",
                 tp_rank=head_shard_rank,
@@ -611,10 +659,18 @@ class Glm5NextLinearAttention(nn.Module):
             g_proj_states,
         )
 
+    def _zero_fused_qkvbfg_pad(self) -> None:
+        """Zero the never-loaded padding rows of the fused projection weight."""
+        if self.do_fuse_qkvbfg and self._fused_qkvbfg_original_n is not None:
+            self.fused_qkvbfg_a_proj.weight.data[self._fused_qkvbfg_original_n :].zero_()
+
     def forward_qkvbfg_fused(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ):
         fused_states = self.fused_qkvbfg_a_proj(hidden_states)
+        if self._fused_qkvbfg_original_n is not None:
+            # View only: drop the zero-padded tail.
+            fused_states = fused_states[..., : self._fused_qkvbfg_original_n]
 
         qkv, beta, fg_a_states = torch.split(fused_states, self.split_sizes, dim=-1)
 
@@ -637,6 +693,13 @@ class Glm5NextLinearAttention(nn.Module):
     ) -> torch.Tensor:
         if forward_batch.forward_mode.is_idle():
             return hidden_states
+
+        # Reconstruct logical token order for KDA recurrence. Under prefill CP,
+        # heads (weights and state) are sharded over CP x attention TP, so its
+        # output must complete the CP sum before returning to token shards.
+        cp_active = is_cp_active(forward_batch)
+        if cp_active:
+            hidden_states = cp_gather_full_sequence_states(hidden_states, forward_batch)
 
         if self.do_fuse_qkvbfg:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
@@ -662,7 +725,12 @@ class Glm5NextLinearAttention(nn.Module):
         core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
 
-        return self.o_proj(core_attn_out)[0]
+        output = self.o_proj(core_attn_out)[0]
+        if self.cp_head_sharded:
+            output = get_parallel().attn_cp_group.all_reduce(output)
+        if cp_active:
+            output = cp_shard_hidden_states(output, forward_batch)
+        return output
 
 
 class Glm5NextDecoderLayer(nn.Module):
@@ -755,9 +823,25 @@ class Glm5NextDecoderLayer(nn.Module):
                 swiglu_limit=config.swiglu_limit,
             )
 
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        packed_quant = self.is_layer_sparse
+        fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+        fused_quant_pd = fused_quant or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+        # MetaX mHC executes input RMSNorm outside the mHC kernel and its
+        # attention-side communication path expects a plain Tensor.  The
+        # fused-quant RMSNorm returns a tuple, so keep input RMSNorm unfused
+        # for mHC until the mHC kernels can produce/propagate quant metadata.
+        input_fused_quant = fused_quant_pd and not self.config.mhc
+        self.input_layernorm = RMSNorm(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            fused_quant=input_fused_quant,
+        )
         self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            fused_quant=fused_quant,
+            packed_quant=packed_quant,
+            packed_size=align_packed_tensor_size(config.hidden_size),
         )
 
         if self.config.mhc:
@@ -1008,9 +1092,12 @@ class Glm5NextModel(nn.Module):
         self.alt_stream = (
             torch.cuda.Stream()
             if (
-                _is_cuda
-                or envs.SGLANG_NPU_USE_MULTI_STREAM.get()
-                or envs.SGLANG_ROCM_USE_MULTI_STREAM.get()
+                (
+                    _is_cuda
+                    or envs.SGLANG_NPU_USE_MULTI_STREAM.get()
+                    or envs.SGLANG_ROCM_USE_MULTI_STREAM.get()
+                )
+                and not envs.MX_DISABLE_GLM_5_3_FLASHMULTI_STREAM.get()
             )
             else None
         )
@@ -1255,7 +1342,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if not self.encoder_only:
             self.determine_num_fused_shared_experts()
             self.model = Glm5NextModel(
-                text_config, quant_config, prefix=add_prefix("language_model", "model")
+                text_config, quant_config, prefix=add_prefix("model", prefix)
             )
             if self.pp_group.is_last_rank:
                 if self.pp_group.world_size == 1 and text_config.tie_word_embeddings:
@@ -1298,7 +1385,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             self.visual = Glm5NextVisionModel(
                 config.vision_config,
                 quant_config=quant_config,
-                prefix=add_prefix("visual", "model"),
+                prefix=add_prefix("visual", prefix),
                 use_data_parallel=self.use_data_parallel,
             )
         self.is_mrope_enabled = not self.encoder_only and "mrope_section" in (
@@ -1515,6 +1602,29 @@ class Glm5NextForConditionalGeneration(nn.Module):
         video_embeds = self.visual(pixel_values, grid_thw=flattened_video_grid_thw)
         return video_embeds
 
+    def prepare_cp_inputs(self, forward_batch: ForwardBatch, **kwargs):
+        # Eager CP calls the language-model body directly. Materialize vision
+        # embeddings here, before token sharding, instead of embedding MM pads.
+        positions = (
+            forward_batch.mrope_positions
+            if self.is_mrope_enabled
+            else forward_batch.positions
+        )
+        if self.pp_group.is_first_rank:
+            with get_attn_tp_context().maybe_input_scattered(forward_batch):
+                input_embeds = general_mm_embed_routine(
+                    input_ids=forward_batch.input_ids,
+                    forward_batch=forward_batch,
+                    language_model=self.model,
+                    multimodal_model=self,
+                    return_input_embeds=True,
+                )
+        else:
+            # Later PP stages consume pp_proxy_tensors; retain the existing
+            # placeholder only to provide the CP token-axis shape.
+            input_embeds = self.get_input_embeddings()(forward_batch.input_ids)
+        return input_embeds, positions, kwargs
+
     @torch.no_grad()
     def forward(
         self,
@@ -1594,6 +1704,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             nextn_layer_prefix = f"model.layers.{nextn_layer_id}"
             nextn_spec_weight_names = [
                 "shared_head.norm",
+                "prenorm_hadamard_rotation",
                 "eh_proj",
                 "enorm",
                 "hnorm",
@@ -1799,6 +1910,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if run_post:
             DeepseekV2WeightLoaderMixin.post_load_weights(
                 self, is_nextn=is_nextn, weight_names=weight_names
+            )
+
+        # Zero the never-loaded padding rows of the fused KDA projection
+        # (padding exists whenever the projection fusion is active; the
+        # inner check no-ops otherwise).
+        total = padded = 0
+        for layer in getattr(getattr(self, "model", None), "layers", ()):
+            module = getattr(layer, "self_attn", None)
+            if isinstance(module, Glm5NextLinearAttention):
+                total += 1
+                module._zero_fused_qkvbfg_pad()
+                padded += module._fused_qkvbfg_original_n is not None
+        if padded:
+            logger.info(
+                f"KDA fused projection N padding summary: total={total} padded={padded}"
             )
 
         missing = set(params_dict.keys()) - loaded_params

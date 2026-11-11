@@ -48,6 +48,7 @@ if is_npu():
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states, is_cp_active
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
@@ -164,7 +165,9 @@ class IndexerKPool(MultiPlatformOp):
         self.index_topk = index_topk
         self.q_lora_rank = q_lora_rank
         self.layer_id = layer_id
-        self.alt_stream = alt_stream
+        self.alt_stream = (
+            None if envs.MX_DISABLE_INDEXER_POLL_ALT_STREAM.get() else alt_stream
+        )
         self.compress_gate_stream = None
         self.skip_rope = skip_rope
 
@@ -639,6 +642,15 @@ class IndexerKPool(MultiPlatformOp):
 
         if gate_score is None:
             gate_score = F.linear(x, self.index_kpool_compress_gate)
+
+        if is_cp_active(forward_batch):
+            # The write plan covers complete KPool groups across CP token
+            # shards. Gather only K and gate scores; queries remain local.
+            widths = (key.shape[-1], gate_score.shape[-1])
+            combined = cp_gather_full_sequence_states(
+                torch.cat((key, gate_score), dim=-1), forward_batch
+            )
+            key, gate_score = combined.split(widths, dim=-1)
 
         if forward_batch.forward_mode.is_decode_or_idle():
             self._compress_write_decode(
@@ -1165,7 +1177,8 @@ class IndexerKPool(MultiPlatformOp):
             else:
                 assert logits_starts is not None
                 k_fp8, k_scale = kv_fp8
-                if k_fp8.dtype == torch.uint8:
+                if k_fp8.dtype in (torch.uint8, torch.float8_e4m3fn):
+                    k_fp8 = k_fp8.view(torch.float8_e4m3fn)
                     fn = self._fp8_mqa_logits
                 elif k_fp8.dtype == torch.int8:
                     fn = self._int8_mqa_logits
@@ -1424,7 +1437,7 @@ class IndexerKPool(MultiPlatformOp):
                 ):
                     # Normalize dtype in case the cached tensor was produced
                     # under a different view (e.g. raw uint8 vs real fp8).
-                    k_value = curr_k_value.view(k_real_dtype)
+                    k_fp8 = curr_k_value.view(k_real_dtype)
                     k_scale = curr_k_scale
                 elif (
                     cached_current is not None
@@ -1499,7 +1512,7 @@ class IndexerKPool(MultiPlatformOp):
                         pool_seq_len,
                         pool_seq_len,
                     )
-                    k_raw = k_raw.view(k_real_dtype)
+                    k_fp8 = k_raw.view(k_real_dtype)
                     k_scale = k_scale.view(torch.float32).squeeze(-1)
                 row_starts = (
                     zero_starts_by_batch[i]
@@ -1637,7 +1650,10 @@ class IndexerKPool(MultiPlatformOp):
         if not return_indices:
             return None
 
-        return self._full_topk_for_short_sequence(metadata, x.device)
+        result = self._full_topk_for_short_sequence(metadata, x.device)
+        if result.shape[0] < x.shape[0]:
+            result = F.pad(result, (0, 0, 0, x.shape[0] - result.shape[0]), value=-1)
+        return result
 
     def _forward_cuda_target_verify(
         self,

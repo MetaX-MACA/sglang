@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, List, Optional
 import numpy as np
 import torch
 
+from sglang.srt.configs.model_config import is_glm5_3
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
@@ -322,6 +323,11 @@ class PrefillBootstrapQueue:
             req_to_token_pool=req_to_token_pool,
         )
 
+        kv_args.linear_state_cp_sharded = (
+            is_glm5_3(self.scheduler.model_config.hf_config)
+            and get_parallel().enable_prefill_cp
+            and get_parallel().attn_cp_size > 1
+        )
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager = kv_manager_class(
             kv_args,

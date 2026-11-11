@@ -846,6 +846,50 @@ def compute_mamba_state_slice_blocks(
     return blocks
 
 
+def resolve_linear_state_shards(
+    *,
+    prefill_attn_tp_size: int,
+    prefill_attn_tp_rank: int,
+    prefill_attn_cp_size: int,
+    prefill_attn_cp_rank: int,
+    decode_attn_tp_size: int,
+    decode_tp_rank: int,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Map a prefill TP/CP head shard to decode TP; return None for disjoint ranges."""
+    values = {
+        "prefill_attn_tp_size": prefill_attn_tp_size,
+        "prefill_attn_cp_size": prefill_attn_cp_size,
+        "decode_attn_tp_size": decode_attn_tp_size,
+    }
+    for name, value in values.items():
+        if value <= 0:
+            raise ValueError(f"{name} must be positive, got {value}")
+
+    src_shard_size = prefill_attn_tp_size * prefill_attn_cp_size
+    src_shard_rank = prefill_attn_cp_rank * prefill_attn_tp_size + prefill_attn_tp_rank
+    dst_shard_size = decode_attn_tp_size
+    dst_shard_rank = decode_tp_rank % decode_attn_tp_size
+
+    if not 0 <= src_shard_rank < src_shard_size:
+        raise ValueError(
+            f"Prefill linear-state shard rank {src_shard_rank} is outside "
+            f"[0, {src_shard_size})"
+        )
+    if max(src_shard_size, dst_shard_size) % min(src_shard_size, dst_shard_size):
+        raise ValueError(
+            "Linear-state shard sizes must divide each other, got "
+            f"prefill={src_shard_size}, decode={dst_shard_size}"
+        )
+
+    if src_shard_size >= dst_shard_size:
+        overlaps = src_shard_rank * dst_shard_size // src_shard_size == dst_shard_rank
+    else:
+        overlaps = dst_shard_rank * src_shard_size // dst_shard_size == src_shard_rank
+    if not overlaps:
+        return None
+    return src_shard_size, src_shard_rank, dst_shard_size, dst_shard_rank
+
+
 def compute_mamba_state_slice_byte_blocks(
     *,
     src_item_len: int,

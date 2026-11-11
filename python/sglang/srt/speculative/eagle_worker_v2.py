@@ -626,6 +626,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and not forward_batch.forward_mode.is_idle()
             and self.seed_dsa_topk_from_draft_extend
             and draft_input.dsa_topk_indices is None
+            and not envs.MX_DRAFT_SEED_GRAPH.get()
         ):
             can_run_decode_cuda_graph = False
 

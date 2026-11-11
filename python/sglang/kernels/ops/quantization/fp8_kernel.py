@@ -791,7 +791,7 @@ def sglang_per_token_group_quant_fp8(
     if (
         _is_maca
         and group_size == 128
-        and not (scale_ue8m0 or fuse_silu_and_mul)
+        and not (scale_tma_aligned or scale_ue8m0 or fuse_silu_and_mul)
         and masked_m is None
     ):
         if x.dim() == 3:
@@ -799,6 +799,17 @@ def sglang_per_token_group_quant_fp8(
         if x.dim() == 2:
             if _mcoplib_per_token_cast_to_fp8 is not None and x.shape[0] > 0:
                 x_q = torch.empty_like(x, dtype=fp8_dtype)
+                if column_major_scales or envs.MX_TRANS_FP8_SCALE_LAYOUT.get():
+                    # Column-major scale layout (opt-in): allocate the
+                    # transposed scale up front and let the op fill it
+                    # directly, so a later scale.T.contiguous() is a no-op.
+                    x_s = torch.empty(
+                        (x.shape[1] // group_size, x.shape[0]),
+                        device=x.device,
+                        dtype=torch.float32,
+                    ).transpose(-1, -2)
+                    _mcoplib_per_token_cast_to_fp8(x_q, x_s, x, True)
+                    return x_q, x_s
                 x_s = torch.empty(
                     (x.shape[0], x.shape[1] // group_size),
                     device=x.device,
@@ -810,46 +821,64 @@ def sglang_per_token_group_quant_fp8(
 
     out_shape = (*x.shape[:-1], x.shape[-1] // (2 if fuse_silu_and_mul else 1))
 
+    shape_supported_aot = (
+        x.dim() == 2
+        and group_size == 128
+        and not scale_ue8m0
+        and not scale_tma_aligned
+        and not fuse_silu_and_mul
+        and masked_m is None
+    )
+    shape_supported_mcoplib = (
+        shape_supported_aot
+        and not column_major_scales
+        and not scale_tma_aligned
+    )
+    # The AOT cast supports both row-major and transposed scales.
+    use_transposed_layout = (
+        shape_supported_aot
+        and _mcoplib_per_token_cast_to_fp8 is not None
+        and (column_major_scales or envs.MX_TRANS_FP8_SCALE_LAYOUT.get())
+    )
+
     x_q = torch.empty(out_shape, device=x.device, dtype=fp8_dtype)
     x_s = create_per_token_group_quant_fp8_output_scale(
         x_shape=out_shape,
         device=x.device,
         group_size=group_size,
-        column_major_scales=column_major_scales,
+        column_major_scales=column_major_scales or use_transposed_layout,
         scale_tma_aligned=scale_tma_aligned,
         scale_ue8m0=scale_ue8m0,
     )
 
-    can_use_mcoplib = (
-        (
-            _mcoplib_per_token_cast_to_fp8 is not None
-            or _mcoplib_per_token_group_quant_fp8 is not None
-        )
-        and x.dim() == 2
-        and group_size == 128
-        and not column_major_scales
-        and not scale_tma_aligned
-        and not scale_ue8m0
-        and not fuse_silu_and_mul
-        and masked_m is None
+    can_use_aot_cast = (
+        shape_supported_aot and _mcoplib_per_token_cast_to_fp8 is not None
+    )
+    can_use_group_quant = (
+        shape_supported_mcoplib
+        and _mcoplib_per_token_group_quant_fp8 is not None
     )
     if x.shape[0] > 0:
-        if can_use_mcoplib:
-            if _mcoplib_per_token_cast_to_fp8 is not None:
-                _mcoplib_per_token_cast_to_fp8(x_q, x_s, x)
-            else:
-                _mcoplib_per_token_group_quant_fp8(
-                    x,
-                    x_q,
-                    x_s,
-                    group_size,
-                    eps,
-                    fp8_min,
-                    fp8_max,
-                    False,
-                    False,
-                    False,
-                )
+        if can_use_aot_cast:
+            _mcoplib_per_token_cast_to_fp8(
+                x_q,
+                x_s,
+                x,
+                *([True] if use_transposed_layout else []),
+            )
+        elif can_use_group_quant:
+            _mcoplib_per_token_group_quant_fp8(
+                x,
+                x_q,
+                x_s,
+                group_size,
+                eps,
+                fp8_min,
+                fp8_max,
+                False,
+                False,
+                False,
+            )
         else:
             _run_per_token_group_quant_8bit_kernel(
                 x,
