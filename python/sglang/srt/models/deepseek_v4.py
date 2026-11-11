@@ -110,6 +110,7 @@ from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
+    is_sbo_enabled,
     should_skip_post_experts_all_reduce,
     uses_per_rank_fused_shared_slots,
 )
@@ -3244,6 +3245,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         compress_ratio_override: Optional[int] = None,
         engram_layout: Optional[EngramLayout] = None,
         hc_stats_stream: Optional[torch.cuda.Stream] = None,
+        moe_alt_stream: Optional[torch.cuda.Stream] = None,
         moe_routed_quant_stream: Optional[torch.cuda.Stream] = None,
         *,
         boundary_pre_from_prev: Optional[bool] = None,
@@ -3268,18 +3270,19 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             alt_streams=None if _is_npu else alt_streams,
             compress_ratio_override=compress_ratio_override,
         )
-        moe_alt_stream = (
-            alt_streams[0]
-            if (
-                alt_streams is not None
-                and (
-                    _is_cuda
-                    or envs.SGLANG_ROCM_USE_MULTI_STREAM.get()
-                    or envs.SGLANG_NPU_USE_MULTI_STREAM.get()
+        if moe_alt_stream is None:
+            moe_alt_stream = (
+                alt_streams[0]
+                if (
+                    alt_streams is not None
+                    and (
+                        _is_cuda
+                        or envs.SGLANG_ROCM_USE_MULTI_STREAM.get()
+                        or envs.SGLANG_NPU_USE_MULTI_STREAM.get()
+                    )
                 )
+                else None
             )
-            else None
-        )
         self.mlp = deepseek_v2.DeepseekV2MoE(
             config=config,
             quant_config=moe_quant_config_override or quant_config,
@@ -3978,6 +3981,14 @@ class DeepseekV4Model(nn.Module):
             if use_stream_pool and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             else None
         )
+        # Keep MoE overlap independent of the attention stream pool.
+        self.moe_alt_stream = (
+            device_module.Stream()
+            if _is_cuda
+            and is_sbo_enabled()
+            and envs.MX_ENABLE_DSV4_SBO_MOE_SEPARATE_STREAM.get()
+            else None
+        )
         # Routed-MoE input pre-quant, separate from the attention/indexer and
         # shared-expert streams.
         self.moe_routed_quant_stream = (
@@ -4008,6 +4019,7 @@ class DeepseekV4Model(nn.Module):
                 alt_streams=self.alt_streams,
                 engram_layout=self.engram_layout,
                 hc_stats_stream=self.hc_stats_stream,
+                moe_alt_stream=self.moe_alt_stream,
                 moe_routed_quant_stream=self.moe_routed_quant_stream,
             ),
             prefix=add_prefix("layers", prefix),

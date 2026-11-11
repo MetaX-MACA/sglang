@@ -1586,7 +1586,9 @@ class CompressedTensorsFusedMoEMethod(FusedMoEMethodBase):
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
-        return layer.scheme.create_moe_runner(layer, moe_runner_config)
+        layer.scheme.create_moe_runner(layer, moe_runner_config)
+        self.runner = layer.scheme.runner
+        return
 
     def get_moe_runner_backend(self, layer):
         return layer.scheme.get_moe_runner_backend(layer)
