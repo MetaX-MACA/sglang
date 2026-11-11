@@ -1618,7 +1618,7 @@ class Envs:
     # of the DeepGEMM dense fp4 logits kernel (test oracle / fallback).
     SGLANG_DSV41_TORCH_PREFILL_INDEXER = EnvBool(False)
     # Use the DeepGEMM dense indexer bypassing the SM check.
-    SGLANG_DSV41_FORCE_DEEPGEMM_INDEXER = EnvBool(False)
+    SGLANG_DSV41_FORCE_DEEPGEMM_INDEXER = EnvBool(True)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
 

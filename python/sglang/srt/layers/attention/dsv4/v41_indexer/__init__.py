@@ -134,8 +134,9 @@ def make_candidate_indexer(
     if candidate_topk_blocks <= 0:
         return dense_blocks, dense_blocks
     # MACA platforms: The is_sm100_or_newer() check is intentionally NOT applied 
-    elif is_maca() and not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
-        return dense_blocks, dense_blocks
+    elif is_maca():
+        if not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
+            return dense_blocks, dense_blocks
     elif not is_sm100_or_newer():
         return dense_blocks, dense_blocks
 
