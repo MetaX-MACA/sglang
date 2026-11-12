@@ -32,6 +32,7 @@ from sglang.srt.layers.moe.topk import (
     TopKOutput,
     TopKOutputChecker,
 )
+from sglang.srt.layers.moe.utils import use_modern_deepep_normal_path
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
@@ -192,7 +193,13 @@ class DeepEPMoE(FusedMoE):
         elif deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and isinstance(
             quant_config, (Fp8Config, CompressedTensorsConfig, W8A8Int8Config)
         ):
-            self.deprecate_flag = True
+            # Only the MACA INT8 normal runner owns route-major outputs here.
+            # FP8/FP4 keep using the registered FusedMoE runner contract.
+            self.deprecate_flag = not (
+                is_maca()
+                and isinstance(quant_config, W8A8Int8Config)
+                and use_modern_deepep_normal_path()
+            )
         elif (
             deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
             and backend is not None

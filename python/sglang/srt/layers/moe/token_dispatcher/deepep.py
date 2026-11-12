@@ -779,7 +779,14 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             previous_event=previous_event,
             async_finish=self.async_finish,
             allocate_on_comm_stream=(previous_event is not None) and self.async_finish,
-            expert_alignment=128 if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM else 1,
+            # The modern DeepEP-normal path (forward_normal) is not an
+            # in-place runner: 128-alignment padding only wastes work.
+            expert_alignment=(
+                128
+                if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+                and not self.use_maca_normal_permute
+                else 1
+            ),
             config=DeepEPConfig.get_instance().normal_dispatch_config,
             **npu_quantization_opts,
         )
@@ -805,6 +812,8 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         topk_weights: torch.Tensor,
     ):
 
+        # The MACA normal runner writes route-major output. Reorder it into
+        # the per-token layout before handing it to DeepEP combine.
         if not self.use_maca_normal_permute:
             if not (deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM or _use_aiter or _is_npu):
                 raise NotImplementedError()
