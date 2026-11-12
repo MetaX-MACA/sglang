@@ -37,6 +37,19 @@ logger = logging.getLogger(__name__)
 PAGE_SIZE = 64
 
 
+def _expand_int8_dcp_verify_queries(req_pool_indices, seq_lens, window: int):
+    """Turn static linear verify into causal single-query batches for INT8 MLA."""
+    if window < 1:
+        raise ValueError("INT8 DCP verify requires a positive static window")
+    offsets = torch.arange(
+        1, window + 1, dtype=seq_lens.dtype, device=seq_lens.device
+    )
+    # Query i sees prefix_len + i + 1 keys before the owner-rule DCP split.
+    return (
+        req_pool_indices.repeat_interleave(window),
+        (seq_lens[:, None] + offsets[None, :]).reshape(-1),
+    )
+
 
 @dataclass
 class FlashMLADecodeMetadata:
@@ -132,11 +145,6 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         in_capture: bool = False,
     ):
         forward_mode = forward_batch.forward_mode
-        if self.is_int8_kvcache and not (
-            forward_mode.is_decode_or_idle()
-            or forward_mode.is_extend_without_speculative()
-        ):
-            raise ValueError("FlashMLA INT8 requires decode or non-speculative prefill")
         if self.is_int8_kvcache and forward_mode.is_extend_without_speculative():
             self.init_forward_metadata(forward_batch)
             return
@@ -175,11 +183,6 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         return buf[:bs, :max_seqlen_pad]
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        if self.is_int8_kvcache and not (
-            forward_batch.forward_mode.is_decode_or_idle()
-            or forward_batch.forward_mode.is_extend_without_speculative()
-        ):
-            raise ValueError("FlashMLA INT8 requires decode or non-speculative prefill")
         int8_prefill = (
             self.is_int8_kvcache
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -187,6 +190,10 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         if self.is_int8_kvcache and self.dcp_world_size > 1:
             req_indices = forward_batch.req_pool_indices
             seq_lens = forward_batch.seq_lens
+            if forward_batch.forward_mode.is_target_verify():
+                req_indices, seq_lens = _expand_int8_dcp_verify_queries(
+                    req_indices, seq_lens, self.num_draft_tokens
+                )
             block_table = None
             if int8_prefill:
                 query_lens = forward_batch.extend_seq_lens
@@ -278,6 +285,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 self.num_draft_tokens * self.num_q_heads,
                 1,
                 is_fp8_kvcache=self.is_fp8_kvcache,
+                **({"is_int8_kvcache": True} if self.is_int8_kvcache else {}),
             )
             self.forward_metadata = FlashMLADecodeMetadata(
                 mla_metadata,
@@ -336,9 +344,15 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         max_num_tokens: int,
         block_kv_indices: Optional[torch.Tensor] = None,
     ):
+        # Static DSPARK verify needs one metadata row per query token.
+        metadata_rows = (
+            max(max_bs, max_num_tokens)
+            if self.is_int8_kvcache and self.dcp_world_size > 1
+            else max_bs
+        )
         if block_kv_indices is None:
             self.cuda_graph_kv_indices = torch.full(
-                (max_bs, (self.max_context_len + PAGE_SIZE) // PAGE_SIZE),
+                (metadata_rows, (self.max_context_len + PAGE_SIZE) // PAGE_SIZE),
                 1,
                 dtype=torch.int32,
                 device="cuda",
@@ -365,7 +379,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
 
         if self.is_int8_kvcache and self.dcp_world_size > 1:
             self.cuda_graph_dcp_seq_lens = torch.zeros(
-                max_bs, dtype=torch.int32, device=self.device
+                metadata_rows, dtype=torch.int32, device=self.device
             )
 
         if self.num_draft_tokens:
@@ -402,9 +416,14 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         if self.is_int8_kvcache and self.dcp_world_size > 1:
             req_pool_indices = req_pool_indices[:bs]
             seq_lens = seq_lens[:bs]
+            if forward_mode.is_target_verify():
+                req_pool_indices, seq_lens = _expand_int8_dcp_verify_queries(
+                    req_pool_indices, seq_lens, self.num_draft_tokens
+                )
+                bs = len(req_pool_indices)
             if bs > self.cuda_graph_kv_indices.shape[0]:
                 raise ValueError(
-                    "INT8 DCP graph metadata has fewer rows than requests"
+                    "INT8 DCP graph metadata has fewer rows than verify queries"
                 )
             self._init_int8_dcp_metadata(
                 bs, req_pool_indices, seq_lens, self.cuda_graph_kv_indices[:bs],
@@ -596,7 +615,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                     )
         bs = forward_batch.batch_size
         if self.is_int8_kvcache and self.dcp_world_size > 1:
-            # DCP prefill uses one metadata row per query token.
+            # Metadata is flattened to (request, query-position) for verify.
             bs = self.forward_metadata.seq_lens_k.numel()
         k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
 
@@ -607,6 +626,11 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 if self.dcp_world_size > 1
                 else forward_batch.seq_lens.to(torch.int32)
             )
+            if (
+                self.dcp_world_size == 1
+                and forward_batch.forward_mode.is_target_verify()
+            ):
+                local_lens = local_lens + self.num_draft_tokens
             o, lse = flash_mla_with_kvcache(
                 q=reshape_q,
                 k_cache=k_cache.view(-1, PAGE_SIZE, 1, 656),
@@ -696,10 +720,13 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         save_kv_cache: bool = True,
     ):
         if self.is_int8_kvcache:
+            if (
+                forward_batch.forward_mode.is_target_verify()
+                or self.dcp_world_size > 1
+            ):
+                return self.forward_decode(q, k, v, layer, forward_batch, save_kv_cache)
             if not forward_batch.forward_mode.is_extend_without_speculative():
                 raise ValueError("Unsupported FlashMLA INT8 extend mode")
-            if self.dcp_world_size > 1:
-                return self.forward_decode(q, k, v, layer, forward_batch, save_kv_cache)
             if k is not None and save_kv_cache:
                 self.token_to_kv_pool.set_kv_buffer(
                     layer, KVWriteLoc.for_batch(forward_batch), k, v

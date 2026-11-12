@@ -2163,12 +2163,9 @@ class KVCacheConfigurator:
 
     @property
     def mla_int8_uses_workspace(self) -> bool:
-        # FlashMLA reads packed INT8 pages directly; FlashInfer keeps its
-        # compact dequantization path until graph-safe verify is enabled.
-        return attention_backends() not in (
-            ("flashinfer", "flashmla"),
-            ("flashmla", "flashmla"),
-        )
+        # FlashInfer and Triton use pool-owned BF16 storage for dequantization.
+        # FlashMLA reads packed INT8 pages directly.
+        return attention_backends() != ("flashmla", "flashmla")
 
     def _build_mla_kv_pool(
         self, *, max_total_num_tokens: int, mla_pool_class: type
