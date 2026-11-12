@@ -393,6 +393,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         assert self.config.is_gated
         self.swiglu_limit = self.config.swiglu_limit
         self.use_fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+        self.use_masked_int8_pack = envs.SGLANG_QWEN38_ENABLE_MASKED_INT8_PACK.get()
         # SM120's contiguous GEMM only consumes standard-layout activations, so
         # it opts out of swizzle regardless of the a2a backend.
         self.use_swizzle = (
@@ -1226,6 +1227,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         )
         from sglang.kernels.ops.quantization.int8_kernel import (
             per_token_quant_int8,
+            per_token_quant_int8_masked_pack,
         )
 
         hidden_states = runner_input.hidden_states
@@ -1245,9 +1247,15 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         gateup_output = torch.empty(
             (num_groups, m, n), device=hidden_states_device, dtype=torch.bfloat16
         )
+        if self.use_fused_quant:
+            gateup_input = hidden_states
+        elif self.use_masked_int8_pack:
+            # Pack the scales in the same kernel and skip the unused expert rows.
+            gateup_input = per_token_quant_int8_masked_pack(hidden_states, masked_m)
+        else:
+            gateup_input = per_token_quant_int8(hidden_states)
         deep_gemm_wrapper.grouped_gemm_nt_int8int8bf16_masked(
-            hidden_states if self.use_fused_quant
-            else per_token_quant_int8(hidden_states),
+            gateup_input,
             (w13_weight, w13_scale),
             gateup_output,
             masked_m,
