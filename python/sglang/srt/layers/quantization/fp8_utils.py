@@ -1239,7 +1239,7 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
     shape_supported = weight.shape[0] % 64 == 0 and weight.shape[1] % 128 == 0
     block_supported = list(block_size) in SUPPORT_FP8_LINEAR_BLOCK_SIZE
 
-    if not (shape_supported and dtype_supported and block_supported):
+    if not ((shape_supported and dtype_supported and block_supported) or envs.MX_FP8_MM_FORCE_DEEPGEMM.get()):
         # fall back to triton
         # If weight_scale is in UE8M0 packed format (int32), convert back to float32
         # UE8M0 format has shape (N, K//block_k//4) with dtype int32

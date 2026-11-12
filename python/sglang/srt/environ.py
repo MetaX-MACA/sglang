@@ -742,6 +742,7 @@ class Envs:
     MX_OPT_DSV4_PREFILL_ATTN = EnvBool(False)
     MX_ENABLE_FUSE_MHC_PRE = EnvBool(False)
     MX_ENABLE_FUSE_CANDIDATE_BLOCKS = EnvBool(False)
+    MX_FP8_MM_FORCE_DEEPGEMM = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
