@@ -341,6 +341,7 @@ class _AttnTpShardedSharedExperts(nn.Module):
         intermediate_size: int,
         hidden_act: str,
         prefix: str,
+        quant_config: Optional[QuantizationConfig] = None,
         activation_situ_beta: float | None = None,
         activation_situ_linear_beta: float | None = None,
     ):
@@ -360,11 +361,22 @@ class _AttnTpShardedSharedExperts(nn.Module):
         )
         self.local_intermediate = intermediate_size // self.attn_tp_size
 
-        self.gate_up_proj = torch.nn.Linear(
-            hidden_size, self.local_intermediate * 2, bias=False
+        self.gate_up_proj = MergedColumnParallelLinear(
+            hidden_size,
+            [intermediate_size] * 2,
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.gate_up_proj",
+            parallel_group="attn_tp",
         )
-        self.down_proj = torch.nn.Linear(
-            self.local_intermediate, hidden_size, bias=False
+        self.down_proj = RowParallelLinear(
+            intermediate_size,
+            hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            reduce_results=False,
+            prefix=f"{prefix}.down_proj",
+            parallel_group="attn_tp",
         )
 
         self._max_rows = (
@@ -394,44 +406,19 @@ class _AttnTpShardedSharedExperts(nn.Module):
     def load_attn_tp_sharded_weight(
         self, name: str, loaded_weight: torch.Tensor
     ) -> None:
-        if name.endswith("gate_proj.weight") or name.endswith("up_proj.weight"):
-            assert tuple(loaded_weight.shape) == (
-                self.intermediate_size,
-                self.hidden_size,
-            ), (
-                f"What shared_experts {name} expected shape: "
-                f"[{self.intermediate_size}, {self.hidden_size}]，"
-                f"actual is {tuple(loaded_weight.shape)}"
-            )
-            slice_ = loaded_weight[
-                self.attn_tp_rank * self.local_intermediate : (self.attn_tp_rank + 1)
-                * self.local_intermediate,
-                :,
-            ]
-            if name.endswith("gate_proj.weight"):
-                self.gate_up_proj.weight.data[: self.local_intermediate].copy_(slice_)
-            else:
-                self.gate_up_proj.weight.data[self.local_intermediate :].copy_(slice_)
-        elif name.endswith("down_proj.weight"):
-            assert tuple(loaded_weight.shape) == (
-                self.hidden_size,
-                self.intermediate_size,
-            ), (
-                f"What shared_experts {name} expected shape: "
-                f"[{self.hidden_size}, {self.intermediate_size}]，"
-                f"actual is {tuple(loaded_weight.shape)}"
-            )
-            self.down_proj.weight.data.copy_(
-                loaded_weight[
-                    :,
-                    self.attn_tp_rank * self.local_intermediate : (
-                        self.attn_tp_rank + 1
-                    )
-                    * self.local_intermediate,
-                ]
-            )
-        else:
-            raise ValueError(f"Unexpected shared expert weight: {name}")
+        projection, separator, param_name = name.partition(".")
+        if separator and projection in ("gate_proj", "up_proj", "down_proj"):
+            layer = self.down_proj if projection == "down_proj" else self.gate_up_proj
+            param = getattr(layer, param_name, None)
+            if isinstance(param, torch.nn.Parameter):
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                if projection == "down_proj":
+                    weight_loader(param, loaded_weight)
+                else:
+                    shard_id = 0 if projection == "gate_proj" else 1
+                    weight_loader(param, loaded_weight, shard_id)
+                return
+        raise ValueError(f"Unexpected shared expert weight: {name}")
 
     def _all_gather(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_local = hidden_states.shape[0]
@@ -449,9 +436,11 @@ class _AttnTpShardedSharedExperts(nn.Module):
         return gathered
 
     def _partial(self, gathered: torch.Tensor) -> torch.Tensor:
-        gate_up = self.gate_up_proj(gathered)  # [total, 2 * local_intermediate]
+        gate_up = self.gate_up_proj.quant_method.apply(     # [total, 2 * local_intermediate]
+            self.gate_up_proj, gathered, bias=None
+        )
         act = self.act_fn(gate_up)  # [total, local_intermediate]
-        return self.down_proj(act)  # [total, H] bf16 partial sum
+        return self.down_proj.quant_method.apply(self.down_proj, act, bias=None) # [total, H] bf16 partial sum
 
     def _reduce_partial(self, partial: torch.Tensor, num_local: int) -> torch.Tensor:
         return _reduce_scatter_attn_tp_rows(
@@ -471,6 +460,8 @@ class _AttnTpShardedLatentProj(nn.Module):
         in_features: int,  # down: 7168, up: 3584
         out_features: int,  # down: 3584, up: 7168
         is_down: bool,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
     ):
         super().__init__()
         from sglang.srt.distributed.parallel_state import get_attn_tp_group
@@ -487,7 +478,17 @@ class _AttnTpShardedLatentProj(nn.Module):
             f"attn_tp_size {self.attn_tp_size}"
         )
         self.local_in = in_features // self.attn_tp_size
-        self.proj = torch.nn.Linear(self.local_in, out_features, bias=False)
+        self.proj = RowParallelLinear(
+            in_features,
+            out_features,
+            bias=False,
+            input_is_parallel=True,
+            reduce_results=False,
+            quant_config=quant_config,
+            # Match checkpoint quantization targets, without the wrapper's .proj.
+            prefix=prefix,
+            parallel_group="attn_tp",
+        )
 
         self._max_rows = (
             get_int_env_var("SGLANG_ATTN_TP_SHARDED_MAX_BS", 512) * self.attn_tp_size
@@ -506,23 +507,13 @@ class _AttnTpShardedLatentProj(nn.Module):
     def load_attn_tp_sharded_weight(
         self, name: str, loaded_weight: torch.Tensor
     ) -> None:
-        if name.endswith("weight"):
-            assert tuple(loaded_weight.shape) == (
-                self.out_features,
-                self.in_features,
-            ), (
-                f"proj expects [{self.out_features}, {self.in_features}]，"
-                f"actual is {tuple(loaded_weight.shape)}"
-            )
-            self.proj.weight.data.copy_(
-                loaded_weight[
-                    :,
-                    self.attn_tp_rank * self.local_in : (self.attn_tp_rank + 1)
-                    * self.local_in,
-                ]
-            )
-        else:
+        param = getattr(self.proj, name, None)
+        if not isinstance(param, torch.nn.Parameter):
             raise ValueError(f"Unexpected latent proj weight: {name}")
+        # The parameter loader slices weight columns; output-channel scales
+        # have no input axis and must remain complete on every rank.
+        weight_loader = getattr(param, "weight_loader", default_weight_loader)
+        weight_loader(param, loaded_weight)
 
     def _all_gather(self, x: torch.Tensor) -> torch.Tensor:
         n = x.shape[0]
@@ -542,7 +533,22 @@ class _AttnTpShardedLatentProj(nn.Module):
 
     def _partial(self, gathered: torch.Tensor) -> torch.Tensor:
         col_lo = self.attn_tp_rank * self.local_in
-        return self.proj(gathered[:, col_lo : col_lo + self.local_in])
+        prepare_input = getattr(
+            self.proj.scheme, "prepare_input_for_row_parallel", None
+        )
+        if prepare_input is not None:
+            # Quantize before slicing so all ranks retain the same full-token
+            # activation scale as the replicated latent projection.
+            local_input = prepare_input(gathered, col_lo, self.local_in)
+        else:
+            local_input = gathered[:, col_lo : col_lo + self.local_in]
+        # Use the standard quantized GEMM without RowParallelLinear's SP or
+        # reduction hooks: this wrapper owns all token collectives.
+        return self.proj.quant_method.apply(
+            self.proj,
+            local_input,
+            bias=None,
+        )
 
     def _reduce_partial(self, partial: torch.Tensor, n: int) -> torch.Tensor:
         return _reduce_scatter_attn_tp_rows(self._group, partial, n, self._out_buf)
@@ -912,6 +918,7 @@ class KimiK3MoE(nn.Module):
                     intermediate_size=shared_intermediate_size,
                     hidden_act=config.hidden_act,
                     prefix=f"{prefix}.shared_experts",
+                    quant_config=quant_config,
                     activation_situ_beta=config.activation_situ_beta,
                     activation_situ_linear_beta=config.activation_situ_linear_beta,
                 )
@@ -960,18 +967,29 @@ class KimiK3MoE(nn.Module):
                 attn_tp_sharded_a2a
                 and not _is_npu
                 and _k3_attn_tp_sharded_latent_proj
-                and latent_quant_config is None
+                and (
+                    latent_quant_config is None
+                    or getattr(
+                        latent_quant_config,
+                        "supports_kimi_k3_attn_tp_sharded_latent_projections",
+                        False,
+                    )
+                )
             )
             if self._attn_tp_sharded_latent_proj:
                 self.routed_expert_down_proj = _AttnTpShardedLatentProj(
                     hidden_size,
                     self.moe_hidden_size,
                     is_down=True,
+                    quant_config=latent_quant_config,
+                    prefix=f"{prefix}.routed_expert_down_proj",
                 )
                 self.routed_expert_up_proj = _AttnTpShardedLatentProj(
                     self.moe_hidden_size,
                     hidden_size,
                     is_down=False,
+                    quant_config=latent_quant_config,
+                    prefix=f"{prefix}.routed_expert_up_proj",
                 )
             else:
                 self.routed_expert_down_proj = ReplicatedLinear(

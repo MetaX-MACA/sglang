@@ -787,12 +787,12 @@ _KIMI_K31_DSA_BACKEND_HIP = "triton"
 
 
 def _kimi_k31_kv_cache_dtype(view: Any) -> dict:
-    if view.kv_cache_dtype not in ("auto", "fp8_e4m3"):
+    if view.kv_cache_dtype not in ("auto", "fp8_e4m3", "bf16", "bfloat16", "int8"):
         raise ValueError(
-            "Kimi-K3.1 requires --kv-cache-dtype fp8_e4m3 (the reference "
-            f"fp8_ds_mla format); got {view.kv_cache_dtype!r}."
+            "Kimi-K3.1 supports bf16, fp8_e4m3 or int8 KV cache; "
+            f"got {view.kv_cache_dtype!r}."
         )
-    if view.kv_cache_dtype != "fp8_e4m3":
+    if view.kv_cache_dtype == "auto":
         logger.warning("Setting KV cache dtype to fp8_e4m3 for Kimi-K3.1.")
         return {"kv_cache_dtype": "fp8_e4m3"}
     return {}
