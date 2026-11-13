@@ -485,6 +485,9 @@ def linear_attn_tp_size() -> int:
     """The width of ``linear_attn_parallel_group()``."""
     return getattr(get_parallel(), f"{linear_attn_parallel_group()}_size")
 
+def linear_attn_tp_rank() -> int:
+    """This rank's index in ``linear_attn_parallel_group()``."""
+    return getattr(get_parallel(), f"{linear_attn_parallel_group()}_rank")
 
 class _FlagGroupBase(msgspec.Struct):
     """Shared flag-group behavior: typo-safe writes + transactional ``override()``.

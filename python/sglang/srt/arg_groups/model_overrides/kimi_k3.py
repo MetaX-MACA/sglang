@@ -63,7 +63,10 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
 
         if attention_backends_of(cfg) == ("flashinfer", "flashmla"):
             return {"flashinfer_mla_disable_ragged": True}
-
+    if cfg.enable_prefill_cp:
+        raise ValueError(
+            "Kimi-K3 does not support --enable-prefill-cp yet (Kimi-K3.1 does)."
+        )
     if cfg.dcp_size > 1:
         overrides = {}
         if cfg.enable_symm_mem:

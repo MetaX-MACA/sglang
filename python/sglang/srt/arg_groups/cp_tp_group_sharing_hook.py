@@ -17,8 +17,13 @@ from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_pha
 # MoE and linear attention keep their TP partition (the linear attention
 # gathers the sequence where its recurrence needs it). Model ports register
 # here; every other model keeps the ordinary prefill CP path.
-_SUPPORTED_MODELS: set[str] = {"Glm5NextForConditionalGeneration"}
+_SUPPORTED_MODELS: set[str] = {"Glm5NextForConditionalGeneration","KimiK31ForConditionalGeneration",}
 
+# Models whose DSA layers run interleave CP; the others use zigzag.
+_INTERLEAVE_MODELS: set[str] = {
+    "Glm5NextForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
+}
 
 def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
     cfg, view = resolving_view(server_args), resolved_view(server_args)
@@ -36,22 +41,46 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         )
     strategy = (
         "interleave"
-        if model.hf_config.architectures[0] == "Glm5NextForConditionalGeneration"
+        if model.hf_config.architectures[0] in _INTERLEAVE_MODELS
         else "zigzag"
     )
     if cfg.cp_strategy != strategy:
         raise ValueError(f"CP-TP group sharing requires --cp-strategy {strategy}.")
-
+    
+    arch = model.hf_config.architectures[0]
     # This hook runs before speculative defaults and NEXTN alias resolution.
     # Native MTP keeps the target's CP/TP placement; other draft architectures
     # have their own topology and model-boundary contracts.
-    if cfg.speculative_algorithm is not None and (
-        model.hf_config.architectures[0] != "Glm5NextForConditionalGeneration"
-        or cfg.speculative_algorithm.upper() not in ("EAGLE", "NEXTN")
-        or cfg.speculative_draft_model_path not in (None, cfg.model_path)
-        or cfg.speculative_eagle_topk not in (None, 1)
-    ):
-        raise ValueError("CP/TP group sharing only supports native MTP with top-k 1.")
+    # if cfg.speculative_algorithm is not None and (
+    #     model.hf_config.architectures[0] != "Glm5NextForConditionalGeneration"
+    #     or cfg.speculative_algorithm.upper() not in ("EAGLE", "NEXTN")
+    #     or cfg.speculative_draft_model_path not in (None, cfg.model_path)
+    #     or cfg.speculative_eagle_topk not in (None, 1)
+    # ):
+    #     raise ValueError("CP/TP group sharing only supports native MTP with top-k 1.")
+
+    if cfg.speculative_algorithm is not None:
+        if arch == "KimiK31ForConditionalGeneration":
+            if (
+                cfg.speculative_algorithm.upper() != "DFLASH"
+                or cfg.disaggregation_mode != "prefill"
+            ):
+                raise ValueError(
+                    "Kimi-K3.1 CP-TP group sharing only supports "
+                    "--speculative-algorithm DFLASH on a PD prefill node."
+                )
+        elif arch != "Glm5NextForConditionalGeneration":
+            raise ValueError(
+                "--speculative-algorithm is not supported with CP-TP group sharing."
+            )
+        elif cfg.speculative_algorithm != "DFLASH" and (
+            cfg.speculative_algorithm.upper() not in ("EAGLE", "NEXTN")
+            or cfg.speculative_draft_model_path not in (None, cfg.model_path)
+            or cfg.speculative_eagle_topk not in (None, 1)
+        ):
+            raise ValueError(
+                "CP/TP group sharing only supports DFLASH or native MTP with top-k 1."
+            )
 
     unsupported = {
         "enable-dsa-cache-layer-split": cfg.enable_dsa_cache_layer_split,
@@ -60,6 +89,9 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         "moe-dp-size > 1": cfg.moe_dp_size > 1,
         "disaggregation-mode": cfg.disaggregation_mode != "null",
     }
+    if arch == "KimiK31ForConditionalGeneration":
+        # Prefill only: the decode node serves TP (+ DCP).
+        unsupported["disaggregation-mode decode"] = cfg.disaggregation_mode == "decode"
     for flag, enabled in unsupported.items():
         if enabled:
             raise ValueError(f"--{flag} is not supported with CP-TP group sharing.")
