@@ -401,6 +401,13 @@ class FastH3PipelineConfig(MiniMaxH3PipelineConfig):
 
 
 @dataclass
+class FastH3V1PipelineConfig(FastH3PipelineConfig):
+    """FastH3 four-step Preview V1; keep its trained sparsity separate from V2."""
+
+    vsa_sparsity: float = 0.9
+
+
+@dataclass
 class FastH3OmniPipelineConfig(FastH3PipelineConfig):
     """FastH3 Omni 8-Step V1: PDD + VSA-distilled MiniMax-H3, ref2va only."""
 
@@ -428,6 +435,7 @@ class FastH3OmniPipelineConfig(FastH3PipelineConfig):
 __all__ = [
     "FastH3OmniPipelineConfig",
     "FastH3PipelineConfig",
+    "FastH3V1PipelineConfig",
     "MiniMaxH3PipelineConfig",
 ]
 
@@ -436,6 +444,7 @@ def register():
     from sglang.multimodal_gen.configs.sample.minimax_h3 import (
         FastH3OmniSamplingParams,
         FastH3SamplingParams,
+        FastH3V1SamplingParams,
         MiniMaxH3SamplingParams,
     )
     from sglang.multimodal_gen.registry import register_configs
@@ -457,6 +466,19 @@ def register():
         ],
     )
     register_configs(
+        sampling_param_cls=FastH3V1SamplingParams,
+        pipeline_config_cls=FastH3V1PipelineConfig,
+        hf_model_paths=[
+            "FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree",
+        ],
+        model_detectors=[
+            lambda model_id: (
+                "fasth3" in model_id.lower().replace("-", "").replace("_", "")
+                and "4step" in model_id.lower().replace("-", "").replace("_", "")
+            )
+        ],
+    )
+    register_configs(
         sampling_param_cls=FastH3SamplingParams,
         pipeline_config_cls=FastH3PipelineConfig,
         hf_model_paths=[
@@ -466,6 +488,7 @@ def register():
             lambda model_id: (
                 "fasth3" in model_id.lower().replace("-", "").replace("_", "")
                 and "omni" not in model_id.lower()
+                and "4step" not in model_id.lower().replace("-", "").replace("_", "")
             )
         ],
     )
