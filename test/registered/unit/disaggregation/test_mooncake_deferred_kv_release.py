@@ -20,7 +20,11 @@ from test_deferred_decode_kv_release import (
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import AckTarget, CommonKVManager
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
+from sglang.srt.disaggregation.mooncake.conn import (
+    MooncakeKVManager,
+    TransferInfo,
+    _BootstrapPeers,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -52,6 +56,28 @@ def _manager(
     manager._send_abort_ack = lambda *args: manager._sent.append(args)
     manager._send_multipart_locked = MagicMock()
     return manager
+
+
+class TestBootstrapRoomExpiry(CustomTestCase):
+    def test_sweep_preserves_inflight_and_reused_rooms(self):
+        manager = _manager()
+        manager._send_records = {}
+        manager.transfer_infos = {room: _BootstrapPeers() for room in range(5)}
+        manager.req_to_decode_prefix_len = {room: 8 for room in range(5)}
+        manager.request_status = {
+            0: KVPoll.WaitingForInput,
+            1: KVPoll.Failed,
+            2: KVPoll.WaitingForInput,
+            3: KVPoll.Transferring,
+            4: KVPoll.Success,
+        }
+        now = max(peers.opened for peers in manager.transfer_infos.values()) + 3600
+        manager.note_send_enqueued(0)
+        manager.transfer_infos[2].opened = now
+        self.assertEqual(manager.sweep_stale_rooms(now), 1)
+        self.assertEqual(set(manager.transfer_infos), {0, 2, 3, 4})
+        self.assertEqual(set(manager.req_to_decode_prefix_len), {0, 2, 3, 4})
+        self.assertEqual(manager.request_status[4], KVPoll.Success)
 
 
 def _chunk() -> TransferKVChunk:

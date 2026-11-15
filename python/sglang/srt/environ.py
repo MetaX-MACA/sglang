@@ -445,6 +445,7 @@ class Envs:
 
     # ===================================================================
     # Constrained decoding and grammar
+    SGLANG_GRAMMAR_CACHE_MAX_ENTRIES = EnvInt(64)
     # ===================================================================
     SGLANG_GRAMMAR_POLL_INTERVAL = EnvFloat(0.005)
     SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = EnvInt(10000)
@@ -857,6 +858,9 @@ class Envs:
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
+    SGLANG_DISAGGREGATION_ROOM_TTL = EnvFloat(60.0)
+    SGLANG_DISAGGREGATION_ORPHAN_ROOM_TTL = EnvFloat(600.0)
+    SGLANG_DISAGGREGATION_MAX_PENDING_ROOMS = EnvInt(4096)
     # Seconds a unified-memory page move waits for network transfers before it
     # fails; unset: past the bootstrap, waiting and deferred-release timeouts.
     SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT = EnvFloat(None)

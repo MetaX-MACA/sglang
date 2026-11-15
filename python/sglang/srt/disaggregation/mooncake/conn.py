@@ -273,6 +273,14 @@ def _uses_flat_entry_layout(
     return mla_backend or force_flat or has_layer_ids or is_single_region_swa
 
 
+class _BootstrapPeers(dict[str, TransferInfo]):
+    """Track the age of this room generation alongside its peer metadata."""
+
+    def __init__(self):
+        super().__init__()
+        self.opened = time.monotonic()
+
+
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
 
@@ -3248,8 +3256,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         and self.check_status(kv_chunk.room) == KVPoll.Failed
                     )
                 ):
-                    if kv_chunk.room in self.transfer_infos:
-                        self.transfer_infos.pop(kv_chunk.room)
+                    self.transfer_infos.pop(kv_chunk.room, None)
                     self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
                     if self.enable_staging:
                         # Purge prefetch bookkeeping for the finished room.
@@ -3346,14 +3353,46 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         except Exception as exc:
             logger.debug("Failed to send ABORT_ACK for room %s: %s", room, exc)
 
+    def sweep_stale_rooms(self, now: float) -> int:
+        """Reclaim abandoned bootstrap metadata, leaving running transfers to the sender."""
+        terminal_ttl = envs.SGLANG_DISAGGREGATION_ROOM_TTL.get()
+        orphan_ttl = envs.SGLANG_DISAGGREGATION_ORPHAN_ROOM_TTL.get()
+        evicted = 0
+        # Only the bootstrap thread inserts. The send worker can complete a room
+        # during the scan, so keep the snapshot and make removal idempotent.
+        for room, peers in list(self.transfer_infos.items()):
+            status = self.request_status.get(room)
+            age = now - peers.opened
+            queued, finished = self.send_counts(room)
+            if queued != finished:
+                continue
+            if status in (None, KVPoll.Failed):
+                if age < terminal_ttl:
+                    continue
+            elif status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
+                if queued or age < orphan_ttl:
+                    continue
+                self.update_status(room, KVPoll.Failed)
+            else:
+                continue
+            self.transfer_infos.pop(room, None)
+            self.req_to_decode_prefix_len.pop(room, None)
+            evicted += 1
+        return evicted
+
     def start_prefill_thread(self):
         recv = self._make_worker_recv(self.server_socket)
 
         def bootstrap_thread():
             """This thread recvs pre-alloc notification from the decode engine"""
             # KVPoll.Bootstrapping -> KVPoll.WaitingForInput
+            next_sweep = time.monotonic()
             while not self._stopped:
                 waiting_req_bytes = recv()
+                now = time.monotonic()
+                if now >= next_sweep:
+                    self.sweep_stale_rooms(now)
+                    next_sweep = now + 1
                 if waiting_req_bytes is None:
                     continue
                 room = waiting_req_bytes[0].decode("ascii")
@@ -3410,7 +3449,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         )
                     room = int(room)
                     if room not in self.transfer_infos:
-                        self.transfer_infos[room] = {}
+                        limit = envs.SGLANG_DISAGGREGATION_MAX_PENDING_ROOMS.get()
+                        if len(self.transfer_infos) >= limit:
+                            logger.warning(
+                                "Rejecting bootstrap room %s: max pending rooms limit (%s) reached",
+                                room,
+                                limit,
+                            )
+                            continue
+                        self.transfer_infos[room] = _BootstrapPeers()
 
                     self.transfer_infos[room][mooncake_session_id] = (
                         TransferInfo.from_zmq(waiting_req_bytes)
