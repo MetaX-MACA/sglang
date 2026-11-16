@@ -1282,6 +1282,7 @@ class Envs:
     # Deprecated in favor of '--deepep-dispatcher-output-dtype bf16' but still
     # read by several call sites; do not use in new code.
     SGLANG_DEEPEP_BF16_DISPATCH = EnvBool(False)
+    SGLANG_W8A8_PACKED_INT8_DISPATCH = EnvBool(False)
     SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     # Preallocate the single process-wide DeepEP buffer for the largest MoE
     # model used by the process (for example, a DSpark draft and its target).
