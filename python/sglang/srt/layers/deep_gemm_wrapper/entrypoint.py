@@ -1,6 +1,7 @@
 import inspect
 import logging
 from contextlib import contextmanager
+from functools import lru_cache
 from typing import Any, Optional, Tuple, Union
 
 import torch
@@ -146,6 +147,43 @@ def grouped_gemm_nt_fp4bf16_masked(
         masked_m,
         expected_m,
     )
+
+def grouped_gemm_nt_fp4fp8_masked(
+    lhs: Tuple[torch.Tensor, torch.Tensor],
+    rhs: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    out: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m: int,
+):
+    from mctlassEx import MaskedGroupedGEMM
+
+    a, scale_a = lhs
+    b, scale_b, scale_t = rhs
+    n_group, m, k = a.shape
+    _, n, _ = b.shape
+    scale_a = scale_a.transpose(-1, -2).contiguous()
+    b = b if b.dtype == torch.quint4x2 else b.view(torch.quint4x2)
+
+    MaskedGroupedGEMM()(
+        [m, n, k],
+        a,
+        b,
+        out,
+        masked_m,
+        scale_a=scale_a,
+        scale_b=scale_b,
+        scale_t=scale_t,
+        n_group=n_group,
+        group_size=128,
+        is_blockwise=True,
+        is_scale_a_1d=True,
+        is_scale_b_1d=False,
+        scale_a_layout="m-major",
+        scale_b_layout="n-major",
+        is_b_e2m1fp4x2=True,
+        use_hier_scale=True,
+    )
+
 
 def grouped_gemm_nt_int8int8bf16_masked(
     lhs: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
