@@ -196,6 +196,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
+    is_maca,
     log_info_on_rank0,
     make_layers,
     get_int_env_var,
@@ -3558,56 +3559,69 @@ class DeepseekV4DecoderLayer(nn.Module):
             return updated, combined, None
         return self.hc_post(x, residual, post, comb), None, None
 
+    def _mcoplib_mhc_pre(
+        self,
+        residual,
+        previous_pre,
+        fn,
+        scale,
+        base,
+        norm,
+        quant_mode,
+        fused_quant,
+    ):
+        from mcoplib.mhc import mhc_pre
+
+        # Match _hc_combine's first-layer residual[:, 0] semantics.
+        if previous_pre is None:
+            previous_pre = torch.zeros(
+                (residual.shape[0], self.hc_mult),
+                device=residual.device,
+                dtype=torch.float32,
+            )
+            previous_pre[:, 0] = 1
+        next_pre = torch.empty_like(previous_pre)
+
+        mode = quant_mode if fused_quant else "none"
+        if mode not in ("none", "int8", "pack_int8"):
+            raise ValueError(f"Unsupported mhc_pre quant_mode: {mode}")
+
+        post, comb, x, *extras = mhc_pre(
+            residual=residual,
+            fn=fn,
+            hc_scale=scale,
+            hc_base=base,
+            rms_eps=self.rms_norm_eps,
+            hc_pre_eps=self.hc_eps,
+            hc_sinkhorn_eps=self.hc_eps,
+            hc_post_mult_value=_MHC_POST_MULT_VALUE,
+            sinkhorn_repeat=self.hc_sinkhorn_iters,
+            norm_weight=norm.weight,
+            norm_eps=norm.variance_epsilon,
+            pre_mix_in=previous_pre,
+            pre_mix_out=next_pre,
+            quant_mode=mode,
+        )
+
+        if mode == "int8":
+            quant_scales, output_rms = extras
+            layer_input = (x, quant_scales, output_rms)
+        elif mode == "pack_int8":
+            quant_scales, output_rms, output_int8 = extras
+            layer_input = (x, output_rms, (output_int8, quant_scales))
+        else:
+            layer_input = x
+
+        return layer_input, next_pre, post.reshape(-1, self.hc_mult), comb
+
     def _forward_fused_mhc_pre(
         self, positions, hidden_states, input_ids,
         forward_batch, input_ids_global, prev_pre,
     ):
-        from mcoplib.mhc import mhc_pre, mhc_post
-
-        def fused_mhc_pre(residual, previous_pre, fn, scale, base, norm, quant_mode, fused_quant):
-            # Match _hc_combine's first-layer residual[:, 0] semantics.
-            if previous_pre is None:
-                previous_pre = torch.zeros(
-                    (residual.shape[0], self.hc_mult),
-                    device=residual.device, dtype=torch.float32,
-                )
-                previous_pre[:, 0] = 1
-            next_pre = torch.empty_like(previous_pre)
-
-            mode = quant_mode if fused_quant else "none"
-            if mode not in ("none", "int8", "pack_int8"):
-                raise ValueError(f"Unsupported mhc_pre quant_mode: {mode}")
-
-            post, comb, x, *extras = mhc_pre(
-                residual=residual,
-                fn=fn,
-                hc_scale=scale,
-                hc_base=base,
-                rms_eps=self.rms_norm_eps,
-                hc_pre_eps=self.hc_eps,
-                hc_sinkhorn_eps=self.hc_eps,
-                hc_post_mult_value=_MHC_POST_MULT_VALUE,
-                sinkhorn_repeat=self.hc_sinkhorn_iters,
-                norm_weight=norm.weight,
-                norm_eps=norm.variance_epsilon,
-                pre_mix_in=previous_pre,
-                pre_mix_out=next_pre,
-                quant_mode=mode,
-            )
-
-            if mode == "int8":
-                quant_scales, output_rms = extras
-                layer_input = (x, quant_scales, output_rms)
-            elif mode == "pack_int8":
-                quant_scales, output_rms, output_int8 = extras
-                layer_input = (x, output_rms, (output_int8, quant_scales))
-            else:
-                layer_input = x
-
-            return layer_input, next_pre, post.reshape(-1, self.hc_mult), comb
+        from mcoplib.mhc import mhc_post
 
         residual = hidden_states
-        x, attn_pre, post, comb = fused_mhc_pre(
+        x, attn_pre, post, comb = self._mcoplib_mhc_pre(
             residual, prev_pre, self.hc_attn_fn, self.hc_attn_scale,
             self.hc_attn_base, self.input_layernorm, "int8",
             fused_quant=self.fused_quant or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
@@ -3622,7 +3636,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 x=x, positions=positions, forward_batch=forward_batch, x_quant=x_quant,
             )
         residual = mhc_post(x, residual, post, comb)
-        x, ffn_pre, post, comb = fused_mhc_pre(
+        x, ffn_pre, post, comb = self._mcoplib_mhc_pre(
             residual, attn_pre, self.hc_ffn_fn, self.hc_ffn_scale,
             self.hc_ffn_base, self.post_attention_layernorm, "pack_int8",
             fused_quant=self.fused_quant
@@ -3631,6 +3645,154 @@ class DeepseekV4DecoderLayer(nn.Module):
             x, forward_batch, input_ids=input_ids, input_ids_global=input_ids_global,
         )
         return mhc_post(x, residual, post, comb), ffn_pre
+
+    def _mega_mhc_enabled_for_mode(self, forward_batch) -> bool:
+        mode = forward_batch.forward_mode
+        return bool(
+            envs.MX_ENABLE_DSV41_MEGA_MHC.get()
+            and not mode.is_idle()
+            and (
+                mode.is_extend_without_speculative()
+                or mode.is_decode()
+                or mode.is_target_verify()
+                or mode.is_draft_extend_v2()
+            )
+        )
+
+    def _can_use_mega_mhc(self, x, forward_batch):
+        if not (
+            self._mega_mhc_enabled_for_mode(forward_batch)
+            and is_maca()
+            and self.config.model_type == "deepseek_v41"
+            and not get_forward().sp_active
+            and self.hc_mult == 4
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.shape[0] > 0
+            and x.shape[1:] == (4, 5120)
+        ):
+            return False
+        for norm in (
+            self.input_layernorm,
+            self.post_attention_layernorm,
+        ):
+            if (
+                norm.cast_x_before_out_mul
+                or norm.variance_size_override is not None
+                or not norm.weight.is_contiguous()
+            ):
+                return False
+        return True
+
+    def _forward_mega_mhc(
+        self,
+        positions,
+        hidden_states,
+        input_ids,
+        forward_batch,
+        input_ids_global,
+        prev_pre,
+        mega_attn=None,
+        mega_next_layer=None,
+        mega_output=None,
+    ):
+        from sglang.kernels.ops.layernorm.mhc_mega import (
+            mhc_mega_boundary,
+        )
+
+        residual = hidden_states
+        if mega_attn is None:
+            x, pre, post, comb = self._mcoplib_mhc_pre(
+                residual,
+                prev_pre,
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                self.input_layernorm,
+                "int8",
+                fused_quant=(
+                    self.fused_quant
+                    or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+                ),
+            )
+        else:
+            x, pre, post, comb = mega_attn
+
+        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+            if isinstance(x, tuple):
+                x_quant = x[:2]
+                x = x[2]
+            else:
+                x_quant = None
+            x = self.self_attn(
+                x=x,
+                positions=positions,
+                forward_batch=forward_batch,
+                x_quant=x_quant,
+            )
+
+        residual, x, ffn_pre, ffn_post, ffn_comb = mhc_mega_boundary(
+            x,
+            residual,
+            pre,
+            post,
+            comb,
+            self.hc_ffn_fn,
+            self.hc_ffn_scale,
+            self.hc_ffn_base,
+            self.post_attention_layernorm,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.hc_sinkhorn_iters,
+            fused_quant=self.fused_quant,
+            packed_quant=self.fused_quant,
+            packed_size=self.post_attention_layernorm.packed_size,
+            norm_weight=(
+                self._post_attention_layernorm_weight_bf16
+                if self._post_attention_layernorm_weight_bf16 is not None
+                else self.post_attention_layernorm.weight
+            ),
+        )
+        x = self._run_moe_ffn_dp_sync(
+            x,
+            forward_batch,
+            input_ids=input_ids,
+            input_ids_global=input_ids_global,
+        )
+
+        if mega_next_layer is None:
+            return (
+                self.hc_post(x, residual, ffn_post, ffn_comb),
+                ffn_pre,
+            )
+
+        nxt = mega_next_layer
+        updated, x, pre, post, comb = mhc_mega_boundary(
+            x,
+            residual,
+            ffn_pre,
+            ffn_post,
+            ffn_comb,
+            nxt.hc_attn_fn,
+            nxt.hc_attn_scale,
+            nxt.hc_attn_base,
+            nxt.input_layernorm,
+            nxt.rms_norm_eps,
+            nxt.hc_eps,
+            nxt.hc_sinkhorn_iters,
+            fused_quant=(
+                self.fused_quant
+                or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+            ),
+            norm_weight=(
+                nxt._input_layernorm_weight_bf16
+                if nxt._input_layernorm_weight_bf16 is not None
+                else nxt.input_layernorm.weight
+            ),
+        )
+        assert mega_output is not None
+        mega_output.append((x, pre, post, comb))
+        return updated, ffn_pre
 
     def forward_hc_pre_from_prev(
         self,
@@ -3646,9 +3808,32 @@ class DeepseekV4DecoderLayer(nn.Module):
         combined_attn: Optional[torch.Tensor] = None,
         normalized_attn: Optional[torch.Tensor] = None,
         next_combined: Optional[list] = None,
+        mega_attn: Optional[tuple] = None,
+        mega_next_layer=None,
+        mega_output: Optional[list] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Layer forward where each sublayer consumes the previous sublayer's
         pre-mix. Returns (hidden_states, ffn_pre)."""
+        if (
+            self._can_use_mega_mhc(hidden_states, forward_batch)
+            and precomputed_attn is None
+            and combined_attn is None
+            and normalized_attn is None
+        ):
+            return self._forward_mega_mhc(
+                positions,
+                hidden_states,
+                input_ids,
+                forward_batch,
+                input_ids_global,
+                prev_pre,
+                mega_attn,
+                mega_next_layer,
+                mega_output,
+            )
+        assert mega_attn is None, (
+            "Mega-mHC boundary reached an incompatible consumer"
+        )
         if self.use_fused_mhc_pre:
             return self._forward_fused_mhc_pre(
                 positions, hidden_states, input_ids,
@@ -4606,6 +4791,7 @@ class DeepseekV4Model(nn.Module):
         saved_full = None
         prev_pre = None
         precomputed_attn = None
+        mega_attn = None
         combined_attn = None
         normalized_attn = None
         for i in range(self.start_layer, self.end_layer):
@@ -4713,6 +4899,26 @@ class DeepseekV4Model(nn.Module):
                     and not is_batch_invariant_mode_enabled()
                 ):
                     next_norm = norm
+            mega_output = []
+            mega_next_layer = None
+            current_mega = (
+                self.layers[i]._can_use_mega_mhc(
+                    hidden_states, forward_batch
+                )
+                and precomputed_attn is None
+                and combined_attn is None
+                and normalized_attn is None
+            )
+            if (
+                current_mega
+                and i + 1 < self.end_layer
+                and i + 1 != self.late_layer_start
+                and self.layers[i + 1].engram is None
+                and self.layers[i + 1]._can_use_mega_mhc(
+                    hidden_states, forward_batch
+                )
+            ):
+                mega_next_layer = self.layers[i + 1]
             with ctx:
                 hidden_states, prev_pre = self.layers[i].forward_hc_pre_from_prev(
                     positions=positions,
@@ -4727,7 +4933,11 @@ class DeepseekV4Model(nn.Module):
                     combined_attn=combined_attn,
                     normalized_attn=normalized_attn,
                     next_combined=next_combined,
+                    mega_attn=mega_attn,
+                    mega_next_layer=mega_next_layer,
+                    mega_output=mega_output,
                 )
+            mega_attn = mega_output[0] if mega_output else None
             precomputed_attn = next_input[0] if next_input else None
             combined_attn, normalized_attn = (
                 next_combined[0] if next_combined else (None, None)
