@@ -327,6 +327,7 @@ class DeepGemmMoeCompressedInfo(MoeQuantInfo):
     a13_scale: Optional[torch.Tensor] = None
     a2_scale: Optional[torch.Tensor] = None
     block_shape: Optional[List[int]] = None
+    use_packed_int8_dispatch: bool = False
 
 @dataclass
 class DeepGemmMoeQuantInfo(MoeQuantInfo):
@@ -1248,7 +1249,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         gateup_output = torch.empty(
             (num_groups, m, n), device=hidden_states_device, dtype=torch.bfloat16
         )
-        if self.use_fused_quant:
+        activation_is_packed = self.use_fused_quant or getattr(
+            quant_info, "use_packed_int8_dispatch", False
+        )
+        if activation_is_packed:
             gateup_input = hidden_states
         elif self.use_masked_int8_pack:
             # Pack the scales in the same kernel and skip the unused expert rows.

@@ -904,7 +904,9 @@ class CompressedTensorsConfig(QuantizationConfig):
             return CompressedTensorsW8A8Fp8MoE(weight_quant, input_quant)
         elif not _is_npu and self._is_dynamic_token_int8_w8a8(weight_quant, input_quant):
             logger.info_once("Using CompressedTensorsW8A8Int8DynamicMoE")
-            return CompressedTensorsW8A8Int8DynamicMoE(weight_quant, input_quant)
+            return CompressedTensorsW8A8Int8DynamicMoE(
+                weight_quant, input_quant, hf_config=(self.config or {}).get("hf_config")
+            )
         elif self._is_dynamic_token_w8a8(weight_quant, input_quant):
             if _is_npu:
                 logger.info_once("Using NPUCompressedTensorsW8A8Int8DynamicMoE")
