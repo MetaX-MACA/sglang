@@ -158,7 +158,8 @@ def handle_attention_fa3(attn, forward_batch):
 
 
 def handle_attention_flashmla(attn, forward_batch):
-    return _handle_attention_backend(attn, forward_batch, "flashmla")
+    # FlashMLA requires MLA-absorbed Q; generic MHA prefill emits raw 192-dim Q.
+    return _dispatch_mla_subtype(attn, forward_batch)
 
 
 def handle_attention_fa4(attn, forward_batch):

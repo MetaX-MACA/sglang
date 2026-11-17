@@ -107,7 +107,7 @@ def _uses_dcp_sharded_mla(attn, forward_batch: ForwardBatch) -> bool:
     return is_dcp_mla_decode_phase(forward_batch) or (
         get_parallel().dcp_enabled
         and attn.current_attention_backend == "flashmla"
-        and attn.kv_cache_dtype == "int8"
+        and attn.kv_cache_dtype in ("int8", "fp8_e4m3", "fp8_e5m2")
         and forward_batch.forward_mode.is_extend_without_speculative()
     )
 
@@ -840,7 +840,7 @@ class DeepseekMLAForwardMixin:
 
             flashmla_dcp_decode = (
                 self.current_attention_backend == "flashmla"
-                and self.kv_cache_dtype == "int8"
+                and self.kv_cache_dtype in ("int8", "fp8_e4m3", "fp8_e5m2")
                 and _uses_dcp_sharded_mla(self, forward_batch)
             )
             attn = self.attn_mqa_for_dcp_decode if flashmla_dcp_decode else self.attn_mqa
