@@ -410,6 +410,38 @@ class _SolAttnBackendResolver(_CudaAttentionBackendResolver):
             ) from e
 
 
+class _AbAttentionBackendResolver(_CudaAttentionBackendResolver):
+    backend = AttentionBackendEnum.AB_ATTN
+
+    @classmethod
+    def resolve(cls, platform) -> str:
+        try:
+            import os as _os
+            import sys as _sys
+
+            _dir = _os.environ.get("AB_ATTN_DIR", "")
+            if _dir and _os.path.isdir(_dir) and _dir not in _sys.path:
+                _sys.path.insert(0, _dir)
+            import ab_attention  # noqa: F401
+            from flash_attn import flash_attn_func  # noqa: F401
+
+            from sglang.multimodal_gen.runtime.layers.attention.backends.ab_attn import (  # noqa: F401
+                AbAttentionBackend,
+            )
+
+            return (
+                "sglang.multimodal_gen.runtime.layers.attention.backends."
+                "ab_attn.AbAttentionBackend"
+            )
+        except ImportError as e:
+            logger.error("Failed to import AB-Attention backend: %s", str(e))
+            raise ImportError(
+                "AB-Attention backend is not available. Install the "
+                "ab_attention wheel (or set AB_ATTN_DIR to an AB-Attention "
+                "repo checkout)."
+            ) from e
+
+
 class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.VMOBA_ATTN
 
@@ -615,6 +647,7 @@ _CUDA_ATTENTION_BACKEND_RESOLVERS = {
         _VMOBAAttentionBackendResolver,
         _BlockSparseAttentionBackendResolver,
         _SubBlockSparseAttentionBackendResolver,
+        _AbAttentionBackendResolver,
         _FlashAttention2BackendResolver,
         _FlashAttentionBackendResolver,
         _FP8FlashAttentionSM120BackendResolver,
