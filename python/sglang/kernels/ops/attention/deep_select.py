@@ -14,7 +14,8 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
     parallel_compile,
 )
-
+from sglang.srt.utils import is_maca
+_is_maca = is_maca()
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
@@ -274,6 +275,20 @@ def topk(
     False, which skips writing them and is about 10% faster.
     """
     assert hint is None, "hint is not supported"
+
+    if _is_maca:
+        from deep_select import topk as _ds_topk
+        _ds_topk(
+            input=input,
+            topk=topk,
+            end=end,
+            indices_type=indices_type,
+            output_idx=output_idx,
+            output_idx_offset=output_idx_offset,
+            idx_oob_fill_value=idx_oob_fill_value,
+        )
+        return None, output_idx
+
     return _launch_topk_impl(
         input,
         topk,
@@ -316,6 +331,21 @@ def topk_page_transform(
     This is the narrow case of :func:`topk`: int32 indices, no values, no
     value sort. Returns the int32 ``[rows, topk]`` indices.
     """
+
+    if _is_maca:
+        from deep_select import topk_page_transform as _ds_topk_page_transform
+        return _ds_topk_page_transform(
+            input=input,
+            topk=topk,
+            page_table=page_table,
+            page_size=page_size,
+            end=end,
+            sorted_index=sorted_index,
+            output_idx=output_idx,
+            idx_oob_fill_value=idx_oob_fill_value,
+            abort_when_nan_found=abort_when_nan_found
+        )
+
     _, indices = _launch_topk_impl(
         input,
         topk,
