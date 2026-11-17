@@ -248,6 +248,12 @@ class InvariantCheckLevel(IntEnum):
     STRICT = 2
 
 
+class TopKExactness(IntEnum):
+    FAST = 0
+    EXACT = 1
+    DETERMINISTIC = 2
+
+
 class Envs:
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
@@ -1386,6 +1392,8 @@ class Envs:
     # and benchmarks at parity, so this is a consolidation escape hatch, not a perf flip.
     SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK = EnvBool(False)
     SGLANG_OPT_USE_TOPK_V2 = EnvBool(False)
+    # Compile-time top-k contract: fast, exact values, or deterministic index ties.
+    SGLANG_TOPK_V2_MODE = EnvInt(TopKExactness.EXACT)
 
     # ===================================================================
     # Kernel selection and fused backends
@@ -1981,6 +1989,7 @@ class Envs:
     SGLANG_WEIGHT_CACHE_READY_TEMPLATE = EnvStr(
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
+
 
 envs = Envs()
 EnvField._allow_set_name = False

@@ -21,6 +21,7 @@ from torch import nn
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.srt.configs.kimi_k3 import KimiK3Config
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
+from sglang.srt.configs.model_config import is_kimi_k31
 from sglang.srt.distributed import (
     divide,
     tensor_model_parallel_all_reduce,
@@ -43,6 +44,7 @@ from sglang.srt.layers.cp.interleave import (
     cp_interleave_to_sequence_order,
     cp_sequence_to_interleave_order,
 )
+from sglang.srt.layers.dcp.layout import set_dsa_shards_index_k
 from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metadata
 from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
@@ -157,9 +159,9 @@ from sglang.srt.utils.common import (
     BumpAllocator,
     add_prefix,
     get_bool_env_var,
+    get_int_env_var,
     rank0_log,
     set_weight_attrs,
-    get_int_env_var,
 )
 
 logger = logging.getLogger(__name__)
@@ -172,6 +174,7 @@ _is_npu = is_npu()
 _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
 _k3_attn_tp_sharded_shared_experts = envs.SGLANG_K3_ATTN_TP_SHARDED_SHARED_EXPERTS.get()
 _k3_attn_tp_sharded_latent_proj = envs.SGLANG_K3_ATTN_TP_SHARDED_LATENT_PROJ.get()
+
 
 def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
@@ -305,6 +308,7 @@ def _dense_mlp_parallel_group() -> str:
         if get_parallel().enable_dense_mlp_attn_tp and is_dp_attention_enabled()
         else "tp"
     )
+
 
 _attn_tp_sharded_bufs: dict = {}
 
@@ -566,6 +570,8 @@ class _AttnTpShardedLatentProj(nn.Module):
         gathered = self._all_gather(x)
         partial = self._partial(gathered)
         return self._reduce_partial(partial, n), None
+
+
 class KimiK3MLP(nn.Module):
     """K3 MLP; SiLU or SiTU activation."""
 
@@ -852,9 +858,7 @@ class KimiK3MoE(nn.Module):
 
         self._ep_a2a = _uses_ep_a2a()
         _a2a_backend = get_moe_a2a_backend()
-        attn_tp_sharded_a2a = (
-            _a2a_backend.is_megamoe() or _a2a_backend.is_deepep()
-        )
+        attn_tp_sharded_a2a = _a2a_backend.is_megamoe() or _a2a_backend.is_deepep()
 
         # Defer the trtllm-gen finalize (top-k weighted unpermute) into the
         # push all-reduce's staging pass (k3_ar_fusion.finalize_all_reduce_push_norm)
@@ -875,12 +879,10 @@ class KimiK3MoE(nn.Module):
             shared_tp = parallel.attn_tp_size
         if requested_shared_tp is not None and not self._ep_a2a:
             raise ValueError("Independent shared-expert TP requires an EP a2a backend.")
-        
+
         # Shared experts (operate in original hidden_size space).
         self._attn_tp_sharded_shared_experts = (
-            attn_tp_sharded_a2a
-            and not _is_npu
-            and _k3_attn_tp_sharded_shared_experts
+            attn_tp_sharded_a2a and not _is_npu and _k3_attn_tp_sharded_shared_experts
         )
         # NPU compatibility mode keeps DeepEP's DP-local token dispatch but
         # uses the original TP-sharded shared MLP. Gather only that branch's
@@ -1464,6 +1466,7 @@ class KimiK3MoE(nn.Module):
         hidden_states: torch.Tensor,
         *,
         prefix_sum: Optional[torch.Tensor],
+        valid_token_count: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Front section with three separate GEMMs, each reading
         hidden_states: shared-expert MLP, router gate, latent down-proj."""
@@ -2636,6 +2639,8 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         # The fused Ascend split+RMSNorm path is not numerically equivalent for
         # Kimi-K3. Other MLA models retain the existing fused fast path.
         self._disable_npu_fused_split_qk_norm = True
+        if is_kimi_k31(config) and get_parallel().attn_dcp_size > 1:
+            set_dsa_shards_index_k()
         super().__init__(
             layer_id=layer_idx,
             hidden_size=config.hidden_size,
@@ -4441,6 +4446,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
             # even though it discards every language-model tensor.
             for _ in stream_language_weights():
                 pass
+
 
 class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
     pass

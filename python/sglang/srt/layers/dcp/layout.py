@@ -17,7 +17,16 @@ the owner-rule local-index filter."""
 
 import torch
 
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_flags, get_parallel
+
+
+def set_dsa_shards_index_k() -> None:
+    """Mark index-K as token-sharded before pools and backends are built."""
+    get_flags().dp.dsa_shards_index_k = True
+
+
+def dsa_shards_index_k() -> bool:
+    return get_flags().dp.dsa_shards_index_k and get_parallel().attn_dcp_size > 1
 
 
 def get_dcp_lens(
