@@ -881,13 +881,18 @@ def _fused_moe_kernel_sequence(
         elif use_int4_w4a8:
             K = w2.shape[1]
             w1_view = w1.view(dtype=torch.quint4x2)
-            qcurr_hidden_states, _ = per_token_quant_int8(hidden_states)
+            hidden_states_int8 = torch.empty_strided(
+                hidden_states.shape,
+                hidden_states.stride(),
+                dtype=torch.int8,
+                device=hidden_states.device,
+            )
             kernel_m = gemm.get_kernel_m(
-                qcurr_hidden_states,
+                hidden_states_int8,
                 w1_view,
                 intermediate_cache1,
                 w1_view.size(0),
-                qcurr_hidden_states.size(0),
+                hidden_states_int8.shape[0],
                 N,
                 K,
                 topk_ids.shape[1],
