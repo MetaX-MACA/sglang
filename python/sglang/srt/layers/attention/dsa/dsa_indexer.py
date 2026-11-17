@@ -217,6 +217,11 @@ FLOAT8_TYPES = {
 }
 
 DUAL_STREAM_TOKEN_THRESHOLD = 1024 if _is_cuda else 0
+_INDEXER_LOGITS_KWARGS = (
+    {"backend": "maca_c" if envs.MX_USE_INDEXER_LOGITS_OPT.get() else "triton"}
+    if is_maca()
+    else {}
+)
 # decode rows up to which the merged [wk | weights_proj] GEMM uses tiny_gemm
 # (cuBLAS beyond: same at 32 rows, faster at 48+ on B300)
 _MERGED_K_GATE_MAX_M = 16
@@ -756,9 +761,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _project_head_gates(
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
     ) -> torch.Tensor:
-        # aiter (ROCm gfx95): extract the passthrough bf16 tensor from the
-        # 3-tuple (fp8, scale, bf16) produced by fused_rms_fp8_group_quant,
-        # avoiding an expensive FP8-to-bf16 dequantization.
+        # Fused RMSNorm preserves BF16 for the gate projection in slot 2.
         if isinstance(x, tuple) and len(x) == 3:
             x = x[2]
         if _is_cuda:
@@ -846,6 +849,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
 
     def _fused_k_weights(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(x, tuple) and len(x) == 3:
+            x = x[2]
         # [key | head gate] output of a merged wk / weights_proj GEMM
         if self.use_dsa_indexer_fusion:
             kw = self.wk_weights_proj(x)[0]
@@ -1377,6 +1382,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # num_tokens (graph split-op contract) slices q/k/positions/out_cache_loc
         # to the unpadded count; the returned q_fp8/weights are sliced to match.
+        if isinstance(x, tuple) and len(x) == 3:
+            x = x[2]
         out_cache_loc = forward_batch.out_cache_loc
         if num_tokens is not None:
             positions = positions[:num_tokens]
@@ -2897,6 +2904,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         act_quant = self._get_index_cache_quantizer()
 
+        x_activation = x
         if isinstance(x, tuple):
             x = x[-1]
         if isinstance(q_lora, tuple):
@@ -3041,11 +3049,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 else pcg_dsa_indexer_prefill_split
             )
             # ROCm aiter fused RMSNorm+quant hands over (x, x_s[, x_bf16]).
-            x_parts = x if isinstance(x, tuple) else (x,)
+            # 0.5.21 passes the preserved BF16 when that tuple has 3 tensors.
+            x_parts = (
+                x_activation if isinstance(x_activation, tuple) else (x_activation,)
+            )
+            if len(x_parts) == 3:
+                x_parts = (x_parts[2],)
             graph_dispatch_fn(
                 layer_id=layer_id,
                 x=x_parts[0],
-                q_lora=q_lora,
+                q_lora=(
+                    q_lora[2]
+                    if isinstance(q_lora, tuple) and len(q_lora) == 3
+                    else q_lora
+                ),
                 positions=positions,
                 topk_result=topk_result,
                 x_s=x_parts[1] if len(x_parts) > 1 else None,
@@ -3075,7 +3092,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.alt_stream.wait_stream(current_stream)
             if not self.use_dsa_indexer_fusion:
                 if weights_proj_lora:
-                    weights = self.weights_proj(x)[0].float() * self.n_heads**-0.5
+                    weights = self.weights_proj(
+                        x[2] if isinstance(x, tuple) and len(x) == 3 else x
+                    )[0].float() * self.n_heads**-0.5
                 else:
                     weights = self._project_and_scale_head_gates(x)
             query, key, weights_raw = self._get_q_k_bf16(

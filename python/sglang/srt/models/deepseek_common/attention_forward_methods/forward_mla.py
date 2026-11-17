@@ -505,7 +505,11 @@ class DeepseekMLAForwardMixin:
         self._q8kv8_qprep_overlap_pending = False
         self._kv_cache_saved_early = False
         attention_output_gate = (
-            self.prepare_attention_output_gate(hidden_states)
+            self.prepare_attention_output_gate(
+                hidden_states[2]
+                if isinstance(hidden_states, tuple) and len(hidden_states) == 3
+                else hidden_states
+            )
             if hasattr(self, "prepare_attention_output_gate")
             else None
         )
