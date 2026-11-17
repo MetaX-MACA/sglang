@@ -1260,7 +1260,8 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
             input_2d,
             block_size[1],
             column_major_scales=True,
-            scale_tma_aligned=True,
+            # MACA consumes packed column scales; its AOT cast cannot write padding.
+            scale_tma_aligned=not _is_maca,
             scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
         )
     else:

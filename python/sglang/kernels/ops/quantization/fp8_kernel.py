@@ -639,10 +639,10 @@ def create_per_token_group_quant_fp8_output_scale(
             ).transpose(-1, -2)[..., : x_shape[-2], :]
         else:
             return torch.empty(
-                (x_shape[-1] // group_size,) + x_shape[:-1],
+                x_shape[:-2] + (x_shape[-1] // group_size, x_shape[-2]),
                 device=device,
                 dtype=torch.float32,
-            ).permute(-1, -2)
+            ).transpose(-1, -2)
     else:
         return torch.empty(
             x_shape[:-1] + (x_shape[-1] // group_size,),
@@ -661,14 +661,32 @@ def per_token_cast_to_fp8(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     ), (x_amax / fp8_max).view(m, n // 128)
 
 
-def per_token_cast_to_fp8_3d(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def per_token_cast_to_fp8_3d(
+    x: torch.Tensor,
+    column_major_scales: bool = False,
+    scale_tma_aligned: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
     assert x.dim() == 3, f"Input tensor must be 3D, got shape {x.shape}"
     num_groups, m, n = x.shape
     assert n % 128 == 0, f"Input size(2) must be divisible by 128, got {n}"
+    if column_major_scales and scale_tma_aligned and m % 4:
+        raise ValueError("MACA AOT FP8 cast does not support padded scale strides")
     quant = torch.empty_like(x, dtype=fp8_dtype)
-    scales = torch.empty((num_groups, m, n // 128), device=x.device, dtype=torch.float32)
+    scales = create_per_token_group_quant_fp8_output_scale(
+        x.shape,
+        x.device,
+        group_size=128,
+        column_major_scales=column_major_scales,
+        scale_tma_aligned=scale_tma_aligned,
+        scale_ue8m0=False,
+    )
     for group in range(num_groups):
-        if _mcoplib_per_token_cast_to_fp8 is not None and m > 0:
+        if column_major_scales:
+            if m > 0:
+                torch.ops.sgl_kernel.per_token_cast_to_fp8.default(
+                    quant[group], scales[group], x[group], True
+                )
+        elif _mcoplib_per_token_cast_to_fp8 is not None and m > 0:
             _mcoplib_per_token_cast_to_fp8(quant[group], scales[group], x[group])
         else:
             quant[group], scales[group] = per_token_cast_to_fp8(x[group])
@@ -786,7 +804,7 @@ def sglang_per_token_group_quant_fp8(
         # would need arbitrary group sizes.
         return sglang_per_token_quant_fp8(x)
 
-    # MACA's 128-element FP8 quantizer emits row-major fp32 scales.
+    # MACA's 128-element AOT quantizer supports row/column-major FP32 scales.
     # Keep the general kernel path for other group sizes and fused/masked modes.
     if (
         _is_maca
@@ -794,22 +812,31 @@ def sglang_per_token_group_quant_fp8(
         and not (scale_tma_aligned or scale_ue8m0 or fuse_silu_and_mul)
         and masked_m is None
     ):
+        use_column_major_scales = (
+            column_major_scales or envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
+        )
         if x.dim() == 3:
-            return per_token_cast_to_fp8_3d(x)
+            return per_token_cast_to_fp8_3d(
+                x, use_column_major_scales, scale_tma_aligned
+            )
         if x.dim() == 2:
+            if use_column_major_scales:
+                x_q = torch.empty_like(x, dtype=fp8_dtype)
+                x_s = create_per_token_group_quant_fp8_output_scale(
+                    x.shape,
+                    x.device,
+                    group_size=group_size,
+                    column_major_scales=True,
+                    scale_tma_aligned=scale_tma_aligned,
+                    scale_ue8m0=False,
+                )
+                if x.shape[0] > 0:
+                    torch.ops.sgl_kernel.per_token_cast_to_fp8.default(
+                        x_q, x_s, x, True
+                    )
+                return x_q, x_s
             if _mcoplib_per_token_cast_to_fp8 is not None and x.shape[0] > 0:
                 x_q = torch.empty_like(x, dtype=fp8_dtype)
-                if column_major_scales or envs.MX_TRANS_FP8_SCALE_LAYOUT.get():
-                    # Column-major scale layout (opt-in): allocate the
-                    # transposed scale up front and let the op fill it
-                    # directly, so a later scale.T.contiguous() is a no-op.
-                    x_s = torch.empty(
-                        (x.shape[1] // group_size, x.shape[0]),
-                        device=x.device,
-                        dtype=torch.float32,
-                    ).transpose(-1, -2)
-                    _mcoplib_per_token_cast_to_fp8(x_q, x_s, x, True)
-                    return x_q, x_s
                 x_s = torch.empty(
                     (x.shape[0], x.shape[1] // group_size),
                     device=x.device,

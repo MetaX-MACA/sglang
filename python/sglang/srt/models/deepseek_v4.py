@@ -103,7 +103,7 @@ from sglang.srt.layers.layer_boundary.adapters.context_parallel import (
     dsa_cp_gather_hidden_states,
     dsa_cp_reduce_scatter_hidden_states,
 )
-from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.layernorm import RMSNorm, mx_can_use_group_fp8_quant
 from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.moe import get_moe_a2a_backend, should_use_dp_reduce_scatterv
@@ -867,7 +867,7 @@ class MqaAttentionBase(nn.Module):
             self.q_lora_rank, 
             eps=self.eps,
             fused_quant=self.fused_quant,
-            return_quant_tuple=envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get(),
+            return_quant_tuple=mx_can_use_group_fp8_quant(quant_config),
         )
         self.wq_b = ColumnParallelLinear(
             self.q_lora_rank,
@@ -2675,7 +2675,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             config.hidden_size,
             eps=config.rms_norm_eps,
             fused_quant=self.fused_quant or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get(),
-            return_quant_tuple=envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get(),
+            return_quant_tuple=mx_can_use_group_fp8_quant(quant_config),
         )
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size,
@@ -2699,7 +2699,11 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.rms_norm_eps = config.rms_norm_eps
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
         self.use_fused_mhc_post_pre = (
-            is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
+            (is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu())
+            and not (
+                envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get()
+                and mx_can_use_group_fp8_quant(quant_config)
+            )
         )
         # The fused post+pre boundary bakes in the same-sublayer pre-mix.
         self.hc_pre_from_prev_sublayer = config.hc_pre_from_prev_sublayer
@@ -2716,7 +2720,13 @@ class DeepseekV4DecoderLayer(nn.Module):
             )
         self._input_layernorm_weight_bf16 = None
         self._post_attention_layernorm_weight_bf16 = None
-        self.use_fused_mhc_pre = envs.MX_ENABLE_FUSE_MHC_PRE.get()
+        self.use_fused_mhc_pre = (
+            envs.MX_ENABLE_FUSE_MHC_PRE.get()
+            and not (
+                envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get()
+                and self.input_layernorm.return_quant_tuple
+            )
+        )
 
     def _build_self_attn(
         self,
@@ -3088,7 +3098,11 @@ class DeepseekV4DecoderLayer(nn.Module):
                         )
                     else:
                         hidden_states = self.input_layernorm(hidden_states)
-                        x_quant = None
+                        if isinstance(hidden_states, tuple):
+                            x_quant = hidden_states[:2]
+                            hidden_states = hidden_states[2]
+                        else:
+                            x_quant = None
                 else:
                     x_quant = None
             else:
@@ -3112,7 +3126,11 @@ class DeepseekV4DecoderLayer(nn.Module):
                         )
                     else:
                         hidden_states = self.input_layernorm(hidden_states)
-                        x_quant = None
+                        if isinstance(hidden_states, tuple):
+                            x_quant = hidden_states[:2]
+                            hidden_states = hidden_states[2]
+                        else:
+                            x_quant = None
                 else:
                     x_quant = None
         else:
@@ -4092,7 +4110,11 @@ class DeepseekV4DecoderLayer(nn.Module):
                 )
             else:
                 hidden_states = self.input_layernorm(hidden_states)
-                x_quant = None
+                if isinstance(hidden_states, tuple):
+                    x_quant = hidden_states[:2]
+                    hidden_states = hidden_states[2]
+                else:
+                    x_quant = None
         else:
             x_quant = None
 
@@ -4444,7 +4466,11 @@ class DeepseekV4Model(nn.Module):
             )
 
         self.use_fused_mhc_post_pre = (
-            is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
+            (is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu())
+            and not (
+                envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get()
+                and mx_can_use_group_fp8_quant(quant_config)
+            )
         )
 
         self.dspark_layers_to_capture: Optional[List[int]] = None

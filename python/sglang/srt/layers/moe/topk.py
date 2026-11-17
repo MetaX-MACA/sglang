@@ -141,7 +141,7 @@ _is_maca = is_maca()
 _use_mcoplib_grouped_topk = envs.MX_USE_MCOPLIB_GROUPED_TOPK.get()
 _mcoplib_grouped_topk_op = None
 
-if _use_mcoplib_grouped_topk:
+if _is_maca and _use_mcoplib_grouped_topk:
     try:
         import mcoplib._moe_C  # Registers the native router with torch.ops.
 
@@ -1754,6 +1754,34 @@ def biased_grouped_topk_gpu(
     )
     dynamic_bias = correction_bias.ndim == 2
 
+    if (
+        _is_maca
+        and _use_mcoplib_grouped_topk
+        and not dynamic_bias
+        and num_expert_group == 1
+        and topk_group == 1
+        and num_fused_shared_experts == 0
+        and num_experts <= 512
+        and topk <= 8
+        and num_tokens > 0
+    ):
+        scaling = (
+            routed_scaling_factor
+            if apply_routed_scaling_factor_on_output
+            and routed_scaling_factor is not None
+            else 1.0
+        )
+        return _mcoplib_grouped_topk_op(
+            gating_output.to(torch.float32).contiguous(),
+            num_expert_group,
+            topk_group,
+            topk,
+            renormalize,
+            scaling,
+            correction_bias.to(torch.float32).contiguous(),
+            1,
+        )
+
     # topk for routed experts only (shared experts are appended separately below)
     topk_routed = topk - num_fused_shared_experts
     # The JIT router accepts one shared bias vector, not per-token bias rows.
@@ -2045,23 +2073,6 @@ def biased_grouped_topk_gpu(
             and num_experts <= 512
             and topk <= 32
         ):
-            if _use_mcoplib_grouped_topk and topk <= 8 and num_tokens > 0:
-                scaling = (
-                    routed_scaling_factor
-                    if apply_routed_scaling_factor_on_output
-                    and routed_scaling_factor is not None
-                    else 1.0
-                )
-                return _mcoplib_grouped_topk_op(
-                    gating_output.to(torch.float32).contiguous(),
-                    num_expert_group,
-                    topk_group,
-                    topk,
-                    renormalize,
-                    scaling,
-                    correction_bias.to(torch.float32).contiguous(),
-                    1,
-                )
             # Ungrouped sigmoid (num_expert_group == 1): use the unified Triton
             # router, which subsumes the jit grouped_topk.cuh kernel here.
             if _is_maca:

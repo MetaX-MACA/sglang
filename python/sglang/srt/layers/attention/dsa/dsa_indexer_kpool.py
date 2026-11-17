@@ -11,6 +11,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     DUAL_STREAM_TOKEN_THRESHOLD,
+    _INDEXER_LOGITS_KWARGS,
     BaseIndexerMetadata,
     rotate_activation,
 )
@@ -166,7 +167,12 @@ class IndexerKPool(MultiPlatformOp):
         self.q_lora_rank = q_lora_rank
         self.layer_id = layer_id
         self.alt_stream = (
-            None if envs.MX_DISABLE_INDEXER_POLL_ALT_STREAM.get() else alt_stream
+            None
+            if (
+                envs.MX_DISABLE_INDEXER_ALT_STREAM.get()
+                or envs.MX_DISABLE_INDEXER_POLL_ALT_STREAM.get()
+            )
+            else alt_stream
         )
         self.compress_gate_stream = None
         self.skip_rope = skip_rope
@@ -976,7 +982,13 @@ class IndexerKPool(MultiPlatformOp):
             return logits
 
         return deep_gemm.fp8_mqa_logits(
-            q_fp8, (k_fp8, k_scale), weights, starts, ends, clean_logits=clean_logits
+            q_fp8,
+            (k_fp8, k_scale),
+            weights,
+            starts,
+            ends,
+            clean_logits=clean_logits,
+            **_INDEXER_LOGITS_KWARGS,
         )
 
     @staticmethod
@@ -1132,6 +1144,7 @@ class IndexerKPool(MultiPlatformOp):
                 pool_schedule_metadata,
                 pool_max_seq_len,
                 clean_logits=False,
+                **(_INDEXER_LOGITS_KWARGS if kv_cache.dtype == torch.uint8 else {}),
             )
 
         page_table_1, topk_offsets, _ = self._kpool_fused_topk_mapping(metadata)
@@ -1744,6 +1757,11 @@ class IndexerKPool(MultiPlatformOp):
         layer_id: int,
         return_indices: bool = True,
     ) -> Optional[torch.Tensor]:
+        # Compression and head gates consume the preserved BF16 side outputs.
+        if isinstance(x, tuple) and len(x) == 3:
+            x = x[2]
+        if isinstance(q_lora, tuple) and len(q_lora) == 3:
+            q_lora = q_lora[2]
         if (
             is_in_breakable_cuda_graph()
             and forward_batch.forward_mode.is_extend_without_speculative()
