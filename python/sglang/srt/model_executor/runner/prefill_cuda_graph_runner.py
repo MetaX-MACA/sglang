@@ -946,7 +946,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # zero local tokens) fall back to eager to avoid hanging ranks.
         # MegaMoE graphs without a captured DP gather tolerate per-rank buckets
         # and an eager idle rank; graphs with one fall through to the check.
-        global_num_tokens = forward_batch.global_num_tokens_cpu
+        # prepare_mlp_sync_batch overwrites global_num_tokens_cpu with padded
+        # counts. Test the original counts so padding cannot hide idle ranks.
+        global_num_tokens = getattr(
+            forward_batch, "original_global_num_tokens_cpu", None
+        )
+        if global_num_tokens is None:
+            global_num_tokens = forward_batch.global_num_tokens_cpu
         if global_num_tokens is None:
             return False
         if prefill_graph_tolerates_sum_len():

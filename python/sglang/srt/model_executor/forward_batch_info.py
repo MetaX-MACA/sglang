@@ -1720,6 +1720,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if (
             self.can_run_dp_prefill_cuda_graph
             and self.is_extend_in_batch
+            # Keep sparse-DP batches on the eager padding path. Otherwise
+            # MAX_LEN erases zero-token ranks before graph eligibility checks,
+            # while DSA idle ranks remain IDLE instead of replaying the graph.
+            and all(num_tokens > 0 for num_tokens in global_num_tokens)
             and prefill_cg.bs
             and max(global_num_tokens) <= max(prefill_cg.bs)
             and not prefill_graph_tolerates_sum_len()
