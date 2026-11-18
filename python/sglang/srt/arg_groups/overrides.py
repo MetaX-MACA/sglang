@@ -543,6 +543,12 @@ def _dsa_index_cache_dtype_default(view: Any) -> dict:
     if not is_deepseek_dsa(hf_config):
         return {}
 
+    if get_platform().is_maca:
+        from sglang.srt.layers.attention.dsa.utils import get_nsa_index_cache_dtype
+
+        # KPool must read the same dtype that DSATokenToKVPool allocates.
+        envs.SGLANG_DSA_INDEX_CACHE_TYPE.set(get_nsa_index_cache_dtype())
+        return {}
     if envs.SGLANG_DSA_INDEX_CACHE_TYPE.is_set():
         return {}
     

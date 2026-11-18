@@ -3206,7 +3206,12 @@ class DeepseekSparseAttnBackend(
         # dequantize the selected KV rows to bf16, mirroring the
         # flashmla_sparse decode branch.
         kv_cache_is_fp8 = self.dsa_kv_cache_store_fp8
-        if kv_cache_is_fp8 and not _support_fp8_mma(torch.cuda.current_device()):
+        # Native packed INT8 FlashMLA expects a 64-element BF16 RoPE tail
+        # (656 bytes per row). No-RoPE INT8 rows occupy only 528 bytes.
+        native_int8 = self.dsa_kv_cache_store_int8 and self.qk_rope_head_dim == 64
+        if (self.dsa_kv_cache_store_int8 and not native_int8) or (
+            kv_cache_is_fp8 and not _support_fp8_mma(torch.cuda.current_device())
+        ):
             kv_cache, page_table_1 = _dequantize_selected_kv_cache_for_flashmla_kv(
                 kv_cache, page_table_1, self.real_page_size
             )
@@ -3243,7 +3248,8 @@ class DeepseekSparseAttnBackend(
         )  # requirement of FlashMLA decode kernel
 
         flashmla_opt = get_bool_env_var("MX_ENABLE_FLASH_MLA_OPT", default="true")
-
+        # The vendor ABI uses the same packed-cache flag for FP8 and INT8.
+        packed_kv = kv_cache_is_fp8 or native_int8
         if flashmla_opt:
             decode_mask = (indices != -1).all(dim=-1, keepdim=True)
             o, _ = flash_mla_with_kvcache(
@@ -3260,7 +3266,7 @@ class DeepseekSparseAttnBackend(
                 block_table=torch.empty(
                     (q_all.shape[0], 0), dtype=torch.int32, device=q_all.device
                 ),
-                is_fp8_kvcache=kv_cache_is_fp8,
+                is_fp8_kvcache=packed_kv,
             )
         else:
             o, _ = flash_mla_with_kvcache(
@@ -3276,7 +3282,7 @@ class DeepseekSparseAttnBackend(
                 block_table=torch.empty(
                     (q_all.shape[0], 0), dtype=torch.int32, device=q_all.device
                 ),
-                is_fp8_kvcache=kv_cache_is_fp8,
+                is_fp8_kvcache=packed_kv,
             )
 
         if target_q_heads != num_q_heads:
