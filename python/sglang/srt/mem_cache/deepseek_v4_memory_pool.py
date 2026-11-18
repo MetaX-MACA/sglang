@@ -685,9 +685,7 @@ class DeepSeekV4IndexerPool(KVCache):
         elif kind.is_int8:
             from sglang.kernels.ops.attention.dsv4.fp4_indexer import gather_int8_index_k
             self.index_k_gather_fn = gather_int8_index_k
-        else:
-            raise ValueError(f"unsupported dsv41 index cache kind: {kind!r}")
-        
+
         self._create_buffer()
 
     def get_bytes_per_token(self) -> int:
