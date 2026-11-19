@@ -356,7 +356,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
             device="cuda",
         )
         self.cuda_graph_num_splits = torch.empty(
-            metadata_rows + 1,
+            (metadata_rows if self.is_fp8_kvcache else max_bs) + 1,
             dtype=torch.int32,
             device="cuda",
         )
@@ -619,14 +619,9 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
             # Metadata is flattened to (request, query-position) for verify.
             bs = self.forward_metadata.seq_lens_k.numel()
         k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
-
-        q_head_num = q.shape[-2] if q.ndim >= 3 else 1
-        if q.shape[-1] != self.kv_cache_dim:
-            raise RuntimeError(
-                f"FlashMLA Q head dim mismatch: got q.shape={tuple(q.shape)}, expected last dim {self.kv_cache_dim}"
-            )
-        reshape_q = q.reshape(bs, -1, q_head_num, self.kv_cache_dim)
+        
         if self.is_int8_kvcache:
+            reshape_q = q.view(bs, -1, layer.tp_q_head_num, layer.head_dim)
             local_lens = (
                 self.forward_metadata.seq_lens_k
                 if self.dcp_world_size > 1
@@ -660,6 +655,12 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 return o.view(-1, layer.tp_q_head_num * layer.v_head_dim), lse
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         if self.is_fp8_kvcache:
+            q_head_num = q.shape[-2] if q.ndim >= 3 else 1
+            if q.shape[-1] != self.kv_cache_dim:
+                raise RuntimeError(
+                    f"FlashMLA FP8 Q head dim mismatch: got q.shape={tuple(q.shape)}, expected last dim {self.kv_cache_dim}"
+                )
+            reshape_q = q.reshape(bs, -1, q_head_num, layer.head_dim)
             if layer.k_scale is not None:
                 q_scale = layer.k_scale
                 descale_q = layer.k_scale.reshape(1)
@@ -703,6 +704,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 return o.view(-1, q_head_num * layer.v_head_dim), lse
             return o.view(-1, q_head_num * layer.v_head_dim)
         else:
+            reshape_q = q.view(bs, -1, layer.tp_q_head_num, layer.head_dim)
             # todo: need check all causal True or False?
             o, lse = flash_mla_with_kvcache(
                 q=reshape_q,
@@ -732,7 +734,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         forward_batch: ForwardBatch,
         save_kv_cache: bool = True,
     ):
-        if self.is_quantized_kvcache and self.dcp_world_size > 1:
+        if self.is_fp8_kvcache and self.dcp_world_size > 1:
             # DCP needs one local-KV row per query so the model can merge
             # per-rank output with the returned local LSE.
             return self.forward_decode(q, k, v, layer, forward_batch, save_kv_cache)
@@ -813,7 +815,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                     layer, forward_batch.out_cache_loc, k, v
                 )
 
-            q = q.reshape(-1, layer.tp_q_head_num, self.kv_cache_dim)
+            q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
             k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
             k_cache = k_cache.view(-1, PAGE_SIZE, 1, self.kv_cache_dim)
             block_table = self.forward_metadata.block_kv_indices
@@ -829,7 +831,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 if query_len:
                     o, _ = flash_mla_with_kvcache(
                         q=q[offset:end_offset].view(
-                            batch_size, query_len, layer.tp_q_head_num, self.kv_cache_dim
+                            batch_size, query_len, layer.tp_q_head_num, layer.head_dim
                         ),
                         k_cache=k_cache,
                         block_table=block_table[row:end_row],
@@ -863,12 +865,12 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
             if forward_batch.forward_mode.is_draft_extend_v2():
                 # prepare_for_draft_extend always emits the fixed q window.
                 window = self.num_draft_tokens
-                q_3d = q.view(-1, layer.tp_q_head_num, self.kv_cache_dim)
+                q_3d = q.view(-1, layer.tp_q_head_num, layer.head_dim)
                 assert q_3d.shape[0] == bs * window
                 reshape_q = q_3d.view(bs, window, *q_3d.shape[1:])
                 cache_seqlens = self.forward_metadata.seq_lens_k
             else:
-                reshape_q = q.view(bs, -1, layer.tp_q_head_num, self.kv_cache_dim)
+                reshape_q = q.view(bs, -1, layer.tp_q_head_num, layer.head_dim)
                 cache_seqlens = (
                     forward_batch.seq_lens.to(torch.int32) + self.num_draft_tokens
                 )
