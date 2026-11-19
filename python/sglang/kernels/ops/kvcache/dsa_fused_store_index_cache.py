@@ -29,7 +29,8 @@ logger = logging.getLogger(__name__)
 
 @cache_once
 def _jit_dsa_fused_store_module(
-    key_dtype: torch.dtype, indices_dtype: torch.dtype, page_size: int
+    key_dtype: torch.dtype, indices_dtype: torch.dtype, page_size: int,
+    cache_dtype: torch.dtype = torch.uint8, round_scale: bool = False,
 ) -> Module:
     """
     Build a JIT module that exposes:
@@ -37,7 +38,10 @@ def _jit_dsa_fused_store_module(
           input_bf16, index_k_with_scale_u8, loc_i64, dcp_size, dcp_rank
       )
     """
-    args = make_cpp_args(key_dtype, indices_dtype, page_size, is_arch_support_pdl())
+    args = make_cpp_args(
+        key_dtype, indices_dtype, page_size, is_arch_support_pdl(),
+        cache_dtype == torch.int8, round_scale,
+    )
     return load_jit(
         "fused_store_index_k_cache",
         *args,
@@ -56,11 +60,12 @@ def _jit_dsa_fused_store_module(
 
 @cache_once
 def can_use_dsa_fused_store(
-    key_dtype: torch.dtype, indices_dtype: torch.dtype, page_size: int
+    key_dtype: torch.dtype, indices_dtype: torch.dtype, page_size: int,
+    cache_dtype: torch.dtype = torch.uint8, round_scale: bool = False,
 ) -> bool:
     logger = logging.getLogger(__name__)
     try:
-        _jit_dsa_fused_store_module(key_dtype, indices_dtype, page_size)
+        _jit_dsa_fused_store_module(key_dtype, indices_dtype, page_size, cache_dtype, round_scale)
         return True
     except Exception as e:
         logger.warning(f"Failed to load dsa fused store JIT kernel: {e}")
@@ -75,9 +80,10 @@ def fused_store_index_k_cache(
     page_size: int = 64,
     dcp_size: int = 1,
     dcp_rank: int = 0,
+    round_scale: bool = False,
 ) -> None:
     """
-    Fused: quantize bf16 key (N,128) -> fp8 + fp32 scale and write into DSATokenToKVPool.index_k_with_scale_buffer.
+    Fused: quantize bf16 key (N,128) -> fp8/int8 + fp32 scale and write into DSATokenToKVPool.index_k_with_scale_buffer.
 
     key:            (num_tokens, 128) bf16 (or reshapeable to it)
     index_k_with_scale:  (num_pages, 64*(128+4)) uint8, one row per page; rows
@@ -97,7 +103,7 @@ def fused_store_index_k_cache(
 
     # 2) dtypes
     assert key.dtype == torch.bfloat16, f"{key.dtype=}"
-    assert index_k_with_scale.dtype == torch.uint8, f"{index_k_with_scale.dtype=}"
+    assert index_k_with_scale.dtype in (torch.uint8, torch.int8), f"{index_k_with_scale.dtype=}"
     assert out_cache_loc.dtype == torch.int64, f"{out_cache_loc.dtype=}"
 
     # 3) contiguity
@@ -108,7 +114,9 @@ def fused_store_index_k_cache(
     # The cache is the destination: a contiguous copy would drop the writes.
     assert index_k_with_scale.stride(-1) == 1, f"{index_k_with_scale.stride()=}"
 
-    module = _jit_dsa_fused_store_module(key.dtype, out_cache_loc.dtype, page_size)
+    module = _jit_dsa_fused_store_module(
+        key.dtype, out_cache_loc.dtype, page_size, index_k_with_scale.dtype, round_scale
+    )
     module.fused_store_index_k_cache(
         key, index_k_with_scale, out_cache_loc, dcp_size, dcp_rank
     )

@@ -392,12 +392,19 @@ def _use_attn_tp_sharded_latent_proj(quant_config) -> bool:
         _use_maca_expert_attn_tp()
         and envs.SGLANG_K3_ATTN_TP_SHARDED_LATENT_PROJ.get()
         and get_parallel().attn_tp_size > 1
-        and quant_config is None
+        and (
+            quant_config is None
+            or getattr(
+                quant_config,
+                "supports_kimi_k3_attn_tp_sharded_latent_projections",
+                False,
+            )
+        )
     )
 
 
-class _AttnTpShardedLatentProj(RowParallelLinear):
-    """Column-sharded latent weights applied to attention-TP token shards.
+class _AttnTpShardedLatentLinear(RowParallelLinear):
+    """BF16 or supported W8A8 latent weights sharded over attention TP.
 
     Port of dd94cb0882's latent projection: gather token rows, compute each
     rank's input-column partial, then reduce-scatter back to the local rows.
@@ -415,9 +422,17 @@ class _AttnTpShardedLatentProj(RowParallelLinear):
         prefix: str = "",
         params_dtype: Optional[torch.dtype] = None,
     ):
-        if bias or quant_config is not None:
+        if bias or (
+            quant_config is not None
+            and not getattr(
+                quant_config,
+                "supports_kimi_k3_attn_tp_sharded_latent_projections",
+                False,
+            )
+        ):
             raise ValueError(
-                "Attention-TP latent projections require unquantized, bias-free weights."
+                "Attention-TP latent projections require bias-free weights and "
+                "an unquantized or supported symmetric per-channel W8A8 configuration."
             )
         super().__init__(
             input_size,
@@ -425,6 +440,7 @@ class _AttnTpShardedLatentProj(RowParallelLinear):
             bias=False,
             input_is_parallel=True,
             reduce_results=False,
+            quant_config=quant_config,
             params_dtype=params_dtype,
             prefix=prefix,
             parallel_group="attn_tp",
@@ -438,11 +454,20 @@ class _AttnTpShardedLatentProj(RowParallelLinear):
         with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
             gathered = x.new_empty((x.shape[0] * self.attn_tp_size, self.input_size))
         group.all_gather_into_tensor(gathered, x.contiguous())
-        local_input = gathered.narrow(
-            1,
-            self.attn_tp_rank * self.input_size_per_partition,
-            self.input_size_per_partition,
-        ).contiguous()
+        input_start = self.attn_tp_rank * self.input_size_per_partition
+        prepare_input = getattr(
+            getattr(self, "scheme", None), "prepare_input_for_row_parallel", None
+        )
+        if prepare_input is not None:
+            # Quantize the full token before slicing its features: all ranks
+            # must use the same activation scale as the replicated projection.
+            local_input = prepare_input(
+                gathered, input_start, self.input_size_per_partition
+            )
+        else:
+            local_input = gathered.narrow(
+                1, input_start, self.input_size_per_partition
+            ).contiguous()
         # This projection owns its collectives. Bypass RowParallelLinear's
         # sequence-parallel and all-reduce hooks so rows are reduced once.
         partial = self.quant_method.apply(self, local_input)
@@ -864,7 +889,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 else None
             )
             latent_projection = (
-                _AttnTpShardedLatentProj
+                _AttnTpShardedLatentLinear
                 if _use_attn_tp_sharded_latent_proj(latent_quant_config)
                 else ReplicatedLinear
             )
@@ -929,7 +954,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         """
         if not self.use_latent_moe:
             return
-        if isinstance(self.routed_expert_down_proj, _AttnTpShardedLatentProj):
+        if isinstance(self.routed_expert_down_proj, _AttnTpShardedLatentLinear):
             # Fused fronts require a replicated latent projection's full rows.
             return
         # These merged layouts feed CUDA and ROCm fused front kernels. Keeping the

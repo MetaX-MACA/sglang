@@ -880,12 +880,18 @@ _KIMI_K31_DSA_BACKEND_HIP = "triton"
 
 
 def _kimi_k31_kv_cache_dtype(view: Any) -> dict:
-    if view.kv_cache_dtype not in ("auto", "fp8_e4m3"):
+    if get_platform().is_maca:
+        if view.kv_cache_dtype not in ("auto", "fp8_e4m3", "bf16", "bfloat16", "int8"):
+            raise ValueError(
+                "Kimi-K3.1 on MACA supports BF16, fp8_e4m3 or int8 KV cache; "
+                f"got {view.kv_cache_dtype!r}."
+            )
+    elif view.kv_cache_dtype not in ("auto", "fp8_e4m3"):
         raise ValueError(
             "Kimi-K3.1 requires --kv-cache-dtype fp8_e4m3 (the reference "
             f"fp8_ds_mla format); got {view.kv_cache_dtype!r}."
         )
-    if view.kv_cache_dtype != "fp8_e4m3":
+    if view.kv_cache_dtype == "auto":
         logger.warning("Setting KV cache dtype to fp8_e4m3 for Kimi-K3.1.")
         return {"kv_cache_dtype": "fp8_e4m3"}
     return {}
@@ -932,6 +938,33 @@ def _kimi_k31_dsa_backends(view: Any) -> dict:
                 f"Kimi-K3.1 supports {option} {' / '.join(_KIMI_K31_DSA_BACKENDS)}; "
                 f"got {value!r}."
             )
+    if view.dsa_decode_backend == "flashmla_sparse":
+        raise ValueError(
+            "Kimi-K3.1 flashmla_sparse is supported for prefill; "
+            "use --dsa-decode-backend flashmla_kv."
+        )
+    if view.dsa_prefill_backend == "flashmla_sparse":
+        # Sparse prefill consumes BF16 KV (dequantizing cached rows as needed),
+        # so it can share the flashmla_kv pool with decode.
+        if view.dsa_decode_backend not in (None, _KIMI_K31_DSA_BACKEND):
+            raise ValueError(
+                "Kimi-K3.1 flashmla_sparse prefill requires "
+                "--dsa-decode-backend flashmla_kv; raw-FP8 KV layouts "
+                "(trtllm / prims_ts) are incompatible."
+            )
+        if view.enable_hisparse:
+            raise ValueError(
+                "Kimi-K3.1 HiSparse requires flashmla_kv for both DSA phases."
+            )
+        logger.warning(
+            "Set DSA backends for Kimi-K3.1: prefill=flashmla_sparse, "
+            "decode=flashmla_kv."
+        )
+        return (
+            {"dsa_decode_backend": _KIMI_K31_DSA_BACKEND}
+            if view.dsa_decode_backend is None
+            else {}
+        )
     # Both phases read one KV pool (and PD peers exchange it), so an unset
     # phase follows the set one.
     chosen = {getattr(view, f) for f in fields} - {None}

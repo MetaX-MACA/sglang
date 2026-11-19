@@ -2291,8 +2291,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             max(int(local_lens_cpu.max()), 1),
         )
         rows = k_fp8.shape[0]
-        k_bytes = k_fp8.view(torch.uint8).view(rows, -1)
-        s_bytes = k_scale.view(torch.uint8).view(rows, -1)
+        k_bytes = k_fp8.view(torch.uint8).reshape(
+            rows, k_fp8.shape[1] * k_fp8.element_size()
+        )
+        s_bytes = k_scale.view(torch.uint8).reshape(
+            rows, k_scale.shape[1] * k_scale.element_size()
+        )
         gathered = dcp_gather_request_rows(
             torch.cat([k_bytes, s_bytes], dim=-1), seq_lens_cpu
         )
@@ -2699,19 +2703,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         out_cache_loc: torch.Tensor,
     ) -> None:
         dcp_size, dcp_rank = _index_k_dcp()
-        if is_maca() and dcp_size > 1 and not self.fp8_cache:
+        if is_maca() and dcp_size > 1 and not (self.fp8_cache or self.int8_cache):
             raise ValueError(
-                "MACA DSA DCP requires an FP8 index-K cache; set "
-                "MX_NSA_INDEXER_CACHE_DTYPE=fp8 before starting the server."
+                "MACA DSA DCP requires an FP8 or INT8 index-K cache; set "
+                "MX_NSA_INDEXER_CACHE_DTYPE=fp8 or int8 before starting the server."
             )
         if (
             _is_cuda
-            and (not is_maca() or dcp_size > 1)
+            and (self.int8_cache or self.fp8_cache)
+            and (not is_maca() or self.int8_cache or dcp_size > 1)
             and (not _is_fp8_fnuz)
             and can_use_dsa_fused_store(
                 key.dtype,
                 out_cache_loc.dtype,
                 pool.index_page_size,
+                cache_dtype=torch.int8 if self.int8_cache else torch.uint8,
+                round_scale=self.scale_fmt is not None,
             )
         ):
             # NOTE: wrapper already normalizes shape/contiguity and asserts dtypes.
@@ -2724,6 +2731,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     pool.index_page_size,
                     dcp_size=dcp_size,
                     dcp_rank=dcp_rank,
+                    round_scale=self.scale_fmt is not None,
                 )
             else:
                 for buf, loc, rows in _index_k_write_targets(
@@ -2734,10 +2742,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         buf,
                         loc,
                         pool.index_page_size,
+                        round_scale=self.scale_fmt is not None,
                     )
             return
 
-        assert dcp_size == 1 or _use_aiter_gfx95, (
+        assert dcp_size == 1 or _use_aiter_gfx95 or is_maca(), (
             "DSA index-K writes under DCP need the CUDA fused store"
         )
 
@@ -2781,6 +2790,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if not out_cache_loc.is_contiguous():
             out_cache_loc = out_cache_loc.contiguous()
 
+        if dcp_size > 1:
+            own = (out_cache_loc >= 0) & (out_cache_loc % dcp_size == dcp_rank)
+            out_cache_loc = torch.where(own, out_cache_loc // dcp_size, -1)
         pool.set_index_k_scale_buffer(
             layer_id=layer_id,
             loc=out_cache_loc,

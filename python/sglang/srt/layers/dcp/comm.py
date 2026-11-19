@@ -22,6 +22,7 @@ PR #25090 vs #14194):
 
 import itertools
 import logging
+from contextlib import nullcontext
 from typing import Optional
 
 import torch
@@ -48,15 +49,22 @@ logger = logging.getLogger(__name__)
 _is_hip = is_hip()
 
 
+def dcp_collective_scope(group: GroupCoordinator, tensor: torch.Tensor):
+    """Reuse the graph communicator for eager MACA collectives after KV allocation."""
+    comm = group.get_available_pynccl_comm() if is_maca() and tensor.is_cuda else None
+    return comm.change_state(enable=True) if comm is not None else nullcontext()
+
+
 def _ag_lse(cp_attn_lse: torch.Tensor, cp_group: GroupCoordinator) -> torch.Tensor:
     """All-gather each rank's LSE into a ``[world_size, *lse.shape]`` stack.
 
     Shared prologue of both ``cp_lse_ag_out_rs_{mha,mla}``. Callers do their own
     pre-processing (``contiguous()`` for MHA, fp32 cast for MLA) before calling.
     """
-    return cp_group.all_gather(cp_attn_lse, dim=0).view(
-        (cp_group.world_size,) + cp_attn_lse.shape
-    )
+    with dcp_collective_scope(cp_group, cp_attn_lse):
+        return cp_group.all_gather(cp_attn_lse, dim=0).view(
+            (cp_group.world_size,) + cp_attn_lse.shape
+        )
 
 
 def cp_lse_ag_out_rs_mha(
@@ -76,7 +84,8 @@ def cp_lse_ag_out_rs_mha(
 
     out = cp_attn_out.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
     out.mul_(scale)
-    out = cp_group.all_reduce(out)
+    with dcp_collective_scope(cp_group, out):
+        out = cp_group.all_reduce(out)
 
     cp_num_heads = global_lse.shape[1] // cp_group.world_size
     cp_rank = cp_group.rank_in_group
@@ -125,7 +134,8 @@ def cp_lse_ag_out_rs_mla(
         new_output,
         is_lse_base_on_e=is_lse_base_on_e,
     )
-    out = cp_group.reduce_scatter_along_dim(out, dim=0)
+    with dcp_collective_scope(cp_group, out):
+        out = cp_group.reduce_scatter_along_dim(out, dim=0)
     return out.to(cp_attn_out.dtype)
 
 
@@ -173,12 +183,13 @@ def _all_gather_dcp_kv_cache(kv_a: torch.Tensor):
     )
     # pynccl has no fp8 dtype; all-gather is a byte copy, so transport an fp8 KV
     # cache as raw bytes via a uint8 view (works with --kv-cache-dtype fp8_*).
-    if kv_a.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-        parallel.dcp_group.all_gather_into_tensor(
-            gathered_kv_a.view(torch.uint8), kv_a.contiguous().view(torch.uint8)
-        )
-    else:
-        parallel.dcp_group.all_gather_into_tensor(gathered_kv_a, kv_a)
+    with dcp_collective_scope(parallel.dcp_group, kv_a):
+        if kv_a.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            parallel.dcp_group.all_gather_into_tensor(
+                gathered_kv_a.view(torch.uint8), kv_a.contiguous().view(torch.uint8)
+            )
+        else:
+            parallel.dcp_group.all_gather_into_tensor(gathered_kv_a, kv_a)
     # Reorder large byte-packed rows with word loads after the collective,
     # keeping every rank's wire dtype/count unchanged.
     reorder_dtype = None
@@ -288,7 +299,8 @@ def all_gather_q_for_mla_decode(
             combined = torch.cat(
                 [q_pe.transpose(0, 1), q_nope_out.transpose(0, 1)], dim=-1
             )
-        gathered = group.all_gather(combined, dim=0)
+        with dcp_collective_scope(group, combined):
+            gathered = group.all_gather(combined, dim=0)
     else:
         B, H, d_nope = q_nope_out.shape
         with use_symmetric_memory(group):
@@ -299,7 +311,8 @@ def all_gather_q_for_mla_decode(
         # The aiter custom all-gather only takes 16/32-bit floats and pynccl has
         # no FP8 dtype: pair the bytes into fp16 when the row allows, an exact copy.
         wire = torch.float16 if combined.shape[-1] % 2 == 0 else torch.uint8
-        gathered = group.all_gather(combined.view(wire), dim=0).view(dtype)
+        with dcp_collective_scope(group, combined):
+            gathered = group.all_gather(combined.view(wire), dim=0).view(dtype)
     d_pe = q_pe.size(-1)
     d_nope = q_nope_out.size(-1)
     q_pe, q_nope_out = gathered.split([d_pe, d_nope], dim=-1)
@@ -599,7 +612,8 @@ def dcp_push_combine_fits(rows: int) -> bool:
     """Whether the push plane is set up and takes ``rows`` (batch x this rank's
     heads) of 128-wide partials."""
     from sglang.kernels.ops.attention import dcp_push_combine as pc
-
+    if _PUSH_COMBINE_COMM is None:
+        return False
     return (
         _PUSH_COMBINE_COMM is not None
         and rows * pc.SLOT_BYTES_PER_ROW <= _PUSH_COMBINE_COMM.request.push_slot_bytes
@@ -677,10 +691,11 @@ def dcp_a2a_lse_reduce(
 
     # Transport as raw bytes (uint8): the output may be fp8 (fp8 KV cache),
     # which pynccl's dtype enum can't send; byte a2a is exact for equal chunks.
-    cp_group.all_to_all_single(
-        recv_combined.reshape(-1).view(torch.uint8),
-        send_combined.reshape(-1).view(torch.uint8),
-    )
+    with dcp_collective_scope(cp_group, send_combined):
+        cp_group.all_to_all_single(
+            recv_combined.reshape(-1).view(torch.uint8),
+            send_combined.reshape(-1).view(torch.uint8),
+        )
 
     recv_output = recv_combined[:, :B, :, :D]
     recv_lse = recv_combined.view(torch.float32)[:, :B, :, D // lpd]

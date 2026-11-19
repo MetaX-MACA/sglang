@@ -160,6 +160,30 @@ class CompressedTensorsConfig(QuantizationConfig):
         self.linear_fp8_config = linear_fp8_config
 
     @property
+    def supports_kimi_k3_quantized_latent_projections(self) -> bool:
+        # Legacy INT4/MXFP4 checkpoints keep floating-point latent weights.
+        linear_scheme = self.target_scheme_map.get("Linear")
+        return (
+            self.linear_fp8_config is None
+            and linear_scheme is not None
+            and self._is_dynamic_token_int8_w8a8(
+                linear_scheme.get("weights"), linear_scheme.get("input_activations")
+            )
+        )
+
+    @property
+    def supports_kimi_k3_attn_tp_sharded_latent_projections(self) -> bool:
+        # Opt in symmetric per-channel W8A8 only; other formats retain the
+        # replicated path until their packing/alignment has been validated.
+        if not self.supports_kimi_k3_quantized_latent_projections:
+            return False
+        linear_scheme = self.target_scheme_map["Linear"]
+        return (
+            linear_scheme["weights"].strategy == QuantizationStrategy.CHANNEL
+            and linear_scheme["input_activations"].symmetric
+        )
+
+    @property
     def kv_cache_quant_algo(self) -> Optional[str]:
         """Duck-typed by configure_kv_cache_dtype to resolve --kv-cache-dtype
         auto: loaded scales need the fp8 pool they calibrate, never bf16."""

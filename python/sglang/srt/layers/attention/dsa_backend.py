@@ -1530,7 +1530,9 @@ class DeepseekSparseAttnBackend(
             return dsa_backend_hip.dcp_gather_kv_cache(
                 self, kv_cache, forward_batch, metadata
             )
-        rows = kv_cache.view(torch.uint8).view(-1, self.kv_cache_dim)
+        rows = kv_cache.view(torch.uint8).view(
+            -1, self.kv_cache_dim * kv_cache.element_size()
+        )
         gathered = dcp_gather_request_rows(
             rows[metadata.dcp_local_kv_rows], forward_batch.seq_lens_cpu
         )
@@ -2844,11 +2846,18 @@ class DeepseekSparseAttnBackend(
 
         # Do absorbed multi-latent attention (MLA path)
         kv_cache = self.kv_layers.read(layer.layer_id).key()
+        page_table_1_flattened = metadata.page_table_1_flattened
         if (
             self.dsa_shards_index_k
             and not forward_batch.forward_mode.is_target_verify()
         ):
             kv_cache = self.dcp_gather_kv_cache(kv_cache, forward_batch, metadata)
+            # The gathered cache is request-ordered scratch, not the physical
+            # pool named by metadata.page_table_1_flattened. Prefix dequantization
+            # must read its logical rows, excluding the page-padding tail.
+            page_table_1_flattened = self.get_device_int32_arange(
+                forward_batch.seq_lens_sum
+            )
 
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
@@ -3013,9 +3022,6 @@ class DeepseekSparseAttnBackend(
                 # batches hand over the paged cache as-is, others pass fresh bf16 KV.
                 if dsa_impl == "flashmla_sparse_q8":
                     if _has_prefix:
-                        page_table_1_flattened = (
-                            self.forward_metadata.page_table_1_flattened
-                        )
                         assert page_table_1_flattened is not None
                         return self._forward_flashmla_sparse_q8kv8(
                             q_nope=q_nope,
@@ -3062,9 +3068,6 @@ class DeepseekSparseAttnBackend(
                 # same inputs (concatenated q, dequantized bf16 KV, top-k list
                 # as the slot table) and differ only in the kernel they call.
                 if _has_prefix:
-                    page_table_1_flattened = (
-                        self.forward_metadata.page_table_1_flattened
-                    )
                     assert page_table_1_flattened is not None
                     kv_cache = dequantize_k_cache_paged_dsa(
                         kv_cache, page_table_1_flattened
@@ -3512,14 +3515,18 @@ class DeepseekSparseAttnBackend(
         need_padding = num_heads % required_padding != 0
 
         if need_padding:
-            assert (
-                use_small_heads
-                or required_padding % num_heads == 0
-                or (is_maca() and num_heads < required_padding)
-            ), (
-                f"num_heads {num_heads} cannot be padded to {required_padding}. "
-                f"TP size may be too large for this model."
-            )
+            if is_maca():
+                # MACA accepts aligned head counts; K3.1's local heads (e.g.
+                # 48 or 96) need not divide that alignment. Pad to the next
+                # multiple, including when num_heads exceeds one tile.
+                required_padding = (
+                    (num_heads + required_padding - 1) // required_padding
+                ) * required_padding
+            else:
+                assert use_small_heads or required_padding % num_heads == 0, (
+                    f"num_heads {num_heads} cannot be padded to {required_padding}. "
+                    f"TP size may be too large for this model."
+                )
 
             # Pad q to required size
             q_padded = q_all.new_zeros((num_tokens, required_padding, head_dim))

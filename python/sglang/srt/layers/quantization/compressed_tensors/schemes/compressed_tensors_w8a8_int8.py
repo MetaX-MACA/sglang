@@ -222,6 +222,19 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         else:
             layer.azp_adj = None
 
+    def prepare_input_for_row_parallel(
+        self, x: torch.Tensor, input_start: int, input_size: int
+    ) -> tuple[torch.dtype, torch.Tensor, torch.Tensor]:
+        """Keep the full token's activation scale when slicing its input axis.
+
+        K3's token AllGather already supplies the full input on every rank.
+        Quantizing each feature shard separately would change the replicated
+        W8A8 operation. Reuse apply_weights' prequantized-input contract instead.
+        """
+        x_q, x_scale = per_token_quant_int8(x)
+        local_q = x_q[..., input_start : input_start + input_size].contiguous()
+        return x.dtype, local_q, x_scale
+
     def apply_weights(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor]
     ) -> torch.Tensor:

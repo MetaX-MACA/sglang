@@ -61,7 +61,7 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import 
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
-from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
+from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp, dcp_collective_scope
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import print_info_once
 
@@ -122,7 +122,8 @@ class DcpCandidateAllGather:
             or t.shape[1] != self.topk
             or n * self.group.world_size > self.out.numel()
         ):
-            return self.group.all_gather(t, dim=0)
+            with dcp_collective_scope(self.group, t):
+                return self.group.all_gather(t, dim=0)
         out = self.out[: self.group.world_size * n]
         if self.prefix_handle is None:
             torch.ops.symm_mem.multimem_all_gather_out(t.view(-1), self.group_name, out)
@@ -169,6 +170,11 @@ _CANDIDATE_ALL_GATHER: Optional[DcpCandidateAllGather] = None
 def init_dcp_candidate_all_gather(max_rows: int, topk: int) -> None:
     """Collective over the DCP group; call on every rank before CUDA graph
     capture."""
+    # MACA uses ordinary collectives, without the symmetric candidate buffer.
+    # Creating a workspace anyway retains max_rows * context_width FP32 scores
+    # after KV sizing; that extra allocation can OOM the first eager MoE batch.
+    if is_maca_runtime():
+        return
     global _CANDIDATE_ALL_GATHER
     if _CANDIDATE_ALL_GATHER is not None:
         return
@@ -483,7 +489,8 @@ def dcp_global_topk(
     _fill_visible_kernel[(rows, 16)](dense, dense.stride(0), global_lens, BLOCK=2048)
     with torch.cuda.stream(side):
         candidates = _local_candidates(logits, local_lens, topk)
-        gathered = all_gather(candidates)
+        with dcp_collective_scope(parallel.dcp_group, candidates):
+            gathered = all_gather(candidates)
     stream.wait_stream(side)
     # The gather result was allocated on side but the scatter reads it on stream.
     gathered.record_stream(stream)

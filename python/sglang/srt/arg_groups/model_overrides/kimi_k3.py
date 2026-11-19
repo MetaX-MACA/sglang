@@ -260,12 +260,13 @@ def _kimi_k31_overrides(server_args: Any, hf_config: Any) -> dict:
         if is_maca():
             from sglang.srt.layers.attention.dsa.utils import get_nsa_index_cache_dtype
 
-            # DCP writes use the fused FP8 index-K store; the MACA default is
-            # INT8, and the pool's dtype is fixed when memory_pool is imported.
-            if get_nsa_index_cache_dtype() != "fp8":
+            # DCP writes support FP8 and INT8 index-K stores. The pool's dtype
+            # is fixed when memory_pool is imported.
+            if get_nsa_index_cache_dtype() not in ("fp8", "int8"):
                 raise ValueError(
-                    "Kimi-K3.1 DCP on MACA requires an FP8 index-K cache; set "
-                    "MX_NSA_INDEXER_CACHE_DTYPE=fp8 before starting the server."
+                    "Kimi-K3.1 DCP on MACA requires an FP8 or INT8 index-K cache; "
+                    "set MX_NSA_INDEXER_CACHE_DTYPE=fp8 or int8 before starting "
+                    "the server."
                 )
             if cfg.dcp_comm_backend == "fi_a2a":
                 raise ValueError(

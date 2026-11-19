@@ -40,7 +40,7 @@ SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
   return fp8x2_e4m3_t{fp32x2_t{fp8_e4m3_clip(x), fp8_e4m3_clip(y)}};
 }
 
-template <typename KeyT, typename IndicesT, uint32_t kPageBits, bool kUsePDL>
+template <typename KeyT, typename IndicesT, uint32_t kPageBits, bool kUsePDL, bool kInt8, bool kRoundScale>
 __global__ void fused_store_indexer_cache(const __grid_constant__ FusedStoreCacheParam param) {
   using namespace device;
 
@@ -69,7 +69,13 @@ __global__ void fused_store_indexer_cache(const __grid_constant__ FusedStoreCach
   const auto local_max = fmaxf(fmaxf(fabs(x0), fabs(x1)), fmaxf(fabs(y0), fabs(y1)));
   const auto abs_max = warp::reduce_max(local_max);
   // use normal fp32 scale
-  const auto scale = fmaxf(1e-4f, abs_max) / kFP8E4M3Max;
+  float scale;
+  if constexpr (kInt8) {
+    scale = fmaxf(1e-4f, abs_max) * (1.0f / 127.0f);
+    if constexpr (kRoundScale) scale = exp2f(ceilf(log2f(scale)));
+  } else {
+    scale = fmaxf(1e-4f, abs_max) / kFP8E4M3Max;
+  }
   const auto inv_scale = 1.0f / scale;
   // a negative index skips the store (e.g. a token owned by another DCP rank)
   if (index >= 0) {
@@ -78,22 +84,33 @@ __global__ void fused_store_indexer_cache(const __grid_constant__ FusedStoreCach
     const auto page_ptr = pointer::offset(cache, page * page_stride);
     const auto value_ptr = pointer::offset(page_ptr, offset * 128);
     const auto scale_ptr = pointer::offset(page_ptr, 128 << kPageBits, offset * 4);
-    OutStorage result;
-    result[0] = pack_fp8(x0 * inv_scale, x1 * inv_scale);
-    result[1] = pack_fp8(y0 * inv_scale, y1 * inv_scale);
-    static_cast<OutStorage*>(value_ptr)[lane_id] = result;
-    static_cast<float*>(scale_ptr)[0] = scale;
+    if constexpr (kInt8) {
+      AlignedVector<int8_t, 4> result;
+      const float values[4] = {x0, x1, y0, y1};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float rounded = roundf(__fdiv_rn(values[i], scale));
+        result[i] = static_cast<int8_t>(fminf(127.0f, fmaxf(-128.0f, rounded)));
+      }
+      static_cast<AlignedVector<int8_t, 4>*>(value_ptr)[lane_id] = result;
+    } else {
+      OutStorage result;
+      result[0] = pack_fp8(x0 * inv_scale, x1 * inv_scale);
+      result[1] = pack_fp8(y0 * inv_scale, y1 * inv_scale);
+      static_cast<OutStorage*>(value_ptr)[lane_id] = result;
+    }
+    if (lane_id == 0) static_cast<float*>(scale_ptr)[0] = scale;
   }
 
   PDLTriggerSecondary<kUsePDL>();  // launch secondary kernel
 }
 
-template <typename KeyT, typename IndicesT, uint32_t kPageSize, bool kUsePDL>
+template <typename KeyT, typename IndicesT, uint32_t kPageSize, bool kUsePDL, bool kInt8 = false, bool kRoundScale = false>
 struct FusedStoreCacheIndexerKernel {
   static constexpr int32_t kLogSize = std::countr_zero(kPageSize);
   /// NOTE: 132 = 128 + 4 (128 represent K and 4 represent scale)
   static constexpr int64_t kPageBytes = 132 * kPageSize;
-  static constexpr auto kernel = fused_store_indexer_cache<KeyT, IndicesT, kLogSize, kUsePDL>;
+  static constexpr auto kernel = fused_store_indexer_cache<KeyT, IndicesT, kLogSize, kUsePDL, kInt8, kRoundScale>;
 
   static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
   static_assert(1 << kLogSize == kPageSize);
@@ -115,9 +132,9 @@ struct FusedStoreCacheIndexerKernel {
         .with_device(device_)
         .verify(input);
     auto num_pages = SymbolicSize{"num_pages"};
-    TensorMatcher({num_pages, kPageBytes})  // cache: one row per page, rows may be strided
+    TensorMatcher({num_pages, kPageBytes})  // page rows may be strided
         .with_strides({page_stride, 1})
-        .with_dtype<uint8_t>()
+        .with_dtype<std::conditional_t<kInt8, int8_t, uint8_t>>()
         .with_device(device_)
         .verify(cache);
     TensorMatcher({N})  // indices
@@ -134,6 +151,7 @@ struct FusedStoreCacheIndexerKernel {
         "invalid index-K page stride: ",
         cache_page_stride);
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
+    if (num_tokens == 0) return;
     const auto params = FusedStoreCacheParam{
         .input = input.data_ptr(),
         .cache = cache.data_ptr(),
