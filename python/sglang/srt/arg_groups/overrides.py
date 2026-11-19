@@ -502,6 +502,9 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
         )
 
     kv_cache_dtype = view.kv_cache_dtype
+    if envs.MX_ENABLE_NSA_FP8_KV_STORE.get():
+        kv_cache_dtype = "fp8_e4m3"
+        logger.warning("MX_ENABLE_NSA_FP8_KV_STORE forces FP8 KV cache storage.")
     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
     if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
         raise ValueError(
@@ -534,12 +537,18 @@ def _dsa_index_cache_dtype_default(view: Any) -> dict:
     """Set dsa index cache by default according to model quantization method."""
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
-    hf_config = view.get_model_config().hf_config
+    hf_config = model_config_of(view).hf_config
     if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS:
         return {}
     if not is_deepseek_dsa(hf_config):
         return {}
 
+    if get_platform().is_maca:
+        from sglang.srt.layers.attention.dsa.utils import get_nsa_index_cache_dtype
+
+        # KPool must read the same dtype that DSATokenToKVPool allocates.
+        envs.SGLANG_DSA_INDEX_CACHE_TYPE.set(get_nsa_index_cache_dtype())
+        return {}
     if envs.SGLANG_DSA_INDEX_CACHE_TYPE.is_set():
         return {}
     
@@ -557,6 +566,7 @@ def _check_dsa_backend_constraints(
     *,
     hip: bool,
     allow_tilelang_int8: bool = False,
+    allow_tilelang_fp8: bool = False,
 ) -> None:
     """Validate DSA backend / platform / kv-cache-dtype constraints."""
     chosen = {prefill_backend, decode_backend}
@@ -588,7 +598,10 @@ def _check_dsa_backend_constraints(
         )
 
     cuda_fp8_unsupported = {"tilelang"} & chosen
-    if not hip and kv_cache_dtype == "fp8_e4m3" and cuda_fp8_unsupported:
+    if (
+        not hip and kv_cache_dtype == "fp8_e4m3"
+        and cuda_fp8_unsupported and not allow_tilelang_fp8
+    ):
         raise ValueError(
             f"The {'/'.join(sorted(cuda_fp8_unsupported))} DSA prefill/decode kernels "
             "only support an fp8_e4m3 KV cache on ROCm/HIP; on CUDA they require "
@@ -766,6 +779,8 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         decode,
         hip=get_platform().is_hip,
         allow_tilelang_int8=glm53_flash_int8,
+        # MetaX dequantizes selected FP8 rows before its BF16 TileLang kernel.
+        allow_tilelang_fp8=is_maca() and envs.MX_ENABLE_NSA_FP8_DEQUANT_TILELANG.get(),
     )
     logger.warning(
         f"Set DSA backends for {kv_cache_dtype} KV Cache: "
@@ -995,10 +1010,6 @@ def _deepseek_v4_index_cache_dtype(view: Any) -> dict:
             index_cache.set(inferred)
             logger.warning(f"Setting Index cache dtype to {inferred} for {model_type}.")
 
-    if index_cache.is_set():
-        # The int8 index cache still runs on the DeepGEMM indexer, so the SM100
-        # bypass follows it: int8 turns the bypass on, every other kind off.
-        envs.SGLANG_DSV41_FORCE_DEEPGEMM_INDEXER.set(index_cache.get() == "int8")
     return {}
 
 

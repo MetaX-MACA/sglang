@@ -30,6 +30,7 @@ class TritonRunnerInput(RunnerInput):
     hidden_states: torch.Tensor
     topk_weights: torch.Tensor
     topk_ids: torch.Tensor
+    shared_output: Optional[torch.Tensor] = None
 
     @property
     def runner_backend(self) -> MoeRunnerBackend:
@@ -179,6 +180,7 @@ class TritonRunnerCore(MoeRunnerCore):
             w13_scale_t=quant_info.w13_scale_t,
             w2_scale_b=quant_info.w2_scale_b,
             w2_scale_t=quant_info.w2_scale_t,
+            shared_output=runner_input.shared_output,
         )
 
         return TritonRunnerOutput(hidden_states=out)
@@ -272,6 +274,7 @@ def fused_experts_none_to_triton(
             w13_scale_t=quant_info.w13_scale_t,
             w2_scale_b=quant_info.w2_scale_b,
             w2_scale_t=quant_info.w2_scale_t,
+            shared_output=dispatch_output.shared_output,
         )
 
     return StandardCombineInput(
@@ -329,6 +332,7 @@ def pre_permute_standard_to_triton(
         hidden_states=hidden_states,
         topk_weights=topk_output.topk_weights,
         topk_ids=topk_output.topk_ids,
+        shared_output=dispatch_output.shared_output,
     )
 
 

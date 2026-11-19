@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -56,16 +57,33 @@ def fast_kpool_topk_transform_fused(
     out_cols = topk + (pool_size - 1 if seq_lens is not None else 0)
     dst_token_indices = score.new_empty((score.shape[0], out_cols), dtype=torch.int32)
 
-    module = _jit_kpool_topk_transform_module(group_topk)
-    module.kpool_topk_transform(
-        score,
-        lengths,
-        dst_token_indices,
-        pool_size,
-        page_table,
-        topk_indices_offset,
-        row_starts,
-        seq_lens,
-        page_table_row_index,
-    )
+    if envs.MX_KPOOL_TOPK_TRANSFORM.get():
+        # MACA mcoplib AOT build of the same kernel; skips the CUDA-JIT
+        # compile on first use. Requires an mcoplib version providing the op.
+        import mcoplib.sgl_kernel  # noqa: F401
+
+        torch.ops.sgl_kernel.kpool_topk_transform.default(
+            score,
+            lengths,
+            dst_token_indices,
+            pool_size,
+            page_table,
+            topk_indices_offset,
+            row_starts,
+            seq_lens,
+            page_table_row_index,
+        )
+    else:
+        module = _jit_kpool_topk_transform_module(group_topk)
+        module.kpool_topk_transform(
+            score,
+            lengths,
+            dst_token_indices,
+            pool_size,
+            page_table,
+            topk_indices_offset,
+            row_starts,
+            seq_lens,
+            page_table_row_index,
+        )
     return dst_token_indices

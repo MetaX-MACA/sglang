@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from functools import partial
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -166,6 +167,11 @@ FLOAT8_TYPES = {
 }
 
 DUAL_STREAM_TOKEN_THRESHOLD = 1024 if _is_cuda else 0
+_INDEXER_LOGITS_KWARGS = (
+    {"backend": "maca_c" if envs.MX_USE_INDEXER_LOGITS_OPT.get() else "triton"}
+    if is_maca()
+    else {}
+)
 
 
 if _is_cuda or _is_hip:
@@ -235,7 +241,8 @@ def _make_eager_idle_topk_result(
     )
 
 
-def rotate_activation(x: torch.Tensor) -> torch.Tensor:
+@register_custom_op(out_shape=0)
+def _hadamard_transform(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     if _is_hip:
         from fast_hadamard_transform import hadamard_transform
     elif _is_xpu:
@@ -243,11 +250,17 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     else:
         from sglang.kernels.ops.quantization.hadamard import hadamard_transform
 
+    return hadamard_transform(x, scale)
+
+
+def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     hidden_size = x.size(-1)
     assert (hidden_size & (hidden_size - 1)) == 0, (
         "Hidden size must be a power of 2 for Hadamard transform."
     )
-    return hadamard_transform(x, scale=hidden_size**-0.5)
+    # Registered custom op so piecewise CUDA graph can trace the QuaRot
+    # rotation instead of treating the raw kernel as an untraceable call.
+    return _hadamard_transform(x, scale=hidden_size**-0.5)
 
 
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
@@ -315,7 +328,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
             and aiter_fused_fp8_writer_available()
         )
-        self.alt_stream = alt_stream
+        self.alt_stream = (
+            None if envs.MX_DISABLE_INDEXER_ALT_STREAM.get() else alt_stream
+        )
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
         self.index_cache_dtype = get_nsa_index_cache_dtype()
         self.fp8_cache = self.index_cache_dtype == "fp8"
@@ -429,6 +444,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 f"DSA paged MQA backend {self.paged_mqa_logits_backend.value!r} "
                 f"requires an fp8 indexer cache, got {self.index_cache_dtype!r}."
             )
+        self.int8_mqa_logits_backend = (
+            envs.MX_ENABLE_TILELANG_INT8_MQA_LOGITS.get().strip().lower()
+        )
+        if self.int8_mqa_logits_backend not in ("maca_c", "tilelang", "triton"):
+            raise ValueError(
+                "MX_ENABLE_TILELANG_INT8_MQA_LOGITS must be maca_c, tilelang or triton"
+            )
+
+    def _fp8_mqa_logits(self, *args, **kwargs):
+        if is_maca():
+            kwargs["backend"] = (
+                "maca_c" if envs.MX_USE_INDEXER_LOGITS_OPT.get() else "triton"
+            )
+        return deep_gemm.fp8_mqa_logits(*args, **kwargs)
+
+    def _int8_mqa_logits(self, *args, **kwargs):
+        if is_maca():
+            kwargs["backend"] = self.int8_mqa_logits_backend
+        return deep_gemm.int8_mqa_logits(*args, **kwargs)
 
     def _get_index_cache_quantizer(self):
         if self.int8_cache:
@@ -466,14 +500,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _weights_proj_bf16_in_fp32_out(
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
     ) -> torch.Tensor:
-        # aiter (ROCm gfx95): extract the passthrough bf16 tensor from the
-        # 3-tuple (fp8, scale, bf16) produced by fused_rms_fp8_group_quant,
-        # avoiding an expensive FP8-to-bf16 dequantization.
-        if _use_aiter and _is_gfx95_supported and isinstance(x, tuple) and len(x) == 3:
+        # Fused RMSNorm preserves BF16 for the gate projection in slot 2.
+        if isinstance(x, tuple) and len(x) == 3:
             x = x[2]
         if _is_cuda:
             if is_maca():
-                return torch.mm(x.float(), self.weights_proj.weight.t().float())
+                if envs.MX_ENABLE_DSA_INDEXER_GEMM_BF16.get():
+                    return torch.mm(x, self.weights_proj.weight.t(), out_dtype=torch.float32)
+                else:
+                    return torch.mm(x.float(), self.weights_proj.weight.t().float())
             return torch.mm(x, self.weights_proj.weight.t(), out_dtype=torch.float32)
 
         weights, _ = self.weights_proj(x)
@@ -490,7 +525,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights = weights * self.n_heads**-0.5
         return weights
 
-    @torch.compile(dynamic=True)
+    # @torch.compile(dynamic=True)
     def _get_logits_head_gate(
         self,
         x: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
@@ -524,6 +559,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
 
     def _fused_k_weights(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(x, tuple) and len(x) == 3:
+            x = x[2]
         kw, _ = self.wk_weights_proj(x)
         return kw.split([self.head_dim, self.n_heads], dim=-1)
 
@@ -840,6 +877,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # num_tokens (graph split-op contract) slices q/k/positions/out_cache_loc
         # to the unpadded count; the returned q_fp8/weights are sliced to match.
+        if isinstance(x, tuple) and len(x) == 3:
+            x = x[2]
         q_scale_gate = self.softmax_scale * self.n_heads**-0.5
         out_cache_loc = forward_batch.out_cache_loc
         if num_tokens is not None:
@@ -1111,6 +1150,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             mqa_schedule_metadata: torch.Tensor,
             max_len: int,
             clean_logits: bool = False,
+            **kwargs,
         ) -> torch.Tensor:
             batch_size, chunk_next_n = q.shape[:2]
             if batch_size == 0:
@@ -1125,6 +1165,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     mqa_schedule_metadata,
                     max_len,
                     clean_logits=clean_logits,
+                    **kwargs,
                 )
             logits_chunks = []
             for start in range(0, batch_size, self.sm_count):
@@ -1145,6 +1186,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         chunk_schedule_metadata,
                         max_len,
                         clean_logits=clean_logits,
+                        **kwargs,
                     )
                 )
             return torch.cat(logits_chunks, dim=0)
@@ -1154,6 +1196,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if self.fp8_cache:
                 assert q_fp8.dtype in FLOAT8_TYPES
                 paged_mqa_logits_fn = deep_gemm.fp8_paged_mqa_logits
+                if is_maca():
+                    paged_mqa_logits_fn = partial(
+                        paged_mqa_logits_fn,
+                        backend="maca_c" if envs.MX_USE_INDEXER_LOGITS_OPT.get() else "triton",
+                    )
             elif self.int8_cache:
                 assert q_fp8.dtype is torch.int8
                 paged_mqa_logits_fn = deep_gemm.int8_paged_mqa_logits
@@ -1204,6 +1251,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 get_paged_mqa_logits_metadata_fn=deep_gemm_wrapper.get_paged_mqa_logits_metadata,
             )
         elif use_dg_native:
+            kernel_kwargs = (
+                {"backend": self.int8_mqa_logits_backend}
+                if self.int8_cache
+                else {}
+            )
             logits = deepgemm_paged_mqa_logits_native(
                 _chunked_fp8_paged_mqa_logits,
                 q_fp8,
@@ -1216,11 +1268,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q_offset=q_offset,
                 B=B,
                 next_n=next_n,
+                **kernel_kwargs,
             )
         else:
             # DeepGEMM's paged kernels require q=[batch, next_n, heads, dim].
             # This split path represents every flattened query token as a
             # one-token batch and keeps its matching expanded context length.
+            kernel_kwargs = (
+                {"backend": self.int8_mqa_logits_backend}
+                if self.int8_cache
+                else {}
+            )
             logits = deepgemm_paged_mqa_logits_split(
                 _chunked_fp8_paged_mqa_logits,
                 q_fp8,
@@ -1231,6 +1289,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 schedule_metadata,
                 max_seq_len,
                 q_offset=q_offset,
+                **kernel_kwargs,
             )
 
         # NOTE(dark): logits should be cleaned in topk_transform
@@ -1378,6 +1437,34 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             get_budget_bytes=lambda: self._get_mqa_logits_budget_bytes(device_index),
             rocm=_is_hip,
         )
+        if (
+            need_chunk
+            and envs.MX_SGLANG_OPT_MQA_CHUNK.get()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Return unused blocks held by PyTorch's caching allocator to CUDA,
+            # then refresh the cached MQA logits budget before deciding to chunk.
+            # This does not release memory occupied by live tensors.
+            free_mem_before_empty_cache, _ = torch.cuda.mem_get_info(device_index)
+            torch.cuda.empty_cache()
+            free_mem, _ = torch.cuda.mem_get_info(device_index)
+            self._mqa_logits_budget_bytes.pop(device_index, None)
+            logits_budget_bytes = self._get_mqa_logits_budget_bytes(device_index)
+            if _is_hip:
+                logits_budget_bytes = min(
+                    logits_budget_bytes, self._MQA_LOGITS_MAX_BYTES_ROCM
+                )
+            logits_bytes = q_offset * k_offset * MQA_LOGITS_BYTES_PER_ELEM
+            need_chunk = logits_bytes > logits_budget_bytes
+            logger.info(
+                "DSA MQA logits released unused PyTorch CUDA cache: "
+                "free memory %.2f GiB -> %.2f GiB, logits %.2f GiB, "
+                "need_chunk=%s",
+                free_mem_before_empty_cache / (1024**3),
+                free_mem / (1024**3),
+                logits_bytes / (1024**3),
+                need_chunk,
+            )
 
         if not need_chunk:
             assert q_fp8[:q_offset].shape[0] != 0
@@ -1417,24 +1504,26 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     )
                     if self.fp8_cache:
                         assert q_fp8.dtype in FLOAT8_TYPES
-                        logits = deep_gemm.fp8_mqa_logits(
+                        logits = self._fp8_mqa_logits(
                             q_padded,
                             kv_fp8,
                             w_padded,
                             ks,
                             ke,
                             clean_logits=False,
+                            **_INDEXER_LOGITS_KWARGS,
                         )
 
                     elif self.int8_cache:
                         assert q_fp8.dtype is torch.int8
-                        logits = deep_gemm.int8_mqa_logits(
+                        logits = self._int8_mqa_logits(
                             q_fp8[:q_offset],
                             kv_fp8,
                             weights[:q_offset],
                             ks,
                             ke,
                             clean_logits=False,
+                            backend=self.int8_mqa_logits_backend,
                         )
                     else:
                         assert q_fp8.dtype is torch.bfloat16
@@ -1508,23 +1597,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     )
                     if self.fp8_cache:
                         assert q_fp8.dtype in FLOAT8_TYPES
-                        logits_chunk = deep_gemm.fp8_mqa_logits(
+                        logits_chunk = self._fp8_mqa_logits(
                             q_padded,
                             kv_fp8,
                             w_padded,
                             ks[start:end],
                             ke[start:end],
                             clean_logits=False,
+                            **_INDEXER_LOGITS_KWARGS,
                         )
                     elif self.int8_cache:
                         assert q_fp8.dtype is torch.int8
-                        logits_chunk = deep_gemm.int8_mqa_logits(
+                        logits_chunk = self._int8_mqa_logits(
                             q_fp8[start:end],
                             kv_fp8,
                             weights[start:end],
                             ks[start:end],
                             ke[start:end],
                             clean_logits=False,
+                            backend=self.int8_mqa_logits_backend,
                         )
                     else:
                         assert q_fp8.dtype is torch.bfloat16
@@ -1762,16 +1853,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(
                         q_fp8, weights
                     )
-                    logits = deep_gemm.fp8_mqa_logits(
+                    logits = self._fp8_mqa_logits(
                         q_padded,
                         kv_fp8,
                         w_padded,
                         ks,
                         ke,
                         clean_logits=False,
+                        **_INDEXER_LOGITS_KWARGS,
                     )
                 elif self.int8_cache:
-                    logits = deep_gemm.int8_mqa_logits(
+                    logits = self._int8_mqa_logits(
                         q_fp8, kv_fp8, weights, ks, ke, clean_logits=False
                     )
                 else:
@@ -1827,16 +1919,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(
                         q_fp8, weights
                     )
-                    logits = deep_gemm.fp8_mqa_logits(
+                    logits = self._fp8_mqa_logits(
                         q_padded,
                         kv_fp8,
                         w_padded,
                         ks,
                         ke,
                         clean_logits=False,
+                        **_INDEXER_LOGITS_KWARGS,
                     )
                 elif self.int8_cache:
-                    logits = deep_gemm.int8_mqa_logits(
+                    logits = self._int8_mqa_logits(
                         q_fp8, kv_fp8, weights, ks, ke, clean_logits=False
                     )
                 else:
@@ -1994,6 +2087,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         act_quant = self._get_index_cache_quantizer()
 
+        if isinstance(x, tuple):
+            x = x[-1]
+        if isinstance(q_lora, tuple):
+            q_lora_shape0 = q_lora[0].shape[0]
+        else:
+            q_lora_shape0 = q_lora.shape[0]
+
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
 
@@ -2012,11 +2112,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         else:
             metadata = None
 
+        # Fused RMSNorm/quantization can wrap `x` and `q_lora` independently.
+        # Do not infer the representation of one input from the other: in the
+        # DSA decode path `x` can be a Tensor while `q_lora` is a quantized
+        # tuple, which previously made the `.shape` access below fail.
+        if isinstance(x, tuple):
+            x = x[-1]
+
+        q_lora_meta = q_lora[0] if isinstance(q_lora, tuple) else q_lora
         enable_dual_stream = (
             self.alt_stream is not None
             and get_is_capture_mode()
-            and q_lora.shape[0] > 0
-            and q_lora.shape[0] <= DUAL_STREAM_TOKEN_THRESHOLD
+            and q_lora_shape0 > 0
+            and q_lora_shape0 <= DUAL_STREAM_TOKEN_THRESHOLD
         )
 
         # Determine if should skip topk based on sequence length
@@ -2081,14 +2189,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 raise RuntimeError(GRAPH_WEIGHTS_PROJ_LORA_ERROR)
             if return_indices:
                 topk_result = torch.full(
-                    (x.shape[0], self.index_topk),
+                    (x_meta.shape[0], self.index_topk),
                     -1,
-                    device=x.device,
+                    device=x_meta.device,
                     dtype=torch.int32,
                 )
             else:
                 topk_result = torch.empty(
-                    (0, self.index_topk), device=x.device, dtype=torch.int32
+                    (0, self.index_topk), device=x_meta.device, dtype=torch.int32
                 )
             graph_dispatch_fn = (
                 bcg_dsa_indexer_prefill_split
@@ -2097,8 +2205,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
             graph_dispatch_fn(
                 layer_id=layer_id,
-                x=x,
-                q_lora=q_lora,
+                x=x[2] if isinstance(x, tuple) and len(x) == 3 else x,
+                q_lora=(
+                    q_lora[2]
+                    if isinstance(q_lora, tuple) and len(q_lora) == 3
+                    else q_lora
+                ),
                 positions=positions,
                 topk_result=topk_result,
             )
@@ -2112,7 +2224,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.alt_stream.wait_stream(current_stream)
             if not self.use_dsa_indexer_fusion:
                 if weights_proj_lora:
-                    weights = self.weights_proj(x)[0].float() * self.n_heads**-0.5
+                    weights = self.weights_proj(
+                        x[2] if isinstance(x, tuple) and len(x) == 3 else x
+                    )[0].float() * self.n_heads**-0.5
                 else:
                     weights = self._project_and_scale_head_gates(x)
             query, key, weights_raw = self._get_q_k_bf16(
@@ -2183,17 +2297,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 else:
                     q_fp8, q_scale = query, None
 
-            # aiter (ROCm gfx95): the 3-tuple (fp8, scale, bf16) from
-            # fused_rms_fp8_group_quant is passed directly to _get_logits_head_gate,
-            # which extracts the bf16 tensor via _weights_proj_bf16_in_fp32_out,
-            # completely skipping the FP8 dequantization path below.
-            if (
-                _use_aiter
-                and _is_gfx95_supported
-                and isinstance(x, tuple)
-                and len(x) == 3
-            ):
-                x_for_gate = x
+            if isinstance(x, tuple) and len(x) == 3:
+                x_for_gate = x[2]
             elif isinstance(x, tuple):
                 assert len(x) in (
                     2,

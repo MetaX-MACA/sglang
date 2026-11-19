@@ -1,8 +1,6 @@
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
-import os
-
 import torch
 import triton
 
@@ -26,11 +24,13 @@ from sglang.srt.utils.common import ceil_div
 
 def get_nsa_index_cache_dtype() -> str:
     """Return the normalized DSA indexer-cache dtype selected by the user."""
-    configured_dtype = (
-        envs.MX_NSA_INDEXER_CACHE_DTYPE.get()
-        if is_maca() or os.getenv("MX_NSA_INDEXER_CACHE_DTYPE") is not None
-        else "fp8"
-    )
+    if envs.MX_NSA_INDEXER_CACHE_DTYPE.is_set():
+        configured_dtype = envs.MX_NSA_INDEXER_CACHE_DTYPE.get()
+    elif is_maca() and envs.SGLANG_DSA_INDEX_CACHE_TYPE.is_set():
+        # KPool deployments can select the dtype with this older setting.
+        configured_dtype = envs.SGLANG_DSA_INDEX_CACHE_TYPE.get()
+    else:
+        configured_dtype = envs.MX_NSA_INDEXER_CACHE_DTYPE.get() if is_maca() else "fp8"
     dtype = configured_dtype.strip().lower()
     aliases = {
         "bfloat16": "bf16",
@@ -42,7 +42,7 @@ def get_nsa_index_cache_dtype() -> str:
     dtype = aliases.get(dtype, dtype)
     if dtype not in ("int8", "fp8", "bf16"):
         raise ValueError(
-            "MX_NSA_INDEXER_CACHE_DTYPE must be one of int8, fp8, or bf16; "
+            "DSA index cache dtype must be one of int8, fp8, or bf16; "
             f"got {configured_dtype!r}"
         )
     return dtype

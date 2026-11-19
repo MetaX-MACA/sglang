@@ -54,6 +54,7 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         self.dtype = dtype
         self.device = device
         self._kvcache = kvcache
+        self._draft_kv_pools: list[KVCache] = []
         self.need_sort = need_sort
 
         self.free_pages = None
@@ -198,6 +199,45 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         if self.release_pages is None or len(self.release_pages) == 0:
             return self.free_pages
         return torch.cat((self.free_pages, self.release_pages))
+
+    def register_draft_kv_pool(self, pool: KVCache):
+        """Register a draft pool sharing the target's token-slot mapping."""
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+        if pool is self._kvcache:
+            return
+        if isinstance(pool, HybridLinearKVPool):
+            if not (
+                isinstance(self._kvcache, HybridLinearKVPool)
+                and pool.mamba_pool is self._kvcache.mamba_pool
+            ):
+                raise NotImplementedError(
+                    "Draft KV offload does not support independent Mamba state"
+                )
+            # The target copy already owns the shared recurrent state.
+            pool = pool.full_kv_pool
+        target_kv_pool = (
+            self._kvcache.full_kv_pool
+            if isinstance(self._kvcache, HybridLinearKVPool)
+            else self._kvcache
+        )
+        if pool is target_kv_pool or any(p is pool for p in self._draft_kv_pools):
+            return
+        self._draft_kv_pools.append(pool)
+
+    def get_draft_cpu_copy(self, indices):
+        return tuple(pool.get_cpu_copy(indices) for pool in self._draft_kv_pools)
+
+    def load_draft_cpu_copy(self, payload, indices):
+        if not isinstance(payload, tuple):
+            raise TypeError("Draft KV CPU payload must be a tuple")
+        if len(payload) != len(self._draft_kv_pools):
+            raise ValueError(
+                f"Draft KV CPU payload has {len(payload)} pools, "
+                f"but {len(self._draft_kv_pools)} pools are registered"
+            )
+        for pool, cache_cpu in zip(self._draft_kv_pools, payload):
+            pool.load_cpu_copy(cache_cpu, indices)
 
     def free_group_begin(self):
         assert self.free_group is None, "free groups cannot be nested"

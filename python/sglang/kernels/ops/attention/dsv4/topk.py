@@ -342,5 +342,5 @@ def topk_transform_sparse(
     column ``j`` is written as ``blocks[b, j // 8] * 8 + j % 8``: pool slots for the
     published blocks as pool slots / 8, compressed positions for logical ids."""
     topk_transform_bf16_small(
-        logits, valid_lens, blocks, out_indices, CANDIDATE_BLOCK_SIZE
+        logits.to(torch.bfloat16), valid_lens, blocks, out_indices, CANDIDATE_BLOCK_SIZE
     )

@@ -35,8 +35,6 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
-
-from sglang.srt.utils.common import is_maca
 import triton
 import triton.language as tl
 
@@ -59,6 +57,12 @@ from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
 from sglang.srt.configs.mamba_utils import BaseLinearStateParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
+
+if envs.MX_ENABLE_NSA_FP8_KV_OPTIMIZED_QDQ.get():
+    from sglang.kernels.ops.attention.dsa.quant_k_cache_optimized import (
+        quantize_k_cache_separate_optimized as quantize_k_cache_separate,
+    )
+
 from sglang.srt.layers.attention.dsa.utils import (
     aiter_can_use_preshuffle_paged_mqa,
     get_nsa_index_cache_dtype,
@@ -1877,6 +1881,17 @@ class KVCache(abc.ABC):
         self.enable_custom_mem_pool, self.custom_mem_pool, _ = (
             maybe_init_custom_mem_pool(device=self.device)
         )
+
+    def host_pool_decls(self):
+        """Host pools HiCache keeps for the buffers this device pool (and its
+        sub-pools) owns: the KV pool itself, plus dependent pools such as sparse
+        index keys in subclasses. Not a description of the whole model: buffers
+        owned elsewhere (e.g. Mamba state in req_to_token_pool) are declared by
+        their owner or assembled by the existing strategy paths."""
+        # pool_host imports this module. Resolve the declaration types lazily.
+        from sglang.srt.mem_cache.pool_host.host_pool_decl import make_kv_pool_decl
+
+        return (make_kv_pool_decl(self),)
 
     def _finalize_allocation_log(self, num_tokens: int):
         """Common logging and mem_usage computation for KV cache allocation.
@@ -4036,6 +4051,12 @@ class HybridLinearKVPool(KVCache):
             k_size, v_size = self.get_kv_size_bytes()
             self.mem_usage = (k_size + v_size) / GB
 
+    def host_pool_decls(self):
+        # Only the full-attention sub-pool owns HiCache-addressable buffers here.
+        # Mamba state belongs to req_to_token_pool's MambaPool and is assembled
+        # by _MambaStrategy, not declared through this pool.
+        return self.full_kv_pool.host_pool_decls()
+
     @property
     def post_capture_active(self) -> bool:
         return self.full_kv_pool.post_capture_active
@@ -5093,6 +5114,17 @@ class DSATokenToKVPool(MLATokenToKVPool):
     def _should_allocate_index_layer(self, local_layer_idx: int) -> bool:
         return not self.skip_topk_layers[local_layer_idx]
 
+    def host_pool_decls(self):
+        # pool_host imports this module. Resolve the mirror side lazily.
+        from sglang.srt.mem_cache.pool_host.dsa import make_dsa_indexer_pool_decl
+
+        kv_decls = super().host_pool_decls()
+        # Shared-topk layers own a 0-row placeholder, so a non-empty buffer list
+        # is not enough: some layer must actually hold index keys.
+        if not self.index_k_with_scale_buffer or all(self.skip_topk_layers):
+            return kv_decls
+        return (*kv_decls, make_dsa_indexer_pool_decl(self))
+
     @property
     def index_k_with_scale_buffer(self):
         # Preserve direct HiCache access while storage lives behind the facade.
@@ -5546,6 +5578,36 @@ class MHATokenToKOnlyPool(KVCache):
         k_size_bytes = sum(get_tensor_size_bytes(k) for k in self.k_buffer)
         return k_size_bytes, 0
 
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        current_platform.synchronize()
+        k_cache_cpu = []
+        chunk_size = self.cpu_offloading_chunk_size
+        for layer_id in range(self.layer_num):
+            k_cache_cpu.append([])
+            for i in range(0, len(indices), chunk_size):
+                chunk_indices = indices[i : i + chunk_size]
+                k_cpu = self.k_buffer[layer_id][chunk_indices].to(
+                    "cpu", non_blocking=True
+                )
+                k_cache_cpu[-1].append(k_cpu)
+        current_platform.synchronize()
+        return k_cache_cpu
+
+    def load_cpu_copy(
+        self, k_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        current_platform.synchronize()
+        chunk_size = self.cpu_offloading_chunk_size
+        for layer_id in range(self.layer_num):
+            for i in range(0, len(indices), chunk_size):
+                chunk_indices = indices[i : i + chunk_size]
+                k_cpu = k_cache_cpu[layer_id][i // chunk_size]
+                assert k_cpu.shape[0] == len(chunk_indices)
+                self.k_buffer[layer_id][chunk_indices] = k_cpu.to(
+                    self.k_buffer[layer_id].device, non_blocking=True
+                )
+        current_platform.synchronize()
+
 
 def get_minimax_sparse_index_dtype(
     *, fp8_attn_gemm: bool, kv_cache_dtype: torch.dtype, model_dtype: torch.dtype
@@ -5984,6 +6046,31 @@ class MiniMaxSparseKVPool(KVCache):
         ]
         sizes = [p.get_kv_size_bytes() for p in sub_pools if p is not None]
         return sum(k for k, _ in sizes), sum(v for _, v in sizes)
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        # Retracted slots can be reused; index state must travel with main K/V.
+        return {
+            "main": self.main_pool.get_cpu_copy(indices),
+            "index_kv": (
+                self.index_kv_pool.get_cpu_copy(indices)
+                if self.index_kv_pool is not None
+                else None
+            ),
+            "index_k": (
+                self.index_k_pool.get_cpu_copy(indices)
+                if self.index_k_pool is not None
+                else None
+            ),
+        }
+
+    def load_cpu_copy(
+        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        self.main_pool.load_cpu_copy(kv_cache_cpu["main"], indices)
+        if self.index_kv_pool is not None:
+            self.index_kv_pool.load_cpu_copy(kv_cache_cpu["index_kv"], indices)
+        if self.index_k_pool is not None:
+            self.index_k_pool.load_cpu_copy(kv_cache_cpu["index_k"], indices)
 
     def get_contiguous_buf_infos(self):
         # Main K/V only; index buffers ride the state-buffer channel.

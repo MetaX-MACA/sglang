@@ -44,6 +44,18 @@ setup_kwargs = dict(
 
 # mcoplib supplies the native operators; only install the Python wrappers.
 if use_mcoplib(is_maca(torch_version) or torch_version == "unknown"):
+    # The sgl-kernel install is the only native build step on a MACA host,
+    # so it also builds the metax_sol_attn extensions (see the shared hook).
+    _metax_sol_hook = root.parent / "metax_sol_attn" / "build_hook.py"
+    if _metax_sol_hook.is_file():
+        import importlib.util
+
+        _spec = importlib.util.spec_from_file_location(
+            "metax_sol_build_hook", _metax_sol_hook
+        )
+        _hook = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_hook)
+        _hook.ensure_built()
     setup(**setup_kwargs)
     sys.exit(0)
 

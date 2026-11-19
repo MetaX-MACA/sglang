@@ -36,6 +36,18 @@ if is_intel:
         chunk_gated_delta_rule_fwd_h,
     )
 
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_maca
+
+# C500/MetaX-C550 optimized fast paths (self-contained; default off).
+from .kda_opt_config import _c500_kda_opt_enabled
+
+_USE_MCOPLIB_KDA_CHUNK_H = is_maca() and envs.MX_USE_MCOPLIB_KDA.get()
+if _USE_MCOPLIB_KDA_CHUNK_H:
+    from mcoplib.triton_sglang_chunk_delta_h import (
+        chunk_gated_delta_rule_fwd_h as mcoplib_chunk_gated_delta_rule_fwd_h,
+    )
+
 
 BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
 
@@ -662,20 +674,23 @@ def precompile_k3_recompute_w_u_kernel(
     *, num_heads: int, dtype: torch.dtype, device: torch.device
 ) -> bool:
     device = torch.device(device)
-    if (
-        not is_nvidia
-        or device.type != "cuda"
-        or torch.cuda.get_device_capability(device) not in _K3_RECOMPUTE_W_U_CONFIGS
-    ):
+    if device.type != "cuda":
         return False
+    # Run on every CUDA-compatible stack. Where the static config does not
+    # apply (e.g. MACA) this pays the Triton autotune during engine init
+    # instead of stalling the first serving batch.
 
     shape = (1, 1, num_heads, 128)
     k = torch.zeros(shape, dtype=dtype, device=device)
     v = torch.zeros_like(k)
-    beta = torch.zeros((1, 1, num_heads), dtype=dtype, device=device)
+    # Extend pre-activates beta and keeps it fp32 (see KimiK3DeltaAttention.forward),
+    # so the dtype here must match or the compiled variant is never hit.
+    beta = torch.zeros((1, 1, num_heads), dtype=torch.float32, device=device)
     A = torch.zeros((1, 1, num_heads, 64), dtype=dtype, device=device)
     gk = torch.zeros(shape, dtype=torch.float32, device=device)
-    cu_seqlens = torch.tensor([0, 1], dtype=torch.int64, device=device)
+    # Serving builds query_start_loc as int32 (see hybrid_linear_attn_backend),
+    # and Triton keys on tensor dtypes; an int64 dummy would never be hit.
+    cu_seqlens = torch.tensor([0, 1], dtype=torch.int32, device=device)
     recompute_w_u_fwd(k, v, beta, A, gk=gk, cu_seqlens=cu_seqlens)
     return True
 
@@ -878,6 +893,12 @@ def chunk_gla_fwd_o_gk(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
 ):
+    if _c500_kda_opt_enabled():
+        from .kda_opt_c500 import chunk_gla_fwd_o_gk as _c500_impl
+
+        return _c500_impl(
+            q, v, g, A, h, o, scale, cu_seqlens, chunk_size, chunk_indices,
+        )
     B, T, H, K, V = *q.shape, v.shape[-1]
     BT = chunk_size
 
@@ -1072,6 +1093,13 @@ def kda_gate_chunk_cumsum(
         Cumulative-summed gated tensor of shape [B, T, H, K]. If beta is
         supplied, also return its sigmoid in a contiguous float32 [B, T, H] tensor.
     """
+    if _c500_kda_opt_enabled() and beta is None:
+        from .kda_opt_c500 import kda_gate_chunk_cumsum as _c500_impl
+
+        return _c500_impl(
+            g, A_log, chunk_size, scale, dt_bias, cu_seqlens, output_dtype,
+            chunk_indices, lower_bound,
+        )
     if cu_seqlens is not None:
         assert g.shape[0] == 1, (
             "Only batch size 1 is supported when cu_seqlens are provided"
@@ -1212,19 +1240,45 @@ def chunk_kda_fwd(
         fuse_recompute=_small_grid,
     )
 
-    h, v_new = chunk_gated_delta_rule_fwd_h(
-        k=kg,
-        w=w,
-        u=u,
-        gk=g,
-        initial_state=initial_state,
-        initial_state_indices=initial_state_indices,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        use_exp2=True,
-        track_state=track_state,
-        track_chunk_idx=track_chunk_idx,
+    use_mcoplib_chunk_h = (
+        _USE_MCOPLIB_KDA_CHUNK_H
+        and track_state is None
+        and initial_state is not None
+        and initial_state_indices is not None
+        and initial_state.is_contiguous()
+        and initial_state_indices.is_contiguous()
+        and kg.is_contiguous()
+        and w.is_contiguous()
+        and u.is_contiguous()
+        and g.is_contiguous()
     )
+    if use_mcoplib_chunk_h:
+        # The mcoplib API consumes natural-log gates; KDA keeps g in log2 space.
+        h, v_new = mcoplib_chunk_gated_delta_rule_fwd_h(
+            k=kg,
+            w=w,
+            u=u,
+            gk=g / RCP_LN2,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            save_new_value=True,
+        )
+    else:
+        h, v_new = chunk_gated_delta_rule_fwd_h(
+            k=kg,
+            w=w,
+            u=u,
+            gk=g,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            use_exp2=True,
+            track_state=track_state,
+            track_chunk_idx=track_chunk_idx,
+        )
     del w, u, kg
 
     o = chunk_gla_fwd_o_gk(

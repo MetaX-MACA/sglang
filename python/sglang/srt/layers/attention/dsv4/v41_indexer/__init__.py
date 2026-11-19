@@ -5,6 +5,7 @@ DeepGEMM sparse table (``sparse_table``) or dense block ids (``dense_blocks``)."
 from __future__ import annotations
 
 import functools
+import logging
 from typing import TYPE_CHECKING, Tuple
 
 import torch
@@ -22,6 +23,8 @@ from .types import (
 )
 from sglang.srt.utils.common import is_maca
 from sglang.srt.environ import envs
+
+logger = logging.getLogger(__name__)
 ENABLE_DEEPGEMM_INDEXER = envs.SGLANG_DSV41_FORCE_DEEPGEMM_INDEXER.get() and is_maca()
 
 if TYPE_CHECKING:
@@ -134,8 +137,10 @@ def make_candidate_indexer(
     if candidate_topk_blocks <= 0:
         return dense_blocks, dense_blocks
     # MACA platforms: The is_sm100_or_newer() check is intentionally NOT applied 
-    elif is_maca() and not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
-        return dense_blocks, dense_blocks
+    elif is_maca():
+        if not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
+            logger.info(f"candidate indexer: prefill=dense_blocks decode=dense_blocks")
+            return dense_blocks, dense_blocks
     elif not is_sm100_or_newer():
         return dense_blocks, dense_blocks
 
@@ -153,8 +158,11 @@ def make_candidate_indexer(
         candidate_topk_blocks=candidate_topk_blocks,
         candidate_block_size=candidate_block_size,
     )
+
     # A CP rank's rows are an interleaved subset of the batch; the torch prefill
     # env keeps the sparse table on decode only.
     if not use_deep_gemm_prefill or get_parallel().attn_cp_size > 1:
+        logger.info(f"candidate indexer: prefill=dense_blocks decode=sparse_table")
         return dense_blocks, sparse_table
+    logger.info(f"candidate indexer: prefill=sparse_table decode=sparse_table")
     return sparse_table, sparse_table

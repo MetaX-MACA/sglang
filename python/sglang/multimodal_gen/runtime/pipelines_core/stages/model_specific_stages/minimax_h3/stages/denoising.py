@@ -869,8 +869,16 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             set_forward_context,
         )
 
+        route_steps = (
+            batch.extra.get("minimax_h3_warmup_route_steps") if batch.is_warmup else None
+        )
+        route_step = (
+            route_steps[step_index]
+            if route_steps is not None and step_index < len(route_steps)
+            else step_index
+        )
         with set_forward_context(
-            current_timestep=step_index,
+            current_timestep=route_step,
             attn_metadata=(
                 build_vsa_h3_step_metadata(step_index)
                 if build_vsa_h3_step_metadata is not None

@@ -12,6 +12,7 @@ import os
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from typing import Any, Callable
+from functools import lru_cache
 
 import torch
 import torch.nn as nn
@@ -454,7 +455,38 @@ def _modulate_gate(
     return (x + gate.index_select(0, indices) * other).to(dtype)
 
 
+@lru_cache(maxsize=1)
+def _metax_sol_selected() -> bool:
+    """Whether the metax_sol_attn backend was selected for this server.
+
+    The low-precision producer stack (LUT SiLU, prepacked norm+RoPE) is
+    part of that backend; it stays off otherwise so the default path is
+    bit-identical to upstream.
+    """
+    try:
+        from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+        args = get_global_server_args()
+        component_map = getattr(args, "component_attention_backends", None) or {}
+        if "transformer" in component_map:
+            return str(component_map["transformer"]).strip().lower() == "metax_sol_attn"
+        backend = getattr(args, "attention_backend", None)
+        if backend is None or isinstance(backend, str):
+            return backend == "metax_sol_attn"
+        return backend.name.lower() == "metax_sol_attn"
+    except Exception:
+        return False
+
+
 def _silu_mul(hidden: torch.Tensor, *, reuse_input: bool) -> torch.Tensor:
+    if not reuse_input and _metax_sol_selected():
+        from sglang.multimodal_gen.runtime.layers.attention.metax_sol.mlp import (
+            fused_silu_mul,
+        )
+
+        fused = fused_silu_mul(hidden)
+        if fused is not None:
+            return fused
     if (
         hidden.is_cuda
         and hidden.dtype == _BF16_DTYPE
@@ -662,6 +694,7 @@ def _minimax_h3_attention_core_impl(
     subblock_sparse_query_block_mask: torch.Tensor | None = None,
     ring_active: bool = False,
     gate_compress: torch.Tensor | None = None,
+    packed_qkv: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Dynamic varlen attention and Ulysses/Ring collectives.
 
@@ -674,10 +707,14 @@ def _minimax_h3_attention_core_impl(
         from sglang.multimodal_gen.runtime.layers.usp import (
             _usp_input_all_to_all,
             _usp_input_all_to_all_packed_qkv,
+            _usp_input_all_to_all_prepacked_qkv,
             _usp_output_all_to_all,
         )
 
-        q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
+        if packed_qkv is None:
+            q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
+        else:
+            q, k, v = _usp_input_all_to_all_prepacked_qkv(packed_qkv)
         if gate_compress is not None:
             gate_compress = _usp_input_all_to_all(gate_compress[None], head_dim=2)[0]
 
@@ -839,19 +876,9 @@ class MiniMaxH3Attention(nn.Module):
             self._install_qkv_weight_loader(arch)
         self.q_norm = _norm(arch.attention_head_dim, eps=arch.qk_norm_eps)
         self.k_norm = _norm(arch.attention_head_dim, eps=arch.qk_norm_eps)
-        # cache width covers cos/sin for temporal, height, and width frequencies
-        rope_dim = 6 * arch.rope_inv_freq_len
-        self._use_fused_qknorm_rope = (
-            current_platform.is_cuda()
-            and can_use_fused_inplace_qknorm_rope(
-                arch.attention_head_dim,
-                rope_dim,
-                True,
-                _BF16_DTYPE,
-                cache_dtype=_BF16_DTYPE,
-                round_norm_before_rope=True,
-            )
-        )
+        # The Triton Ulysses producer is independent of optional TVM-FFI JIT.
+        # Probe the latter only if a forward actually needs that fallback.
+        self._use_fused_qknorm_rope = None
         self.out_proj = RowParallelLinear(
             self.inner_dim,
             arch.hidden_size,
@@ -1108,6 +1135,58 @@ class MiniMaxH3Attention(nn.Module):
 
         total = x.shape[0]
         qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
+        if (
+            ulysses_active
+            and self.prefix.startswith("blocks.")
+            and ring_active is False
+            and subblock_sparse_query_block_mask is None
+            and self._attention_backend_enum
+            not in (
+                AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3,
+                AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3,
+            )
+            and _metax_sol_selected()
+            and rope_cache is not None
+            and self.head_dim == 128
+            and x.is_cuda
+            and x.dtype == _BF16_DTYPE
+            and rope_cache[0].dtype == _BF16_DTYPE
+            and rope_cache[0].shape[-1] == 96
+            and self.q_norm.eps == self.k_norm.eps
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.multimodal_gen.runtime.layers.attention.metax_sol.norm_pack import (
+                norm_pack,
+            )
+            from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+                get_ulysses_parallel_world_size,
+            )
+
+            packed = norm_pack(
+                qkv.view(total, 3, self.num_heads, 128),
+                self.q_norm.weight,
+                self.k_norm.weight,
+                *rope_cache,
+                self.q_norm.eps,
+                get_ulysses_parallel_world_size(),
+            )
+            attention_core = (
+                _minimax_h3_attention_core_bcg
+                if self.bcg_breakpoint
+                else _minimax_h3_attention_core_impl
+            )
+            out = attention_core(
+                self,
+                packed,
+                packed,
+                packed,
+                cu_seqlens=cu_seqlens,
+                cu_seqlens_host=cu_seqlens_host,
+                max_seqlen=max_seqlen,
+                ulysses_active=True,
+                packed_qkv=packed,
+            )
+            return self.out_proj(out.reshape(total, self.num_heads * 128))[0]
         q, k, v = qkv.split(self.local_inner_dim, dim=-1)
         q = q.view(total, self.num_heads, self.head_dim)
         k = k.view(total, self.num_heads, self.head_dim)
@@ -1140,6 +1219,21 @@ class MiniMaxH3Attention(nn.Module):
             )
         else:
             cos_sin_cache, positions = rope_cache
+            if (
+                self._use_fused_qknorm_rope is None
+                and not torch.compiler.is_compiling()
+            ):
+                self._use_fused_qknorm_rope = (
+                    current_platform.is_cuda()
+                    and can_use_fused_inplace_qknorm_rope(
+                        self.head_dim,
+                        cos_sin_cache.shape[-1],
+                        True,
+                        _BF16_DTYPE,
+                        cache_dtype=_BF16_DTYPE,
+                        round_norm_before_rope=True,
+                    )
+                )
             if self._use_fused_qknorm_rope and not torch.compiler.is_compiling():
                 fused_inplace_qknorm_rope(
                     q,

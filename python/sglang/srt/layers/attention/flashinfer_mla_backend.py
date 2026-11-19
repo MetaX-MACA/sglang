@@ -775,6 +775,10 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             if (
                 forward_batch.attn_dcp_metadata is not None
                 and forward_batch.attn_dcp_metadata.dcp_kv_buffer is not None
+                # Target verify uses its DCP-compacted branch indices against
+                # the local pool. dcp_kv_buffer is only populated for ordinary
+                # extend all-gather and is not valid for speculative branches.
+                and not forward_batch.forward_mode.is_target_verify()
             ):
                 k_buf = forward_batch.attn_dcp_metadata.dcp_kv_buffer.to(q.dtype)
             else:
@@ -805,13 +809,28 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                     num_tokens=self.extend_int8_kv_num_tokens,
                 )
                 k_buf = workspace
-            o = prefill_wrapper_paged.run(
+            # Target verification under DCP attends to a cyclic KV shard on
+            # each rank. Ask FlashInfer for the local LSE so the model's
+            # existing DCP merge can form the globally normalized result.
+            return_lse = (
+                get_parallel().dcp_enabled
+                and forward_batch.forward_mode.is_target_verify()
+            )
+            result = prefill_wrapper_paged.run(
                 q,
                 q_rope,
                 k_buf[:, :, : layer.v_head_dim],
                 k_buf[:, :, layer.v_head_dim :],
                 out=o,
+                return_lse=return_lse,
             )
+            if return_lse:
+                o, lse = result
+                return (
+                    o.view(-1, layer.tp_q_head_num * layer.v_head_dim),
+                    lse.view(-1, layer.tp_q_head_num),
+                )
+            o = result
 
         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
@@ -1010,6 +1029,24 @@ class FlashInferMLAIndicesUpdaterDecode:
                 valid.copy_(translator.translate_dcp_read_ids(valid))
         else:
             kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
+            # DSPARK target verification supplies branch-expanded KV indices.
+            # Under DCP they are still in the global request address space, so
+            # compact them to this rank's cyclic shard before planning the
+            # FlashInfer paged wrapper, just as ordinary decode does.
+            if get_parallel().dcp_enabled:
+                kv_lens = kv_indptr[1 : bs + 1] - kv_indptr[:bs]
+                n_kernel_ids = plan_dcp_decode_metadata(
+                    kv_lens,
+                    kv_indptr,
+                    kv_indices,
+                    init_metadata_replay,
+                    fast_decode_kwargs,
+                    bs,
+                )
+                translator = self.attn_backend.kv_index_translator
+                if n_kernel_ids > 0 and translator.needs_read_translate:
+                    valid = kv_indices[:n_kernel_ids]
+                    valid.copy_(translator.translate_dcp_read_ids(valid))
 
         if not init_metadata_replay:
             wrapper.plan(
@@ -1172,6 +1209,25 @@ class FlashInferMLAIndicesUpdaterPrefill:
                     self.req_to_token,
                 )
             )
+
+        if spec_info is not None and get_parallel().dcp_enabled:
+            # Target verification is dispatched to forward_extend even when
+            # speculative_attention_mode is "decode". Its branch-expanded
+            # stream is global here; compact it to this rank's cyclic KV shard
+            # before FlashInfer plans the paged MLA wrapper.
+            kv_lens = kv_indptr[1 : bs + 1] - kv_indptr[:bs]
+            n_kernel_ids = plan_dcp_decode_metadata(
+                kv_lens,
+                kv_indptr,
+                kv_indices,
+                False,
+                {},
+                bs,
+            )
+            translator = self.attn_backend.kv_index_translator
+            if n_kernel_ids > 0 and translator.needs_read_translate:
+                valid = kv_indices[:n_kernel_ids]
+                valid.copy_(translator.translate_dcp_read_ids(valid))
 
         self.attn_backend.extend_bf16_kv_indices = kv_indices
         if (

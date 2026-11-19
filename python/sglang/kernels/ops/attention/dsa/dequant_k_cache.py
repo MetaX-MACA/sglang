@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -73,6 +73,8 @@ def _dequantize_k_cache_fast(
         dtype=torch.bfloat16,
         device=quant_k_cache.device,
     )
+    if num_tokens == 0:
+        return output
 
     num_blocks_per_token = num_tiles + triton.cdiv(dim_rope, group_size)
 
@@ -154,12 +156,14 @@ def dequantize_k_cache_paged(
     quant_k_cache: torch.Tensor,
     page_table_1_flattened: torch.Tensor,
     group_size: int = 128,
+    row_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     De-quantize the k-cache with paged layout
     Args:
         quant_k_cache: [total_num_tokens, 1, dim_quant] or [num_blocks, block_size, 1, dim_quant], the quantized k-cache in paged layout
         page_table_1_flattened: [num_tokens], the flattened page_table_1 with the page indices in each requests concatenated together
+        row_mask: optional [num_tokens] int8; rows with 0 are skipped and left uninitialized
     Returns:
         output: [num_tokens, 1, dim_nope + dim_rope], the de-quantized k-cache
     """
@@ -197,6 +201,7 @@ def dequantize_k_cache_paged(
         input_nope_s,
         input_rope,
         page_table_1_flattened,
+        row_mask,
         output.stride(0),
         input_nope_q.stride(0),
         input_nope_s.stride(0),
@@ -205,9 +210,136 @@ def dequantize_k_cache_paged(
         GROUP_SIZE=group_size,
         DIM_NOPE=dim_nope,
         DIM_ROPE=dim_rope,
+        HAS_ROW_MASK=row_mask is not None,
     )
 
     return output
+
+
+def mark_selected_kv_rows(
+    topk_indices: torch.Tensor,
+    page_table_1_flattened: torch.Tensor,
+    kv_token_capacity: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Flag the logical KV rows referenced by ragged top-k, without host sync.
+
+    Returns ``(row_mask, sanitized_topk)``: ``row_mask`` is [num_rows] int8 for
+    ``dequantize_k_cache_paged(..., row_mask=)``; ``sanitized_topk`` matches
+    ``topk_indices`` with every entry that has no valid physical slot set to -1.
+    Invalid entries must be -1, not a zero row: a zero KV row still adds
+    exp(0) to the softmax denominator.
+    """
+    num_rows = page_table_1_flattened.shape[0]
+    flat_topk = topk_indices.contiguous().view(-1)
+    sanitized_topk = torch.empty_like(flat_topk)
+    row_mask = torch.zeros(num_rows, dtype=torch.int8, device=flat_topk.device)
+    num_indices = flat_topk.numel()
+    if num_indices > 0:
+        block = 1024
+        _mark_selected_kv_rows_kernel[(triton.cdiv(num_indices, block),)](
+            flat_topk,
+            sanitized_topk,
+            page_table_1_flattened,
+            row_mask,
+            num_indices,
+            num_rows,
+            kv_token_capacity,
+            BLOCK=block,
+        )
+    return row_mask, sanitized_topk.view_as(topk_indices)
+
+@triton.jit
+def _mark_selected_kv_rows_kernel(
+    topk_ptr,
+    out_topk_ptr,
+    page_table_ptr,
+    row_mask_ptr,
+    num_indices,
+    num_rows,
+    kv_token_capacity,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    in_range = offs < num_indices
+    idx = tl.load(topk_ptr + offs, mask=in_range, other=-1)
+    ok = in_range & (idx >= 0) & (idx < num_rows)
+    phys = tl.load(page_table_ptr + idx, mask=ok, other=-1)
+    ok = ok & (phys >= 0) & (phys < kv_token_capacity)
+    tl.store(row_mask_ptr + idx, 1, mask=ok)
+    tl.store(out_topk_ptr + offs, tl.where(ok, idx, -1), mask=in_range)
+
+def build_request_shared_dequant_tables(
+    page_table_1: torch.Tensor,
+    queries_per_request: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Prep tables to dequantize a query-expanded slot table once per request.
+
+    Target-verify / draft-extend repeat each request's shared top-k physical
+    slots to one row per draft token (index_share_for_mtp_iteration), so
+    ``page_table_1`` [num_q, topk] carries every request's slots
+    ``queries_per_request`` times. Returns ``(safe_req, row_mask, local)``:
+    ``safe_req`` / ``row_mask`` are [num_q * topk] inputs for
+    ``dequantize_k_cache_paged`` (-1 slots mapped to slot 0 and masked off);
+    ``local`` is [num_q, topk] remapping each query's entries onto its
+    first matching dequantized rows, -1 entries kept. ``queries_per_request=1``
+    degrades to masking the -1 padding only, with identity row mapping.
+    """
+    num_q, topk = page_table_1.shape
+    assert queries_per_request >= 1 and num_q % queries_per_request == 0
+    num_req = num_q // queries_per_request
+    flat = page_table_1.reshape(-1)
+    # Keep fallback rows addressable for query-specific KPool tails or a
+    # batch without index sharing. Only distinct rows are dequantized.
+    safe_req = torch.empty_like(flat)
+    row_mask = torch.empty(flat.numel(), dtype=torch.int8, device=flat.device)
+    local = torch.empty_like(flat)
+    block = 1024
+    _build_request_shared_dequant_tables_kernel[
+        (num_q, triton.cdiv(topk, block))
+    ](
+        flat,
+        safe_req,
+        row_mask,
+        local,
+        topk,
+        queries_per_request,
+        BLOCK=block,
+    )
+    return safe_req, row_mask, local.view_as(page_table_1)
+
+
+@triton.jit
+def _build_request_shared_dequant_tables_kernel(
+    page_table_ptr,
+    safe_req_ptr,
+    row_mask_ptr,
+    local_ptr,
+    topk,
+    queries_per_request,
+    BLOCK: tl.constexpr,
+):
+    q = tl.program_id(0)
+    req = q // queries_per_request
+    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    in_range = offs < topk
+    slot = tl.load(page_table_ptr + q * topk + offs, mask=in_range, other=-1)
+    ok = in_range & (slot >= 0)
+    first_q = req * queries_per_request
+    first_slot = tl.load(
+        page_table_ptr + first_q * topk + offs, mask=in_range, other=-1
+    )
+    shared = ok & (slot == first_slot)
+    local_index = tl.where(shared, first_q * topk + offs, q * topk + offs)
+    tl.store(
+        local_ptr + q * topk + offs,
+        tl.where(ok, local_index, -1),
+        mask=in_range,
+    )
+    # Exactly one writer owns each row; other queries may point at the first
+    # query's row but never discard their own distinct physical slot.
+    compute = ok & ((q == first_q) | ~shared)
+    tl.store(safe_req_ptr + q * topk + offs, tl.where(compute, slot, 0), mask=in_range)
+    tl.store(row_mask_ptr + q * topk + offs, compute.to(tl.int8), mask=in_range)
 
 
 def dequantize_k_cache_paged_ref(
@@ -239,6 +371,7 @@ def _dequantize_k_cache_paged_kernel(
     input_nope_s_ptr,
     input_rope_ptr,
     page_table_1_ptr,
+    row_mask_ptr,
     output_stride_0: int,
     input_nope_q_stride_0: int,
     input_nope_s_stride_0: int,
@@ -247,8 +380,12 @@ def _dequantize_k_cache_paged_kernel(
     GROUP_SIZE: tl.constexpr,
     DIM_NOPE: tl.constexpr,
     DIM_ROPE: tl.constexpr,
+    HAS_ROW_MASK: tl.constexpr,
 ):
     token_id = tl.program_id(0).to(tl.int64)
+    if HAS_ROW_MASK:
+        if tl.load(row_mask_ptr + token_id) == 0:
+            return
     token_id_paged = tl.load(page_table_1_ptr + token_id).to(tl.int64)
     raw_block_id = tl.program_id(1)
 
