@@ -1263,10 +1263,9 @@ class KimiK3MoE(nn.Module):
             return False
         if self.gate.e_score_correction_bias is None:
             return False
-        # K3 calls self.topk() without a padding mask or EPLB dispatch info, so
-        # select_experts' post-processing collapses to the capture hook and the
-        # recorder -- both of which build_precomputed_topk_output runs. Bail out
-        # if that ever stops holding rather than silently dropping the remap.
+        # The merged EP front applies the valid-token mask itself before
+        # handing the result to the capture hook and recorder. The remaining
+        # standard TopK post-processing must be a no-op.
         if not precomputed_topk_postprocess_is_noop(cfg):
             return False
         if get_exec().deterministic.enable_deterministic_inference:
@@ -1291,7 +1290,9 @@ class KimiK3MoE(nn.Module):
             and self._routing_contract_ok
         )
 
-    def _ep_front(self, hidden_states: torch.Tensor):
+    def _ep_front(
+        self, hidden_states: torch.Tensor, valid_token_count: Optional[torch.Tensor]
+    ):
         """Merged front: returns ``(topk_output, routed_input)``, or None when the
         shape is not covered and the caller should run the unmerged path."""
         if not self._ep_front_eligible:
@@ -1330,9 +1331,31 @@ class KimiK3MoE(nn.Module):
                 self.layer_idx,
                 hidden_states.shape[0],
             )
+        if valid_token_count is not None:
+            rows = torch.arange(i.shape[0], device=i.device)
+            padding = rows[:, None] >= valid_token_count
+            i.masked_fill_(padding, -1)
+            w.masked_fill_(padding, 0.0)
         return build_precomputed_topk_output(w, i, cfg, self.layer_idx), routed
 
-    def _ep_front_overlap(self, hidden_states: torch.Tensor):
+    def _select_topk(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        valid_token_count: Optional[torch.Tensor],
+    ):
+        if valid_token_count is not None and hidden_states.shape[0] == 0:
+            return self.topk.empty_topk_output(hidden_states.device)
+        topk_output = self.topk(
+            hidden_states, router_logits, num_token_non_padded=valid_token_count
+        )
+        if valid_token_count is not None:
+            topk_output.topk_weights.masked_fill_(topk_output.topk_ids == -1, 0.0)
+        return topk_output
+
+    def _ep_front_overlap(
+        self, hidden_states: torch.Tensor, valid_token_count: Optional[torch.Tensor]
+    ):
         """Overlap the exact fp32 gate+top-k with the latent down projection.
 
         The side stream is joined before returning. It is then free for the
@@ -1356,8 +1379,9 @@ class KimiK3MoE(nn.Module):
         self.alt_stream.wait_stream(current_stream)
         with torch.cuda.stream(self.alt_stream):
             router_logits = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
-
+            topk_output = self._select_topk(
+                hidden_states, router_logits, valid_token_count
+            )
         routed_input, _ = self.routed_expert_down_proj(hidden_states)
         current_stream.wait_stream(self.alt_stream)
         # Top-k tensors were allocated on alt_stream but are consumed by the
@@ -1577,9 +1601,9 @@ class KimiK3MoE(nn.Module):
 
         # Front: gate + TopK (+ latent down-proj when merged). Strategy table:
         # kernels/ops/moe/moe_front.py.
-        routed_input = self._ep_front(hidden_states)
+        routed_input = self._ep_front(hidden_states, valid_token_count)
         if routed_input is None and not fine_grained_overlap:
-            routed_input = self._ep_front_overlap(hidden_states)
+            routed_input = self._ep_front_overlap(hidden_states, valid_token_count)
         topk_output = None
         if routed_input is not None:
             topk_output, routed_input = routed_input
@@ -1588,7 +1612,9 @@ class KimiK3MoE(nn.Module):
             # or tiny_gemm_bf16); non-CUDA falls back to F.linear (bf16). The
             # fp32 logits reach the radix router from moe_fused_gate.
             router_logits = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
+            topk_output = self._select_topk(
+                hidden_states, router_logits, valid_token_count
+            )
         if (
             routed_input is None
             and self._attn_tp_sharded_front
@@ -3200,13 +3226,24 @@ class KimiK3DecoderLayer(nn.Module):
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        valid_token_count = None
+        if (
+            self._is_moe_layer
+            and get_moe_a2a_backend().is_deepep()
+            and get_platform().is_cuda
+        ):
+            # In DeepEP, K3 routes the local attention-TP token shard.
+            valid_token_count = forward_batch.moe_num_token_non_padded()
         if self._ffn_writes_stream:
             hidden_states = self.mlp(
                 hidden_states,
                 prefix_sum=residual_batch.written_residual(forward_batch),
+                valid_token_count=valid_token_count,
             )
         elif self.ffn_boundary.outputs_on_cp_shards(forward_batch):
             hidden_states = self.mlp(hidden_states, cp_shard_rows=True)
+        elif self._is_moe_layer:
+            hidden_states = self.mlp(hidden_states, valid_token_count=valid_token_count)
         else:
             hidden_states = self.mlp(hidden_states)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
