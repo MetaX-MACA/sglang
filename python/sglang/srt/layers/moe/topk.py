@@ -2024,7 +2024,14 @@ def biased_grouped_topk_gpu(
                     apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
                 )
             # ===== END TO BE REFACTORED ====
-            from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate as jit_gate
+            if is_maca():
+                from mcoplib.triton_sglang_moe_fused_gate import (
+                    moe_fused_gate as jit_gate,
+                )
+            else:
+                from sglang.kernels.ops.moe.moe_fused_gate import (
+                    moe_fused_gate as jit_gate,
+                )
 
             # Pass BF16 logits through untouched for the automatic radix-select
             # fast path. BF16 -> FP32 is exact, and unsupported shapes fall back
