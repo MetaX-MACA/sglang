@@ -776,6 +776,9 @@ class Envs:
     MX_ENABLE_FUSE_MHC_PRE = EnvBool(False)
     MX_ENABLE_FUSE_CANDIDATE_BLOCKS = EnvBool(False)
     MX_ENABLE_DSV41_MEGA_MHC = EnvBool(False)
+    # Skip bounded-replay late layers for intermediate chunked-prefill chunks.
+    # The final chunk recomputes the complete SWA tail.
+    MX_ENABLE_DSV41_SKIP_INTERMEDIATE_CHUNK_TAIL = EnvBool(False)
     MX_FP8_MM_FORCE_DEEPGEMM = EnvBool(False)
     # Opt-in single-stream gate: disable the DSA indexer's alternate stream.
     MX_DISABLE_INDEXER_ALT_STREAM = EnvBool(False)
