@@ -625,7 +625,10 @@ class _HostTable:
         if layout == "per_rank":
             # Cached checkpoint pages, left by a previous server or by the loader,
             # make the 512 MiB huge-page faults fall back, so empty them first.
-            _drop_page_cache_once("before pre-faulting the per-rank shard")
+            # Page cache is node-wide: only the node leader drops it, others wait.
+            if self.group.local_rank == 0:
+                _drop_page_cache_once("before pre-faulting the per-rank shard")
+            self.group.barrier()
             np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
         if layout == "shared":
             # Every rank holds the fd before rank 0 continues; the /proc path only
