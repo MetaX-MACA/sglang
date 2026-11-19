@@ -740,12 +740,72 @@ class Envs:
     MX_DEEPEP_DISPATCH_PACK_ALIGN_SIZE = EnvInt(256)
     MX_ENABLE_WARMUP_OUTPUT = EnvBool(False)
     MX_ENABLE_FUSE_ACT_FP8_QUANT = EnvBool(False)
+    # Guarded TileLang Split-KV sparse-attention kernels (MACA, BF16,
+    # H64/D512/TopK2112, no-LSE path only); falls back to the original
+    # v1/v2 kernels when off or shapes are unsupported.
+    MX_ENABLE_TILELANG_SPLITKV = EnvBool(False)
+    # GLM5.3 KDA: reuse CPU-side extend_seq_lens to derive the logical token
+    # count and skip a GPU scalar read; guarded to plain target-EXTEND without
+    # mamba tracking. Opt-in: combining with projection fusion regressed with
+    # Triton MoE.
+    MX_ENABLE_TILELANG_INT8_MQA_LOGITS = EnvStr("triton")
+    MX_ENABLE_FLASH_MLA_METADATA_CACHE = EnvBool(False)
+    MX_ENABLE_DSA_INDEXER_GEMM_BF16 = EnvBool(False)
+    MX_USE_INDEXER_LOGITS_OPT = EnvBool(True)
+    MX_ENABLE_KDA_CPU_TOKENS = EnvBool(False)
+    # GLM5.3 KDA (MACA): use mcoplib fused_sigmoid_gating_delta_rule_update
+    # (recurrent/verify) and chunk_gated_delta_rule_fwd_h (chunk-H) kernels.
+    # Off falls back to the native sglang Triton kernels; requires a recent
+    # mcoplib build.
+    MX_USE_MCOPLIB_KDA = EnvBool(False)
+    # DSA sparse attention via mcoplib's tilelang_sparse_fwd instead of the
+    # in-tree tilelang kernels (MACA).
+    MX_ENABLE_MCOPLIB_TILELANG_DSA = EnvBool(False)
+    # GLM5.3 MoE router (n_group=1, topk<=8): mcoplib._moe_C.grouped_topk.
+    MX_USE_MCOPLIB_GROUPED_TOPK = EnvBool(False)
+    # GLM5.3 MoE (MACA): mcoplib persistent silu_mul_quant_varlen for the
+    # masked experts activation+quant.
+    MX_USE_MCOPLIB_SILU_MUL_QUANT_VARLEN = EnvBool(False)
+    # FP8 weight/activation scale layout switched to column-major so a later
+    # scale.T.contiguous() becomes a no-op. Affects all FP8 models when on;
+    # PD decode with this on is known to trap, keep off by default.
+    MX_TRANS_FP8_SCALE_LAYOUT = EnvBool(False)
     MX_ENABLE_SBO_OVERLAP_DISPATCH = EnvBool(False)
     MX_DSV4_PAGED_MQA_LOGITS_BACKEND = EnvStr("maca_c")
     MX_OPT_DSV4_PREFILL_ATTN = EnvBool(False)
     MX_ENABLE_FUSE_MHC_PRE = EnvBool(False)
     MX_ENABLE_FUSE_CANDIDATE_BLOCKS = EnvBool(False)
+    MX_ENABLE_DSV41_MEGA_MHC = EnvBool(False)
     MX_FP8_MM_FORCE_DEEPGEMM = EnvBool(False)
+    # Opt-in single-stream gate: disable the DSA indexer's alternate stream.
+    MX_DISABLE_INDEXER_ALT_STREAM = EnvBool(False)
+    # Dedup the query-expanded tilelang decode/verify FP8/INT8 KV dequant to
+    # one row per request (target-verify / draft-extend repeat each request's
+    # shared top-k slots once per draft token).
+    MX_ENABLE_NSA_FP8_KV_UNIQUE_SLOTS = EnvBool(False)
+    # Dequantize FP8 KV rows selected by top-k before the TileLang decode/verify
+    # kernel on platforms without a native-FP8 TileLang build (e.g. MACA C550).
+    MX_ENABLE_NSA_FP8_DEQUANT_TILELANG = EnvBool(False)
+    # Use the one-program-per-token optimized FP8 KV quant/dequant Triton
+    # kernels in place of the grid-per-block originals.
+    MX_ENABLE_NSA_FP8_KV_STORE = EnvBool(False)
+    MX_ENABLE_NSA_FP8_KV_OPTIMIZED_QDQ = EnvBool(False)
+    # Use the mcoplib AOT kpool_topk_transform kernel instead of the CUDA-JIT
+    # build. Requires an mcoplib version providing the op.
+    MX_KPOOL_TOPK_TRANSFORM = EnvBool(False)
+    # Before chunking DSA MQA logits, return unused PyTorch allocator blocks to
+    # the driver and re-measure the logits memory budget once.
+    MX_SGLANG_OPT_MQA_CHUNK = EnvBool(False)
+    # GLM5.3FLASH kill-switches for alternate-stream overlap.
+    MX_DISABLE_GLM_5_3_FLASHMULTI_STREAM = EnvBool(False)
+    MX_DISABLE_INDEXER_POLL_ALT_STREAM = EnvBool(False)
+    # Keep the draft CUDA graph on admission of a seedless request by
+    # zero-padding its missing DSA top-k seed rows (verification stays exact).
+    MX_DRAFT_SEED_GRAPH = EnvBool(True)
+    # GLM5.3 prefill MoE: fuse top-k reduction with the shared-expert add.
+    MX_FUSE_MOE_SUM_ADD = EnvBool(False)
+    # GLM5.3 prefill MoE W8A8-Int8: quantize the shared/routed expert input once.
+    MX_ENABLE_MOE_INT8_QUANT_ONCE = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

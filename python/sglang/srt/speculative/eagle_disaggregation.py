@@ -34,32 +34,48 @@ def build_eagle_disagg_draft_input(
     if spec.enable_multi_layer_eagle:
         num_states *= spec.speculative_num_steps
 
+    # Resumed requests need their latest settled input, not initial PD metadata.
+    checkpoints = [getattr(req, "retracted_draft_input", None) for req in batch.reqs]
     topk_p = torch.stack(
         [
             torch.as_tensor(
-                req.output_topk_p[:num_states],
+                (checkpoint["topk_p"] if checkpoint is not None else req.output_topk_p)[
+                    :num_states
+                ],
                 device=batch.device,
                 dtype=torch.float32,
             )
-            for req in batch.reqs
+            for req, checkpoint in zip(batch.reqs, checkpoints)
         ],
         dim=0,
     )
     topk_index = torch.stack(
         [
             torch.as_tensor(
-                req.output_topk_index[:num_states],
+                (
+                    checkpoint["topk_index"]
+                    if checkpoint is not None
+                    else req.output_topk_index
+                )[:num_states],
                 device=batch.device,
                 dtype=torch.int64,
             )
-            for req in batch.reqs
+            for req, checkpoint in zip(batch.reqs, checkpoints)
         ],
         dim=0,
     )
 
-    hidden_states = torch.stack(
-        [req.hidden_states_tensor for req in batch.reqs], dim=0
-    ).to(batch.device)
+    hidden_states = None
+    if not spec.enable_multi_layer_eagle:
+        hidden_states = torch.stack(
+            [
+                checkpoint["hidden_states"]
+                if checkpoint is not None
+                else req.hidden_states_tensor
+                for req, checkpoint in zip(batch.reqs, checkpoints)
+            ],
+            dim=0,
+        ).to(batch.device)
 
     dsa_topk_indices = None
     dsa_indices_list = [req.output_dsa_topk_indices for req in batch.reqs]
@@ -107,6 +123,17 @@ def build_eagle_disagg_draft_input(
             requires_dsa_seed_for_cuda_graph and dsa_topk_indices is None
         ),
     )
+    if spec.speculative_use_rejection_sampling:
+        probs = [
+            checkpoint["draft_probs"] if checkpoint is not None else None
+            for checkpoint in checkpoints
+        ]
+        if any(prob is None for prob in probs):
+            raise ValueError(
+                "PD EAGLE rejection sampling requires full draft probabilities "
+                "for every request; top-k-only prefill metadata is insufficient"
+            )
+        spec_info.draft_probs = torch.stack(probs).to(batch.device)
     spec_info.capture_hidden_mode = CaptureHiddenMode.LAST
 
     if batch.enable_overlap:
@@ -119,4 +146,7 @@ def build_eagle_disagg_draft_input(
             spec_info.future_indices, RelayPayload.from_draft_input(spec_info)
         )
 
+    for req, checkpoint in zip(batch.reqs, checkpoints):
+        if checkpoint is not None:
+            del req.retracted_draft_input
     return spec_info

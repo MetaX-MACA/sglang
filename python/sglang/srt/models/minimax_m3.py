@@ -66,6 +66,11 @@ from sglang.srt.layers.moe.utils import (
     is_shared_experts_fusion_disabled,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.minimax_m3_mxfp4 import (
+    MiniMaxM3Mxfp4MoEMethod,
+    minimax_m3_expert_dtype,
+    minimax_m3_routed_quant_config,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer
@@ -96,9 +101,9 @@ from sglang.srt.utils import (
     add_prefix,
     get_device_sm,
     is_cuda,
-    is_maca,
     is_gfx95_supported,
     is_hip,
+    is_maca,
     is_npu,
     log_info_on_rank0,
     make_layers,
@@ -346,7 +351,12 @@ class MiniMaxM3MoE(nn.Module):
         self.alt_stream = alt_stream
         self.n_shared_experts = getattr(config, "n_shared_experts", None)
         self.num_fused_shared_experts = (
-            0 if is_shared_experts_fusion_disabled() else config.n_shared_experts
+            0
+            if (
+                minimax_m3_expert_dtype(config) == "fp4"
+                or is_shared_experts_fusion_disabled()
+            )
+            else config.n_shared_experts
         )
 
         if self.tp_size > config.num_local_experts:
@@ -366,7 +376,13 @@ class MiniMaxM3MoE(nn.Module):
         else:
             self.e_score_correction_bias = None
 
-        self.experts = get_moe_impl_class(quant_config)(
+        routed_quant_config = minimax_m3_routed_quant_config(config, quant_config)
+        if (
+            minimax_m3_expert_dtype(config) == "fp4"
+            and get_exec().moe.ep_num_redundant_experts
+        ):
+            raise ValueError("MiniMax-M3 RTN does not yet support redundant experts")
+        self.experts = get_moe_impl_class(routed_quant_config)(
             num_experts=config.num_local_experts
             + self.num_fused_shared_experts
             + get_exec().moe.ep_num_redundant_experts,
@@ -375,7 +391,7 @@ class MiniMaxM3MoE(nn.Module):
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,
             layer_id=layer_id,
-            quant_config=quant_config,
+            quant_config=routed_quant_config,
             activation="silu",
             is_gated=True,
             gemm1_alpha=config.swiglu_alpha,
@@ -535,9 +551,7 @@ class MiniMaxM3MoE(nn.Module):
             if _is_npu:
                 # NPU lacks aten::mm.dtype; bf16 mm then cast keeps topk semantics.
                 return torch.mm(hidden_states, self.gate.weight.t()).float()
-            return torch.mm(
-                hidden_states, self.gate.weight.t()
-            ).to(torch.float32)
+            return torch.mm(hidden_states, self.gate.weight.t()).to(torch.float32)
         router_logits, _ = self.gate(hidden_states.to(torch.float32))
         return router_logits
 
@@ -1593,6 +1607,8 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """Why this checkpoint cannot fuse its shared expert, or None. Asked by
         the loader before any layer is built."""
+        if minimax_m3_expert_dtype(hf_config) == "fp4":
+            return "RTN routed experts are FP4 but shared experts must remain FP8."
         if not getattr(hf_config, "n_shared_experts", None):
             return "No shared experts are defined in the config."
         if quant_config is not None and quant_config.get_name() == "modelopt_mixed":
@@ -1614,7 +1630,10 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
     def determine_num_fused_shared_experts(self):
         # The decision was installed by the loader; this only reads it.
-        if is_shared_experts_fusion_disabled():
+        if (
+            minimax_m3_expert_dtype(self.config) == "fp4"
+            or is_shared_experts_fusion_disabled()
+        ):
             return
         self.num_fused_shared_experts = self.config.n_shared_experts
         assert self.num_fused_shared_experts == 1, (
@@ -1760,10 +1779,15 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
                     is_expert_weight = True
 
-                    name = name.replace(weight_name, param_name)
-                    if name not in params_dict:
+                    mapped_name = name.replace(weight_name, param_name)
+                    if mapped_name not in params_dict:
+                        if minimax_m3_expert_dtype(self.config) == "fp4":
+                            raise ValueError(
+                                f"MiniMax-M3 RTN parameter missing: {name} -> {mapped_name}"
+                            )
                         continue
 
+                    name = mapped_name
                     param = params_dict[name]
                     weight_loader = param.weight_loader
                     weight_loader(
@@ -1775,6 +1799,13 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
                     )
                     break
                 else:
+                    if (
+                        "mlp.experts." in name
+                        and minimax_m3_expert_dtype(self.config) == "fp4"
+                    ):
+                        raise ValueError(
+                            f"MiniMax-M3 RTN unrecognized routed expert tensor: {name}"
+                        )
                     if is_expert_weight:
                         continue
 
@@ -1798,6 +1829,11 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
                     else:
                         logger.warning(f"Parameter {name} not found in params_dict")
             loaded_params.add(name)
+
+        for module in self.modules():
+            method = getattr(module, "quant_method", None)
+            if isinstance(method, MiniMaxM3Mxfp4MoEMethod):
+                method.validate_checkpoint_coverage(module)
 
         # Run before the loader's process pass: the raw fp8 weight + uint8 scale are
         # final here (mxfp8 post-process only derives the packed scale, not these).

@@ -5571,6 +5571,7 @@ class Scheduler(
                             self.tree_cache,
                             get_disagg().disaggregation_decode_retraction_backup,
                         )
+                        decode_req.discard_retraction_backup()
                         self.ipc_channels.send_to_tokenizer.send_output(
                             _make_abort_req(decode_req), decode_req
                         )

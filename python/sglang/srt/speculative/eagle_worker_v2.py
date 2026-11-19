@@ -60,6 +60,7 @@ from sglang.srt.model_executor.runner import (
 from sglang.srt.runtime_context import (
     get_context,
     get_device,
+    get_disagg,
     get_exec,
     get_model,
     get_parallel,
@@ -237,6 +238,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
         )
+        if get_disagg().disaggregation_mode in ("prefill", "decode"):
+            token_to_kv_pool_allocator.register_draft_kv_pool(
+                self.draft_runner.token_to_kv_pool
+            )
         self.init_token_map()
         self.init_lm_head()
 
@@ -626,6 +631,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and not forward_batch.forward_mode.is_idle()
             and self.seed_dsa_topk_from_draft_extend
             and draft_input.dsa_topk_indices is None
+            and not envs.MX_DRAFT_SEED_GRAPH.get()
         ):
             can_run_decode_cuda_graph = False
 

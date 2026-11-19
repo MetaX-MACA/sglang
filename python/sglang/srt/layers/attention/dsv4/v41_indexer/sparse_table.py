@@ -165,7 +165,6 @@ class SparseTableBackend:
                 ),
             ),
             out_positions=inputs.out_raw_indices[: data.num_rows],
-            inputs=inputs,
         )
         data.write_page_indices(inputs)
 
@@ -318,7 +317,7 @@ class SparseTableBackend:
             published.valid_lens,
         )
         topk_transform_sparse(
-            logits, published.valid_lens, published.phys_blocks, inputs.out_page_indices, inputs
+            logits, published.valid_lens, published.phys_blocks, inputs.out_page_indices
         )
 
     def _get_request_ids(self, inputs: DecodeInputs, rows: int, device: torch.device):
@@ -449,7 +448,6 @@ def select_prefill_table(
     data: DeepGEMMPrefillData,
     k_cache: torch.Tensor,
     out_positions: torch.Tensor,
-    inputs: PrefillInputs,
 ) -> None:
     rows, heads = data.num_rows, data.num_heads
     if data.kind.is_fp4:
@@ -467,4 +465,4 @@ def select_prefill_table(
         table.valid_lens,
     )
     # request-relative compressed positions, -1 padded
-    topk_transform_sparse(logits, table.valid_lens, table.blocks, out_positions, inputs)
+    topk_transform_sparse(logits, table.valid_lens, table.blocks, out_positions)

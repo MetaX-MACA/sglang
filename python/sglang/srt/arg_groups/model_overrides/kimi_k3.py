@@ -112,7 +112,7 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["speculative_attention_mode"] = "decode"
 
         prefill_backend, decode_backend = attention_backends_of(cfg)
-        if cfg.kv_cache_dtype == "int8":
+        if cfg.kv_cache_dtype in ("int8", "fp8_e4m3"):
             overrides.update(
                 prefill_attention_backend=prefill_backend or "flashmla",
                 decode_attention_backend="flashmla",
@@ -149,9 +149,12 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
             decode_backend == "flashinfer" or decode_backend is None
         ) and get_platform().is_maca:
             if cfg.speculative_algorithm == "DSPARK":
-                raise ValueError(
-                    "Kimi-K3 DCP + DSPARK is not supported with the MetaX "
-                    "FlashInfer MLA backend."
+                # FlashInfer's DCP target-verify path returns per-rank LSE
+                # (see FlashInferMLAAttnBackend.forward_extend), so the
+                # existing DCP merge can combine the cyclic KV shards.
+                logger.info(
+                    "Kimi-K3 DCP + DSPARK on MetaX: using FlashInfer MLA "
+                    "with DCP-aware target verification."
                 )
             logger.info(
                 "Kimi-K3 DCP on MetaX uses FlashInfer MLA for prefill and "

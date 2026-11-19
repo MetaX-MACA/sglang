@@ -1,8 +1,8 @@
-# MSA (fmha_sm100) drop-in for the MiniMax-M3 main sparse-attention step.
+# FMHA MSA drop-in for the MiniMax-M3 main sparse-attention step.
 #
 # Replaces only step 3 of MiniMax sparse prefill/decode. The lightning indexer
 # (steps 1-2) is unchanged and still produces `topk_idx`.
-# NVIDIA Blackwell (SM100/sm_103) only; callers gate on `msa_available()`.
+# NVIDIA Blackwell or MetaX; callers gate on `msa_available()`.
 #
 # Dtypes: bf16 end-to-end, or uniform fp8_e4m3fn Q/K/V under fp8 attn-GEMM mode
 # (output bf16). fmha_sm100 selects its kernel variant from q.dtype alone and
@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import functools
+import importlib
+import inspect
 from typing import Optional
 
 import torch
@@ -23,7 +25,7 @@ from sglang.kernels.ops.attention.minimax_sparse.common.utils import unit_scale
 
 
 class MSAUnavailableError(RuntimeError):
-    """Raised when fmha_sm100 cannot serve the MiniMax MSA path."""
+    """Raised when FMHA cannot serve the MiniMax MSA path."""
 
 
 def _check_msa_dtypes(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor):
@@ -46,39 +48,68 @@ def _check_msa_dtypes(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Ten
 
 
 @functools.lru_cache(maxsize=1)
-def _load_fmha_sm100():
-    try:
-        from fmha_sm100 import fmha_sm100, fmha_sm100_plan
-    except Exception as err:
-        raise MSAUnavailableError(
-            "fmha_sm100 or fmha_sm100_plan is not importable"
-        ) from err
-    if not callable(fmha_sm100) or not callable(fmha_sm100_plan):
-        raise MSAUnavailableError("fmha_sm100 exports must be callable")
-    return fmha_sm100, fmha_sm100_plan
+def _load_fmha_msa():
+    # Keep the existing NVIDIA implementation preferred on Blackwell. MetaX
+    # must not fall back to a CUDA-only package merely because it is installed.
+    packages = (
+        ("fmha_msa",)
+        if "metax" in torch.__version__.lower()
+        else ("fmha_sm100", "fmha_msa")
+    )
+    errors = []
+    for name in packages:
+        try:
+            module = importlib.import_module(name)
+            kernel = getattr(module, name)
+            planner = getattr(module, name + "_plan")
+            if not callable(kernel) or not callable(planner):
+                raise TypeError("kernel and plan exports must be callable")
+            return kernel, planner
+        except Exception as err:
+            errors.append(f"{name}: {err}")
+    raise MSAUnavailableError("MSA APIs are not usable: " + "; ".join(errors))
 
 
-def _run_fmha_sm100_plan(*args, **kwargs):
-    _, fmha_sm100_plan = _load_fmha_sm100()
+def _accepts_keyword(function, name):
     try:
-        return fmha_sm100_plan(*args, **kwargs)
-    except (AttributeError, RuntimeError, TypeError) as err:
-        raise MSAUnavailableError("fmha_sm100_plan failed") from err
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+    )
+
+
+def _run_fmha_msa_plan(*args, **kwargs):
+    _, planner = _load_fmha_msa()
+    # Older BF16 packages lack the FP8 switch; never silently drop a true
+    # switch, which would reinterpret the FP8 cache as BF16.
+    if not _accepts_keyword(planner, "use_fp8_kvcache"):
+        if kwargs.pop("use_fp8_kvcache", False):
+            raise MSAUnavailableError("MSA planner does not support FP8 KV cache")
+    if not _accepts_keyword(planner, "split_prefill_decode"):
+        kwargs.pop("split_prefill_decode", None)
+    try:
+        return planner(*args, **kwargs)
+    except (AttributeError, RuntimeError, TypeError, ValueError) as err:
+        raise MSAUnavailableError(f"MSA planner failed: {err}") from err
 
 
 @functools.lru_cache(maxsize=1)
 def msa_available() -> bool:
-    """True iff the fmha_sm100 sparse kernels and plan API are usable here."""
+    """True iff FMHA sparse kernels and a plan API are available here."""
     try:
         cap = torch.cuda.get_device_capability()
     except Exception:
         return False
     # SM100 family: B200 (10,0) and B300 (10,3). fmha_sm100/jit.py emits both
     # sm_100a and sm_103a; the kernels run on either.
-    if cap[0] != 10 or cap[1] not in (0, 3):
+    if "metax" not in torch.__version__.lower() and (
+        cap[0] != 10 or cap[1] not in (0, 3)
+    ):
         return False
     try:
-        _load_fmha_sm100()
+        _load_fmha_msa()
         return True
     except MSAUnavailableError:
         return False
@@ -118,23 +149,35 @@ def _build_page_table(
     return (req_to_token[rows, logical_first] // P).to(torch.int32)
 
 
+def _expand_prefill_topk(topk_idx, cu_seqlens, total_q, block_size_q):
+    # Query blocks restart at each request, including odd-length chunks.
+    lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+    blocks = (lengths + block_size_q - 1) // block_size_q
+    offsets = torch.cumsum(blocks, 0) - blocks
+    tokens = torch.arange(total_q, device=topk_idx.device)
+    req = torch.searchsorted(cu_seqlens[1:].contiguous(), tokens, right=True)
+    rows = offsets[req] + (tokens - cu_seqlens[req]) // block_size_q
+    return topk_idx[:, rows.long(), :].permute(1, 0, 2).contiguous().to(torch.int32)
+
+
 def msa_sparse_prefill_main(
     q: torch.Tensor,  # [total_q, num_q_heads, head_dim]
     k_cache: torch.Tensor,  # [max_slots, num_kv_heads, head_dim] (slot-major NHD)
     v_cache: torch.Tensor,  # [max_slots, num_kv_heads, head_dim]
-    topk_idx: torch.Tensor,  # [num_kv_heads, total_q, topk] (0-based, -1 pad) -- step1/2 output
+    topk_idx: torch.Tensor,  # [num_kv_heads, total_q_blocks, topk], -1 pad
     req_to_token: torch.Tensor,  # [max_reqs, max_kv_len]
     slot_ids: torch.Tensor,  # [batch]
     cu_seqlens: torch.Tensor,  # [batch+1] cumulative Q lengths
     seq_lens: torch.Tensor,  # [batch] total K length (prefix + chunk)
     prefix_lens: torch.Tensor,  # [batch]
-    block_size_k: int,  # == page_size == 128 for M3
+    block_size_k: int,  # sparse block size == physical page size
     sm_scale: Optional[float] = None,
     q_scale: Optional[float] = None,
     k_scale: Optional[float] = None,
     v_scale: Optional[float] = None,
+    block_size_q: int = 1,
 ) -> torch.Tensor:
-    """Drop-in for flash_prefill_with_gqa_share_sparse using MSA fmha_sm100.
+    """Drop-in for flash_prefill_with_gqa_share_sparse using FMHA MSA.
 
     Returns o [total_q, num_q_heads, head_dim] (bf16 for fp8 inputs).
 
@@ -143,7 +186,7 @@ def msa_sparse_prefill_main(
     q_scale*k_scale is folded into sm_scale (exact for softmax) and v_scale is
     applied on the output; the short-q cutlass path gets the same folded values.
     """
-    fmha_sm100, _ = _load_fmha_sm100()
+    fmha_msa, _ = _load_fmha_msa()
     _check_msa_dtypes(q, k_cache, v_cache)
     is_fp8 = q.dtype == torch.float8_e4m3fn
     v_scale = unit_scale(v_scale)
@@ -167,10 +210,11 @@ def msa_sparse_prefill_main(
     qo_segment_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int32)
     kv_indices = _build_page_table(req_to_token, slot_ids, seq_lens, P)
 
-    # topk_idx [Hkv, total_q, topk] -> kv_block_indexes [total_q, Hkv, topk].
-    kv_block_indexes = topk_idx.permute(1, 0, 2).contiguous().to(torch.int32)
+    kv_block_indexes = _expand_prefill_topk(
+        topk_idx, cu_seqlens, q.shape[0], block_size_q
+    )
 
-    plan = _run_fmha_sm100_plan(
+    plan = _run_fmha_msa_plan(
         qo_segment_lens,
         seq_lens.to(torch.int32),
         num_q_heads,
@@ -179,9 +223,10 @@ def msa_sparse_prefill_main(
         kv_block_num=topk,
         causal=True,
         qo_offset=prefix_lens.to(torch.int32),
+        split_prefill_decode=False,
         use_fp8_kvcache=is_fp8,
     )
-    o, _ = fmha_sm100(
+    o, _ = fmha_msa(
         q,
         k_paged,
         v_paged,
@@ -225,7 +270,7 @@ def build_msa_decode_meta(
     B = slot_ids.shape[0]
     kv_indices = _build_page_table(req_to_token, slot_ids, seq_lens, P)
     seq_lens_i32 = seq_lens.to(torch.int32)
-    plan = _run_fmha_sm100_plan(
+    plan = _run_fmha_msa_plan(
         torch.ones(B, dtype=torch.int32),
         seq_lens_i32,
         num_q_heads,
@@ -305,7 +350,7 @@ def build_msa_decode_cg_plan(
     ref_len = topk * P  # length at which all topk blocks exist -> full worklist
     qo = torch.ones(batch_size, dtype=torch.int32)
     kv = torch.full((batch_size,), ref_len, dtype=torch.int32)
-    plan = _run_fmha_sm100_plan(
+    plan = _run_fmha_msa_plan(
         qo,
         kv,
         num_q_heads,
@@ -389,7 +434,7 @@ def msa_sparse_decode_main(
     req_to_token: torch.Tensor,  # [max_reqs, max_kv_len]
     slot_ids: torch.Tensor,  # [batch]
     seq_lens: torch.Tensor,  # [batch] cached KV length per request
-    block_size_k: int,  # == page_size == 128
+    block_size_k: int,  # sparse block size == physical page size
     sm_scale: Optional[float] = None,
     kv_indices: Optional[
         torch.Tensor
@@ -402,7 +447,7 @@ def msa_sparse_decode_main(
     """Drop-in for flash_decode_with_gqa_share_sparse using MSA fmha_sm100.
 
     Each request is one decode query at absolute position seq_len-1 attending to its
-    cached KV through the topk selected 128-blocks. Returns o [batch, num_q_heads,
+    cached KV through the topk selected blocks. Returns o [batch, num_q_heads,
     head_dim] (bf16 for fp8 inputs).
 
     ``kv_indices`` / ``plan`` are shared across all sparse layers of a forward; the serving
@@ -414,7 +459,7 @@ def msa_sparse_decode_main(
     q_scale*k_scale into the softmax scale and applies v_scale on the output
     in-kernel.
     """
-    fmha_sm100, _ = _load_fmha_sm100()
+    fmha_msa, _ = _load_fmha_msa()
     _check_msa_dtypes(q, k_cache, v_cache)
 
     max_slots, num_kv_heads, head_dim = k_cache.shape
@@ -443,16 +488,25 @@ def msa_sparse_decode_main(
         )
     kv_block_indexes = topk_idx.permute(1, 0, 2).contiguous().to(torch.int32)
 
-    o, _ = fmha_sm100(
+    scales = dict(
+        q_scale=unit_scale(q_scale),
+        k_scale=unit_scale(k_scale),
+        v_scale=unit_scale(v_scale),
+    )
+    native_scales = all(_accepts_keyword(fmha_msa, name) for name in scales)
+    if not native_scales:
+        # BF16 compatibility packages may not expose native dequant scales.
+        sm_scale *= scales["q_scale"] * scales["k_scale"]
+    o, _ = fmha_msa(
         q,
         k_paged,
         v_paged,
         plan,
         sm_scale=sm_scale,
-        q_scale=unit_scale(q_scale),
-        k_scale=unit_scale(k_scale),
-        v_scale=unit_scale(v_scale),
         kv_indices=kv_indices,
         kv_block_indexes=kv_block_indexes,
+        **(scales if native_scales else {}),
     )
+    if not native_scales and scales["v_scale"] != 1.0:
+        o = o * scales["v_scale"]
     return o

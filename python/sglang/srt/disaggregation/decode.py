@@ -519,7 +519,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 "[DSV4_SWA_BUDGET_FIX] enabled: window=%s page=%s "
                 "draft=%s eviction_interval=%s decode_alloc=%s "
                 "live_cap=%s pool=%s; full-KV budget unchanged",
-                window, page, draft, interval, decode_alloc,
+                window,
+                page,
+                draft,
+                interval,
+                decode_alloc,
                 self._dsv4_swa_live_cap,
                 self.token_to_kv_pool_allocator.size_swa,
             )
@@ -1009,6 +1013,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.tree_cache,
                 get_disagg().disaggregation_decode_retraction_backup,
             )
+            req.discard_retraction_backup()
         self.retracted_queue.clear()
         if hasattr(self.kv_manager, "deregister_buffer_to_engine"):
             self.kv_manager.deregister_buffer_to_engine()
@@ -1059,18 +1064,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 ):
                     break
 
-            resumed_reqs.append(req)
-            indices_to_remove.add(i)
-            req.is_retracted = False
             self._pre_alloc(req)
             full_allocatable_tokens = self._allocatable_token_budgets(
                 count_retracted=False,
-                extra_reserved_reqs=len(resumed_reqs),
+                extra_reserved_reqs=len(resumed_reqs) + 1,
             )
             if swa_allocatable_tokens is not None:
                 swa_allocatable_tokens = self._swa_tail_allocatable_token_budget(
                     count_retracted=False,
-                    extra_reserved_reqs=len(resumed_reqs),
+                    extra_reserved_reqs=len(resumed_reqs) + 1,
                 )
 
             restore_kv_cache(
@@ -1079,6 +1081,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.req_to_token_pool,
                 self.token_to_kv_pool_allocator,
                 get_disagg().disaggregation_decode_retraction_backup,
+            )
+            req.is_retracted = False
+            resumed_reqs.append(req)
+            indices_to_remove.add(i)
+            logger.info(
+                "PD retraction restored: rid=%s, tokens=%s, draft_checkpoint=%s",
+                req.rid,
+                req.seqlen - 1,
+                hasattr(req, "retracted_draft_input"),
             )
 
         self.retracted_queue = [
@@ -2044,9 +2055,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         allocatable_tokens -= hicache_reserved_tokens
         return allocatable_tokens
 
-    def _dsv4_swa_peak_budget(
-        self, n_active, extra_reserved_reqs, count_retracted
-    ):
+    def _dsv4_swa_peak_budget(self, n_active, extra_reserved_reqs, count_retracted):
         """Reserve a full live envelope for every admitted/in-flight request.
 
         For this opt-in chunk-cache path, all unavailable target-SWA slots

@@ -229,6 +229,7 @@ def minimax_sparse_prefill(
                 seq_lens=seq_lens,
                 prefix_lens=prefix_lens,
                 block_size_k=block_size_k,
+                block_size_q=block_size_q,
                 sm_scale=sm_scale,
                 q_scale=q_scale,
                 k_scale=k_scale,

@@ -322,8 +322,9 @@ class EagerRunner(BaseRunner):
             flashmla_prefill = (
                 args.prefill_attention_backend or args.attention_backend
             ) == "flashmla"
-            int8_sharded_mla = (
-                model_runner.kv_cache_dtype == torch.int8
+            quantized_sharded_mla = (
+                model_runner.kv_cache_dtype
+                in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2)
                 and model_runner.model_config.hf_config.architectures[0]
                 == "KimiK3ForConditionalGeneration"
                 and (
@@ -336,7 +337,8 @@ class EagerRunner(BaseRunner):
             )
             if (
                 model_runner.attn_dcp_size > 1
-                and not int8_sharded_mla
+                and not quantized_sharded_mla
+                and forward_batch.extend_prefix_lens is not None
                 and hasattr(model_runner.model, "prepare_context_parallel_metadata_for_dcp")
             ):
                 # prepare kv cache buffer for dcp to gather kv cache
@@ -440,11 +442,11 @@ class EagerRunner(BaseRunner):
 
         with cp_shard_model_inputs(
             input_embeds,
-            forward_batch.positions,
+            positions,
             forward_batch,
             forward_batch.input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
-            model_kwargs = {"input_embeds": sharded_input_embeds}
+            model_kwargs["input_embeds"] = sharded_input_embeds
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
                 model_kwargs["pp_proxy_tensors"] = pp_proxy_tensors
             hidden_states = model.model(

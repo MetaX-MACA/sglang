@@ -53,6 +53,8 @@ def dsa_cp_gather_hidden_states(hidden_states: torch.Tensor):
     attn_dp_size = get_parallel().attn_dp_size
     attn_tp_size = get_parallel().attn_tp_size
     assert attn_dp_size == 1 and attn_tp_size == 1
+    if isinstance(hidden_states, tuple):
+        hidden_states = hidden_states[1]
     hidden_states, local_hidden_states = (
         get_local_dp_buffer(get_parallel().attn_cp_group),
         hidden_states,
