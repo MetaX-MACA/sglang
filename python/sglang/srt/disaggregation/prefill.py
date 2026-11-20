@@ -52,6 +52,7 @@ from sglang.srt.disaggregation.utils import (
     TransferBackend,
     build_kv_layer_ids,
     build_staging_slot_metadata,
+    collective_min_max_int,
     get_dsa_tail_state_indices,
     get_kv_class,
     get_kv_transfer_buf_infos,
@@ -59,6 +60,7 @@ from sglang.srt.disaggregation.utils import (
     is_aborted,
     is_mla_backend,
     is_unadmitted_reject,
+    log_divergence_if_any,
     poll_and_all_reduce_attn_cp_tp_group,
     poll_and_all_reduce_pp,
     prepare_abort,
@@ -471,11 +473,12 @@ class PrefillBootstrapQueue:
         failed_reqs = []
         indices_to_remove = set()
 
-        if len(self.queue) == 0:
-            if return_failed_reqs is False:
-                return []
-            else:
-                return [], []
+        # COLLECTIVE SAFETY: do NOT early-return on an empty queue. The poll
+        # states are all-reduced across the TP/CP groups, so skipping the
+        # collective here makes the number of collectives differ between
+        # ranks; every later collective is then off by one and the group
+        # hangs forever. _all_reduce_polls pads to a fixed capacity, so
+        # polling an empty list is safe and cheap.
 
         if self.pp_size > 1:
             polls = poll_and_all_reduce_pp(
@@ -501,6 +504,21 @@ class PrefillBootstrapQueue:
                 self.scheduler.attn_tp_cpu_group,
             )
 
+        # COLLECTIVE SAFETY: metadata-buffer allocation is rank-local. If one
+        # rank runs out it keeps the request in its queue while its peers pop
+        # it, the waiting queues drift apart and the next forward collective
+        # pairs different ranks. Cap the number of *new* allocations per tick by
+        # the MIN free count across the group so every rank admits the same
+        # number of requests.
+        budget = collective_min_max_int(
+            min(
+                self.req_to_metadata_buffer_idx_allocator.available_size(),
+                255,
+            ),
+            self.scheduler.attn_cp_cpu_group,
+        )[0]
+        admitted_new = 0
+
         for i, (req, poll) in enumerate(zip(self.queue, polls)):
             if poll is None:
                 continue
@@ -519,8 +537,12 @@ class PrefillBootstrapQueue:
                         and req.swa_branching_seqlen > req.kv.cache_protected_len
                     )
                 ):
-                    if not self.ensure_metadata_buffer(req):
-                        continue  # no more metadata buffer
+                    if req.metadata_buffer_index < 0:
+                        if admitted_new >= budget:
+                            continue
+                        if not self.ensure_metadata_buffer(req):
+                            continue  # no more metadata buffer
+                        admitted_new += 1
                     req.prefill_attempt_count += 1
                     bootstrapped_reqs.append(req)
                     indices_to_remove.add(i)
@@ -530,8 +552,12 @@ class PrefillBootstrapQueue:
                     )
             elif poll == KVPoll.WaitingForInput:
                 if should_force_retry(req):  # skip checking for testing
-                    if not self.ensure_metadata_buffer(req):
-                        continue  # no more metadata buffer
+                    if req.metadata_buffer_index < 0:
+                        if admitted_new >= budget:
+                            continue
+                        if not self.ensure_metadata_buffer(req):
+                            continue  # no more metadata buffer
+                        admitted_new += 1
                     req.prefill_attempt_count += 1
                 elif not self.finalize_bootstrap(req):
                     continue
@@ -608,9 +634,13 @@ class SchedulerDisaggregationPrefillMixin:
         finalizes optimistic requests whose bootstrap completed so they skip
         the post-forward bootstrap check.
         """
-        candidates = [req for req in self.waiting_queue if not is_aborted(req)]
-        if not candidates:
-            return
+        # COLLECTIVE SAFETY: the poll list MUST be positionally stable across
+        # ranks. Do NOT filter by rank-local state (is_aborted) before the
+        # collective -- an abort that lands one tick earlier on one rank shifts
+        # every following position, so the MIN-reduce pairs different requests
+        # on different ranks, the waiting queues drift apart, and the next
+        # forward collective blocks forever (gloo has no timeout).
+        candidates = list(self.waiting_queue)
         polls = poll_and_all_reduce_attn_cp_tp_group(
             [req.disagg_kv_sender for req in candidates],
             self.attn_cp_cpu_group,
@@ -618,6 +648,10 @@ class SchedulerDisaggregationPrefillMixin:
         )
         failed = set()
         for req, poll in zip(candidates, polls):
+            if is_aborted(req):
+                # Rank-local aborts are handled by the abort path; skipping the
+                # state machine here must never change queue membership.
+                continue
             if poll == KVPoll.Failed:
                 self.handle_bootstrap_failure(req)
                 failed.add(req)
@@ -634,6 +668,9 @@ class SchedulerDisaggregationPrefillMixin:
             self.waiting_queue = [
                 req for req in self.waiting_queue if req not in failed
             ]
+        log_divergence_if_any(
+            "prefill.waiting_queue", len(self.waiting_queue), self.attn_cp_cpu_group
+        )
 
     def has_bootstrapped_waiting_req(self: Scheduler) -> bool:
         return any(
@@ -694,6 +731,11 @@ class SchedulerDisaggregationPrefillMixin:
                 batch, chunked_req=self.chunked_req
             )
             self.cur_batch_for_debug = batch
+            # Every rank must agree on "a batch is ready" before entering the
+            # forward, otherwise the forward collectives pair different ranks.
+            log_divergence_if_any(
+                "prefill.batch_ready", int(bool(batch)), self.attn_cp_cpu_group
+            )
 
             # Launch the current batch
             if batch:
@@ -737,6 +779,11 @@ class SchedulerDisaggregationPrefillMixin:
                 batch, chunked_req=self.chunked_req
             )
             self.cur_batch_for_debug = batch
+            # Every rank must agree on "a batch is ready" before entering the
+            # forward, otherwise the forward collectives pair different ranks.
+            log_divergence_if_any(
+                "prefill.batch_ready", int(bool(batch)), self.attn_cp_cpu_group
+            )
 
             # Launch the current batch
             if batch:
@@ -1015,9 +1062,7 @@ class SchedulerDisaggregationPrefillMixin:
         Poll the requests in the middle of transfer. If done, return the request.
         rids_to_check: For PP, on rank > 0, check the rids from the previous rank has consensus with the current rank.
         """
-        if len(self.disagg_prefill_inflight_queue) == 0:
-            return []
-
+        # COLLECTIVE SAFETY: always poll, even when nothing is in flight.
         done_reqs = []
 
         polls = poll_and_all_reduce_attn_cp_tp_group(
@@ -1233,17 +1278,25 @@ class SchedulerDisaggregationPrefillMixin:
                 f"Unexpected poll state {poll} for req {req.rid} in handle_pending_bootstrap"
             )
 
-    def check_bootstrap(self: Scheduler, req: Req) -> bool:
+    def check_bootstrap(
+        self: Scheduler, req: Req, poll: Optional[KVPoll] = None
+    ) -> bool:
         """Check bootstrap status for an optimistic prefilled request.
-        Returns True if bootstrap is finished."""
+        Returns True if bootstrap is finished.
+
+        ``poll`` is the already all-reduced value from the caller's
+        unconditional collective; when None we do a standalone (single-request)
+        poll, which is only correct for callers that run on every rank.
+        """
         if not req.pending_bootstrap:
             return True
-        polls = poll_and_all_reduce_attn_cp_tp_group(
-            [req.disagg_kv_sender],
-            self.attn_cp_cpu_group,
-            self.attn_tp_cpu_group,
-        )
-        return self.handle_pending_bootstrap(req, polls[0])
+        if poll is None:
+            poll = poll_and_all_reduce_attn_cp_tp_group(
+                [req.disagg_kv_sender],
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+            )[0]
+        return self.handle_pending_bootstrap(req, poll)
 
     def process_prefill_chunk(
         self: Scheduler,
@@ -1251,11 +1304,23 @@ class SchedulerDisaggregationPrefillMixin:
         running_batch: ScheduleBatch,
     ) -> None:
         chunked_req_to_exclude = set()
-        if (req := self.chunked_req) is not None:
+        # COLLECTIVE SAFETY: self.chunked_req is per-rank local state, so the
+        # poll below must run on every rank regardless of it being set.
+        req = self.chunked_req
+        boot_polls = poll_and_all_reduce_attn_cp_tp_group(
+            [req.disagg_kv_sender]
+            if (req is not None and req.pending_bootstrap)
+            else [],
+            self.attn_cp_cpu_group,
+            self.attn_tp_cpu_group,
+        )
+        if req is not None:
             chunked_req_to_exclude.add(req)
             self.cache_unfinished_disagg_prefill(req, chunked=True)
 
-            if not self.check_bootstrap(req):
+            if not self.check_bootstrap(
+                req, boot_polls[0] if boot_polls else KVPoll.Success
+            ):
                 if is_aborted(req):
                     # bootstrap failed
                     self.chunked_req = None

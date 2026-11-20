@@ -1106,9 +1106,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         pp_good_rids: Optional[List[str]] = None,
         pp_bad_rids: Optional[List[str]] = None,
     ) -> None:
-        if not self.queue:
-            return
-
+        # COLLECTIVE SAFETY: do NOT early-return on an empty queue. This
+        # function performs an all_reduce over the TP group; skipping it when
+        # the local queue happens to be empty makes the number of collectives
+        # differ between ranks, and every later collective is then off by one
+        # -> permanent hang. _all_reduce_polls pads to a fixed capacity, so an
+        # empty queue is safe.
         # Receiver polling observes asynchronous failures while KV allocation
         # is blocked.
         if self.pp_size > 1:
@@ -2753,9 +2756,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
 
     def pop_transferred(self, rids_to_check: Optional[List[str]] = None) -> List[Req]:
-        if not self.queue:
-            return []
-
+        # COLLECTIVE SAFETY: no early return on an empty queue. _poll_with_*
+        # performs an all_reduce over the TP group; skipping it on a rank whose
+        # local queue happens to be empty desynchronizes the collective stream
+        # and hangs the group. _all_reduce_polls pads to a fixed capacity, so an
+        # empty queue is safe and cheap.
         if self.scheduler.enable_decode_hicache:
             self._process_hicache_local_restores(
                 [
