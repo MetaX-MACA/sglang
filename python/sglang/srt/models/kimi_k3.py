@@ -1349,8 +1349,6 @@ class KimiK3MoE(nn.Module):
         topk_output = self.topk(
             hidden_states, router_logits, num_token_non_padded=valid_token_count
         )
-        if valid_token_count is not None:
-            topk_output.topk_weights.masked_fill_(topk_output.topk_ids == -1, 0.0)
         return topk_output
 
     def _ep_front_overlap(
