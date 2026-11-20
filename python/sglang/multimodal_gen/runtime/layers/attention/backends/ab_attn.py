@@ -3,10 +3,14 @@ AB-Attention (anchor-based attention, arXiv 2610.39663) backend — MCUTLASS fwd
 
 Wires AB-Attention's IBCS block scoring + SIP importance sampling into SGLang's
 pluggable attention framework, following the paper's video schedule
-(ab_attention/video.py in the AB-Attention repo):
+(ab_attention/video.py in the AB-Attention repo; the paper's always-
+dense layer 0 is dropped — dense attention happens only in the window):
 
-* Steps ``1..dense_steps`` (default 10) and layer 0 run dense
-  (``flash_attn_func``; this MetaX build has no CUDNN SDPA kernel).
+* Steps ``1..dense_steps`` (default 10) run dense (``flash_attn_func``;
+  this MetaX build has no CUDNN SDPA kernel). ``dense_layers >= 0``
+  narrows the dense-step window to the first ``dense_layers`` DiT
+  layers; the window's other layers run sparse. Outside the window
+  every layer (layer 0 included) runs sparse.
 * Other layers build a fresh sampling plan on steps ``dense_steps+1,
   dense_steps+1+interval, ...`` (default every 4) and REUSE it between
   refreshes, exactly like the reference ``VideoAttention.attend``. Plans are
@@ -139,6 +143,10 @@ class AbAttentionMetadata(AttentionMetadata):
     frame_w: int
     # 1-based steps that stay dense (paper: 10).
     dense_steps: int = 10
+    # Leading DiT layers that stay dense inside the dense-step window;
+    # -1 = every layer. Outside the window every layer (layer 0
+    # included) runs sparse regardless of this value.
+    dense_layers: int = -1
     # Plan refresh cadence in steps between refreshes (paper: 4).
     refresh_interval: int = 4
     # Sampled KV4 pages per 128-query block (paper default 64 -> 8192 keys).
@@ -167,6 +175,7 @@ class AbAttentionMetadataBuilder(AttentionMetadataBuilder):
         raw_latent_shape: tuple[int, ...],
         patch_size: tuple[int, int, int],
         dense_steps: int = 10,
+        dense_layers: int = -1,
         refresh_interval: int = 4,
         sample_pages: int = 64,
         plan_epoch: int = 0,
@@ -193,6 +202,7 @@ class AbAttentionMetadataBuilder(AttentionMetadataBuilder):
             frame_h=h // ph,
             frame_w=w // pw,
             dense_steps=int(dense_steps),
+            dense_layers=int(dense_layers),
             refresh_interval=int(refresh_interval),
             sample_pages=int(sample_pages),
             plan_epoch=int(plan_epoch),
@@ -360,13 +370,16 @@ class AbAttentionImpl(AttentionImpl):
             value = value[:, :, :real_len, :].contiguous()
             seq_len = real_len
 
-        # Paper schedule: steps 1..dense_steps and layer 0 stay dense.
+        # Dense attention only inside the dense-step window (steps
+        # 1..dense_steps): every layer when dense_layers < 0, else only
+        # the first `dense_layers` DiT layers. Outside the window all
+        # layers (layer 0 included) run sparse.
         step = attn_metadata.step_index + 1
-        sparse = (
-            not _FORCE_DENSE
-            and step > attn_metadata.dense_steps
-            and self.layer_idx > 0
+        dense = step <= attn_metadata.dense_steps and (
+            attn_metadata.dense_layers < 0
+            or self.layer_idx < attn_metadata.dense_layers
         )
+        sparse = not _FORCE_DENSE and not dense
 
         if sparse:
             res = self._sparse_forward(query, key, value, attn_metadata, step)
