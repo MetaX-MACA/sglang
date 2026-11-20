@@ -2466,6 +2466,7 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                 raw_latent_shape=batch.raw_latent_shape,
                 patch_size=patch_size,
                 dense_steps=ab_cfg.get("ab_dense_steps", 10),
+                dense_layers=ab_cfg.get("ab_dense_layers", -1),
                 refresh_interval=ab_cfg.get("ab_refresh_interval", 4),
                 sample_pages=ab_cfg.get("ab_sample_pages", 64),
                 plan_epoch=self._next_ab_plan_epoch(i),
