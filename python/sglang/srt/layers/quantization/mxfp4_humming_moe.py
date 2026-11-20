@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch.nn import Module, Parameter
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.utils import log_info_on_rank0
 
@@ -58,11 +59,11 @@ class Mxfp4HummingMoEMethod:
             prepare_humming_moe_layer,
         )
 
-        # FP8 base normalization (ROCm-specific handling etc.)
-        self._fp8.process_weights_after_loading(layer)
-
-        if getattr(layer, "_mega_moe_weights_built", False):
-            return
+        # MACA repacks the checkpoint's original FP4 weights and E8M0 scales.
+        if not envs.SGLANG_HUMMING_MACA_EXPERIMENTAL.get():
+            self._fp8.process_weights_after_loading(layer)
+            if getattr(layer, "_mega_moe_weights_built", False):
+                return
 
         log_info_on_rank0(
             logger,

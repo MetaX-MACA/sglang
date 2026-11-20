@@ -1129,6 +1129,8 @@ class Envs:
     # ===================================================================
     SGLANG_HUMMING_ONLINE_QUANT_CONFIG = EnvJSON(None)
     SGLANG_HUMMING_INPUT_QUANT_CONFIG = EnvJSON(None)
+    # Enable the C600U W4A8 indexed MoE backend.
+    SGLANG_HUMMING_MACA_EXPERIMENTAL = EnvBool(False)
     SGLANG_HUMMING_USE_F16_ACCUM = EnvBool(False)
     SGLANG_HUMMING_MOE_GEMM_TYPE = EnvStr("")
 

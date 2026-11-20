@@ -81,6 +81,10 @@ def make_humming_deepep_input_schema(
 
 
 def prepare_humming_moe_layer(layer: FusedMoE, quant_config: dict):
+    if envs.SGLANG_HUMMING_MACA_EXPERIMENTAL.get():
+        from sglang.srt.layers.quantization.humming.maca import install_maca_compiler
+
+        install_maca_compiler()
     weight_schema = BaseWeightSchema.from_config(quant_config)
     input_quant_config = envs.SGLANG_HUMMING_INPUT_QUANT_CONFIG.get() or {}
     if humming_is_layer_skipped(input_quant_config, layer.layer_name):
@@ -131,6 +135,14 @@ def prepare_humming_moe_layer(layer: FusedMoE, quant_config: dict):
         sub_input_schema = input_schema
         if use_deepep_fp8_dispatch:
             sub_input_schema = make_humming_deepep_input_schema(sublayer_name, shape_k)
+        if envs.SGLANG_HUMMING_MACA_EXPERIMENTAL.get():
+            from humming import dtypes
+
+            if sub_input_schema.a_dtype != dtypes.float8e4m3:
+                raise ValueError(
+                    'MACA Humming requires explicit W4A8 input configuration: '
+                    'SGLANG_HUMMING_INPUT_QUANT_CONFIG={"dtype":"float8e4m3"}'
+                )
         layer.input_schemas[sublayer_name] = sub_input_schema
 
         for name, _ in list(layer.named_parameters()):
@@ -148,7 +160,7 @@ def prepare_humming_moe_layer(layer: FusedMoE, quant_config: dict):
             layer=layer,
             shape_n=shape_n,
             shape_k=shape_k,
-            pad_n_to_multiple=256,
+            pad_n_to_multiple=64 if envs.SGLANG_HUMMING_MACA_EXPERIMENTAL.get() else 256,
             pad_k_to_multiple=128,
             input_schema=sub_input_schema,
             weight_schema=weight_schema_new,
