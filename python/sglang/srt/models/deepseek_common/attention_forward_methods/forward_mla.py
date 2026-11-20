@@ -145,7 +145,6 @@ class DeepseekMLAForwardMixin:
         return (
             mode.is_decode()
             or mode.is_target_verify()
-            or (self.use_dsa and mode.is_extend())
             or (
                 self.current_attention_backend == "flashmla"
                 and self.kv_cache_dtype == "int8"
