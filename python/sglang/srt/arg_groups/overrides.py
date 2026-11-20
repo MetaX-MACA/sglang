@@ -72,6 +72,7 @@ from sglang.srt.utils.common import (
     get_quantization_config,
     is_fi_a2a_supported,
     is_gfx95_supported,
+    mxfp8_block_convert_required,
     xpu_has_xmx_support,
 )
 
@@ -1663,7 +1664,13 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
     # 128-alignment round-up off flashinfer_trtllm, so the experts would silently
     # load with gate and up exchanged. Leave the backend at "auto" and let
     # create_moe_runner resolve it to ASCEND.
-    if view.quantization == "mxfp8" and not get_platform().is_npu:
+    # Converted MXFP8 uses the regular FP8 runner resolution. Keep quantization
+    # unchanged so the loader still interprets the source checkpoint as MXFP8.
+    if (
+        view.quantization == "mxfp8"
+        and not get_platform().is_npu
+        and not mxfp8_block_convert_required()
+    ):
         from sglang.srt.server_args import MXFP8_MOE_RUNNER_BACKEND_CHOICES
 
         is_gfx95_mxfp8 = get_platform().is_hip and is_gfx95_supported()

@@ -139,9 +139,8 @@ if _is_hip:
 # gfx950 (MI35x): it routes the fp8 GEMMs / fused MoE through the mature aiter
 # block-scale kernels instead of the native MX dot_scaled path (measured +20%
 # throughput at equal accuracy on MiniMax-M3, GSM8K 0.9719 vs 0.9689).
-_mxfp8_to_block_fp8_required = mxfp8_block_convert_required() or get_bool_env_var(
-    "SGLANG_FORCE_MXFP8_BLOCK_CONVERT"
-)
+# MACA can opt into the same conversion to use its block-FP8 kernels.
+_mxfp8_to_block_fp8_required = mxfp8_block_convert_required()
 _use_hip_int4 = get_bool_env_var("SGLANG_INT4_WEIGHT") and _is_hip
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_shuffle_moe_mxfp4 = is_gfx95_supported()
@@ -330,6 +329,9 @@ class Fp8Config(QuantizationConfig):
         if self.use_mxfp8 and _is_hip and _is_gfx95_supported:
             return 95
         if self.use_mxfp8 and _mxfp8_to_block_fp8_required:
+            # MACA runs converted weights through regular block-FP8 kernels.
+            if is_maca():
+                return 80
             return 94
 
         return 100 if self.use_mxfp8 else 80
@@ -1209,7 +1211,7 @@ class Fp8LinearMethod(LinearMethodBase):
 
         if self.use_marlin:
             if self.block_quant:
-                layer.weight_block_size = self.quant_config.weight_block_size
+                layer.weight_block_size = self.weight_block_size
             prepare_fp8_layer_for_marlin(layer, not self.block_quant)
             # Activations not quantized for marlin.
             del layer.input_scale
@@ -2222,7 +2224,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 return
 
             if not self.is_fp4_expert:
-                weight_block_size = self.quant_config.weight_block_size
+                weight_block_size = self.weight_block_size
                 for weight, weight_scale in (
                     (layer.w13_weight, layer.w13_weight_scale_inv),
                     (layer.w2_weight, layer.w2_weight_scale_inv),
@@ -2788,7 +2790,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 global_num_experts=int(layer.num_experts),
                 w13_weight_scale_inv=layer.hpc_ops_w13_weight_scale,
                 w2_weight_scale_inv=layer.hpc_ops_w2_weight_scale,
-                block_shape=self.quant_config.weight_block_size,
+                block_shape=self.weight_block_size,
             )
         else:
             return HpcOpsMoeQuantInfo(
@@ -3058,7 +3060,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 layer.w2_weight_scale_inv,  # w2_scale
                 None,  # w1_zp
                 None,  # w2_zp
-                self.quant_config.weight_block_size,  # block_size
+                self.weight_block_size,  # block_size
                 None,  # w1 bias
                 None,  # w3 bias
                 None,  # alpha
@@ -3185,7 +3187,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             w2_weight = layer.w2_weight
 
             if self.block_quant:
-                block_shape = self.quant_config.weight_block_size
+                # The checkpoint stays MXFP8 [1, 32] even when this layer's
+                # weights were converted to block-FP8 [128, 128] at load.
+                block_shape = self.weight_block_size
                 w13_scale = layer.w13_weight_scale_inv
                 w2_scale = layer.w2_weight_scale_inv
             else:

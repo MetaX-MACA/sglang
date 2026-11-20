@@ -54,6 +54,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_fp8_fnuz,
     _is_hip,
+    _is_maca,
     _is_musa,
     _is_npu,
     _is_xpu,
@@ -85,6 +86,21 @@ def _get_indexer_weight_block_size(
     if quant_config is not None and quant_config.weight_block_size is not None:
         return quant_config.weight_block_size
     return [128, 128]
+
+
+def _resolve_layer_weight_block_size(
+    layer: nn.Module,
+    quant_config: Optional[QuantizationConfig],
+) -> Optional[List[int]]:
+    """Return the resolved layer's block size, with legacy config fallback."""
+    quant_method = getattr(layer, "quant_method", None)
+    if quant_method is not None and hasattr(quant_method, "weight_block_size"):
+        return quant_method.weight_block_size
+
+    selected_quant_config = getattr(quant_config, "linear_fp8_config", None)
+    if selected_quant_config is None:
+        selected_quant_config = quant_config
+    return getattr(selected_quant_config, "weight_block_size", None)
 
 
 def _load_fused_indexer_wk(
@@ -621,16 +637,9 @@ class DeepseekV2WeightLoaderMixin:
                 torch.float8_e4m3fn,
                 torch.float8_e4m3fnuz,
             ):
-                # For mixed quantization (experts int4, linear fp8), use linear_fp8_config
-                selected_quant_config = getattr(
-                    self.quant_config, "linear_fp8_config", None
-                )
-                if selected_quant_config is None:
-                    selected_quant_config = self.quant_config
-                weight_block_size = (
-                    selected_quant_config.weight_block_size
-                    if selected_quant_config is not None
-                    else None
+                weight_block_size = _resolve_layer_weight_block_size(
+                    self_attn.kv_b_proj,
+                    self.quant_config,
                 )
                 if weight_block_size is not None:
                     assert hasattr(self_attn.kv_b_proj, "weight_scale_inv") or hasattr(
@@ -641,9 +650,8 @@ class DeepseekV2WeightLoaderMixin:
                         if hasattr(self_attn.kv_b_proj, "weight_scale")
                         else self_attn.kv_b_proj.weight_scale_inv
                     )
-                    is_ue8m0_uint8 = (
-                        weight_scale.format_ue8m0 and weight_scale.dtype == torch.uint8
-                    )
+                    format_ue8m0 = getattr(weight_scale, "format_ue8m0", False)
+                    is_ue8m0_uint8 = format_ue8m0 and weight_scale.dtype == torch.uint8
                     if _is_fp8_fnuz and not is_ue8m0_uint8:
                         weight, weight_scale, _ = normalize_e4m3fn_to_e4m3fnuz(
                             weight=w,
@@ -660,19 +668,25 @@ class DeepseekV2WeightLoaderMixin:
                         )
                     elif (
                         should_deepgemm_weight_requant_ue8m0(
-                            weight_block_size=(
-                                self.quant_config.weight_block_size
-                                if self.quant_config is not None
-                                else None
-                            )
+                            weight_block_size=weight_block_size
                         )
-                        and weight_scale.format_ue8m0
+                        and format_ue8m0
                     ):
                         weight_scale = inverse_transform_scale_ue8m0(
                             weight_scale, mn=weight.shape[-2]
                         )
 
                     if (
+                        _is_maca
+                        and is_ue8m0_uint8
+                        and tuple(weight_block_size) == (1, 32)
+                    ):
+                        # MACA runs absorbed MLA with BF16 BMM. Dequantize
+                        # MXFP8 in bulk and avoid the CUDA-only FP8 BMM path.
+                        w = block_quant_dequant(
+                            weight, weight_scale, weight_block_size, torch.bfloat16
+                        )
+                    elif (
                         (_is_cuda or _is_musa or _is_xpu)
                         and weight_block_size[0] == 128
                         and weight_block_size[1] == 128
