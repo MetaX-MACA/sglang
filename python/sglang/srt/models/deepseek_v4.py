@@ -4768,6 +4768,10 @@ class DeepseekV4ForCausalLM(nn.Module):
                 or not (
                     get_moe_a2a_backend().is_none()
                     or (_is_cuda and get_moe_a2a_backend().is_megamoe())
+                    # MACA's DeepEP dispatcher follows the standard EP routing
+                    # path used by V4.1 vision; the CUDA-only MegaMoE restriction
+                    # does not apply to this backend.
+                    or (is_maca() and get_moe_a2a_backend().is_deepep())
                 )
             ):
                 raise ValueError(
