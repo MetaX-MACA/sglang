@@ -439,6 +439,12 @@ class DSV4AttnMetadata:
     c2_sparse_raw_indices: Optional[torch.Tensor] = field(init=False, default=None)
     c1_plan: Optional[torch.Tensor] = None
     c2_plan: Optional[torch.Tensor] = None
+    _c2_decode_aux: Optional[Tuple[torch.Tensor, torch.Tensor]] = field(
+        init=False, default=None, repr=False
+    )
+    _c2_decode_freqs: dict[tuple[int, int, int], torch.Tensor] = field(
+        init=False, default_factory=dict, repr=False
+    )
 
     # Combined decode tables. Only the c4 tail and lens vary by layer.
     trtllm_swa_lens: Optional[torch.Tensor] = None
@@ -465,6 +471,33 @@ class DSV4AttnMetadata:
     @property
     def positions(self) -> torch.Tensor:
         return self.positions_casual
+
+    def get_c2_decode_aux(
+        self, pos: torch.Tensor, out_loc: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return ratio-2 group positions and clamped slots for this step."""
+        rows = pos.shape[0]
+        cached = self._c2_decode_aux
+        if cached is None or cached[0].numel() != rows:
+            from sglang.kernels.ops.attention.dsv4.low_ratio_state import (
+                build_c2_decode_aux,
+            )
+
+            cached = build_c2_decode_aux(pos, out_loc)
+            self._c2_decode_aux = cached
+            self._c2_decode_freqs.clear()
+        return cached
+
+    def get_c2_decode_freqs(
+        self, freqs_cis: torch.Tensor, group_pos: torch.Tensor
+    ) -> torch.Tensor:
+        """Gather group frequencies once for layers sharing one RoPE table."""
+        key = (id(freqs_cis), group_pos.data_ptr(), group_pos.numel())
+        freqs = self._c2_decode_freqs.get(key)
+        if freqs is None:
+            freqs = freqs_cis[group_pos]
+            self._c2_decode_freqs[key] = freqs
+        return freqs
 
     @property
     def has_c4(self) -> bool:
@@ -660,6 +693,8 @@ class DSV4AttnMetadata:
                 "trtllm_prefill_swa_lens",
                 "trtllm_prefill_c4_indices",
                 "trtllm_prefill_c128",
+                "_c2_decode_aux",
+                "_c2_decode_freqs",
             ],
         )
 
@@ -708,6 +743,8 @@ class DSV4AttnMetadata:
             "trtllm_prefill_swa_lens",
             "trtllm_prefill_c4_indices",
             "trtllm_prefill_c128",
+            "_c2_decode_aux",
+            "_c2_decode_freqs",
         ]
         # Keep graph-captured tensor objects alive for fields that captured
         # kernels read by address; overwrite only their contents.
@@ -799,17 +836,38 @@ class DSV4AttnMetadata:
             )
             return plan
         
+        fused_low_ratio_plans = None
+        if _is_maca and dsv4_index_cache_kind().is_int8:
+            from sglang.kernels.ops.attention.dsv4.low_ratio_state import (
+                build_low_ratio_plans,
+            )
+
+            fused_low_ratio_plans = build_low_ratio_plans(
+                self.seq_lens_casual, self.raw_out_loc
+            )
+
+        def _get_low_ratio_plan(
+            compress_ratio: int,
+            plan_out_loc: torch.Tensor,
+            plan_seq_lens: torch.Tensor,
+        ) -> torch.Tensor:
+            if fused_low_ratio_plans is not None:
+                return fused_low_ratio_plans[compress_ratio - 1]
+            return _make_low_ratio_plan(
+                compress_ratio, plan_out_loc, plan_seq_lens
+            )
+
         self.swa_page_indices = _pad_last_dim(self.swa_page_indices)
 
         if low_ratio_buffers is not None:
             self.c1_out_loc, self.c1_topk_lengths_clamp1 = low_ratio_buffers[:2]
             self.c2_out_loc, self.c2_topk_lengths_clamp1 = low_ratio_buffers[4:6]
             if dsv4_index_cache_kind().is_int8 and 1 in self.low_ratios:
-                self.c1_plan = _make_low_ratio_plan(
+                self.c1_plan = _get_low_ratio_plan(
                     1, self.raw_out_loc, self.seq_lens_casual
                 )
             if dsv4_index_cache_kind().is_int8 and 2 in self.low_ratios:
-                self.c2_plan = _make_low_ratio_plan(
+                self.c2_plan = _get_low_ratio_plan(
                     2, self.raw_out_loc, self.seq_lens_casual
                 )  
             return
@@ -820,7 +878,7 @@ class DSV4AttnMetadata:
                 )
             )
             if dsv4_index_cache_kind().is_int8:
-                self.c1_plan = _make_low_ratio_plan(
+                self.c1_plan = _get_low_ratio_plan(
                     1, self.raw_out_loc, self.seq_lens_casual
                 )
         if 2 in self.low_ratios:
@@ -830,7 +888,7 @@ class DSV4AttnMetadata:
                 )
             )
             if dsv4_index_cache_kind().is_int8:
-                self.c2_plan = _make_low_ratio_plan(
+                self.c2_plan = _get_low_ratio_plan(
                     2, self.raw_out_loc, self.seq_lens_casual
                 )
 
@@ -3104,9 +3162,7 @@ class DeepseekV4AttnBackend(
         if layer.compress_ratio == 1:
             core = self.forward_metadata.core_metadata
             kv, _ = layer.compressor.project(x)
-            slots = torch.where(
-                core.c1_out_loc >= 0, core.c1_out_loc, torch.zeros_like(core.c1_out_loc)
-            )
+            slots = core.c1_out_loc.clamp_min(0)
             self._low_ratio_write_group(
                 layer,
                 kv,
@@ -3236,23 +3292,46 @@ class DeepseekV4AttnBackend(
             )
             return
 
-        partner_kv, partner_score = self._low_ratio_pair_partners(
-            layer_id=layer.layer_id,
-            kv=kv,
-            score=score,
-            req=req,
-            pos=pos,
-            pad=core.raw_out_loc[:num_tokens] == 0,
-        )
-        pooled = layer.compressor.pool_pairs(
-            torch.stack([partner_kv, kv], dim=1),
-            torch.stack([partner_score, score], dim=1),
-        )
-        group_pos = torch.where(pos % 2 == 1, pos - 1, pos)
+        pad = core.raw_out_loc[:num_tokens] == 0
+        state = self.token_to_kv_pool.get_attention_compress_states(layer.layer_id)
+        state_buffer = state.kv_score_buffer.kv_score
+        if _is_maca and state_buffer.shape[1] == 2 * score.shape[1]:
+            from sglang.kernels.ops.attention.dsv4.low_ratio_state import (
+                pool_pairs_with_state,
+            )
+
+            pooled = pool_pairs_with_state(
+                kv,
+                score,
+                req,
+                pos,
+                pad,
+                state_buffer,
+                state.ring_size,
+            )
+        else:
+            partner_kv, partner_score = self._low_ratio_pair_partners(
+                layer_id=layer.layer_id,
+                kv=kv,
+                score=score,
+                req=req,
+                pos=pos,
+                pad=pad,
+            )
+            pooled = layer.compressor.pool_pairs(
+                torch.stack([partner_kv, kv], dim=1),
+                torch.stack([partner_score, score], dim=1),
+            )
         out_loc = core.c2_out_loc[:num_tokens]
-        slots = torch.where(out_loc >= 0, out_loc, torch.zeros_like(out_loc))
+        group_pos, slots = core.get_c2_decode_aux(pos, out_loc)
+        freqs = core.get_c2_decode_freqs(layer.freqs_cis, group_pos)
         self._low_ratio_write_group(
-            layer, pooled, slots, group_pos, fuse_index_store=fuse_index_store
+            layer,
+            pooled,
+            slots,
+            group_pos,
+            freqs=freqs,
+            fuse_index_store=fuse_index_store,
         )
 
     def _low_ratio_pair_partners(
@@ -3323,11 +3402,13 @@ class DeepseekV4AttnBackend(
         slots,
         group_pos,
         *,
+        freqs: Optional[torch.Tensor] = None,
         fuse_index_store=False,
     ) -> None:
         pool = self.token_to_kv_pool
         latent = layer.compressor.finish(pooled)
-        freqs = layer.freqs_cis[group_pos]
+        if freqs is None:
+            freqs = layer.freqs_cis[group_pos]
         # Index keys come from the pre-RoPE latent, so publish them first: the fp4
         # kind stores the packed fp4 rows (per-32 ue8m0, no hadamard), the int8
         # kind the MACA norm+rope rows with no hadamard (matching the no-rotation

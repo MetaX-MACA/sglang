@@ -20,7 +20,7 @@ from sglang.kernels.ops.layernorm.rmsnorm_fp32 import rmsnorm_fp32
 from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.utils import add_prefix
+from sglang.srt.utils import add_prefix, is_maca
 
 
 def _rope_fq4(x, freqs, rope_dim, *, compressed_kv=False):
@@ -119,7 +119,12 @@ class DeepseekV41Compressor(nn.Module):
             if fused_compress is None
             else bool(fused_compress)
         )
-        self.use_fused_gate = compress_ratio > 1 and self.use_fused_compress
+        # MACA uses the combined weight layout even while the full fused
+        # compressor remains disabled. The pair kernel supports strided KV/score
+        # views, so one [2D, K] projection no longer requires contiguous halves.
+        self.use_fused_gate = compress_ratio > 1 and (
+            self.use_fused_compress or is_maca()
+        )
         if self.use_fused_gate:
             self.wkv_gate = nn.Linear(
                 hidden_size, 2 * head_dim, bias=False, dtype=torch.bfloat16
@@ -140,8 +145,7 @@ class DeepseekV41Compressor(nn.Module):
             fused = self.project_fused(x)
             head_dim = fused.shape[-1] // 2
             return fused[..., :head_dim], fused[..., head_dim:]
-        # Two GEMMs, not one fused [2D, K] projection: c2_decode_pool reads kv and
-        # score as contiguous [n, D] rows; column slices of a fused output are not.
+        # Non-MACA fallbacks keep two row-contiguous projections.
         kv = linear_bf16_fp32(x, self.wkv.weight)
         score = linear_bf16_fp32(x, self.wgate.weight)
         return kv, score
