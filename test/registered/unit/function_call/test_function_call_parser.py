@@ -2946,6 +2946,21 @@ class TestGlm4MoeDetector(unittest.TestCase):
         )
         self.assertEqual(result.normal_text, "")
 
+
+    def test_unclosed_trailing_calls_stay_in_normal_text(self):
+        """Openers left unclosed after the last complete call form no call, and
+        the text from the first of them is kept as normal text."""
+        call = (
+            "<tool_call>get_weather"
+            "<arg_key>city</arg_key><arg_value>Beijing</arg_value>"
+            "<arg_key>date</arg_key><arg_value>2024-06-27</arg_value>"
+            "</tool_call>"
+        )
+        tail = "<tool_call>get_weather<arg_key>city" * 3
+        result = self.detector.detect_and_parse(f"lead {call} mid {tail}", self.tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.normal_text, f"lead  mid {tail}")
+
     def test_streaming_tool_call(self):
         chunks = [
             "<tool_call>get_weather\n",
@@ -3307,6 +3322,103 @@ class TestGlm4MoeDetector(unittest.TestCase):
         self.assertTrue(is_good)
         self.assertIsInstance(value, dict)
         self.assertEqual(value, {"pattern": "\\d+"})
+    # -- Nullable string args (GLM-4.5) --
+
+    def _make_nullable_tools(self):
+        return [
+            Tool(
+                type="function",
+                function=Function(
+                    name="api_fetch",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "body": {"type": ["string", "null"]},
+                            "params": {"type": ["string", "null"]},
+                        },
+                        "required": ["body"],
+                    },
+                ),
+            )
+        ]
+
+    def _stream_collect(self, chunks, tools):
+        """Feed chunks through the streaming state machine and concatenate params."""
+        d = Glm4MoeDetector()
+        merged = ""
+        for chunk in chunks:
+            for call in d.parse_streaming_increment(chunk, tools).calls:
+                if call.parameters:
+                    merged += call.parameters
+        return merged
+
+    def test_nullable_string_null_preserved_non_streaming(self):
+        tools = self._make_nullable_tools()
+        text = (
+            "<tool_call>api_fetch\n"
+            "<arg_key>body</arg_key>\n<arg_value>null</arg_value>\n"
+            "<arg_key>params</arg_key>\n<arg_value>null</arg_value>\n"
+            "</tool_call>"
+        )
+        result = self.detector.detect_and_parse(text, tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters), {"body": None, "params": None}
+        )
+
+    def test_nullable_string_non_null_values_remain_strings(self):
+        tools = self._make_nullable_tools()
+        for raw, expected in (('"null"', "null"), ("None", "None"), ("nullish", "nullish")):
+            with self.subTest(raw=raw):
+                text = (
+                    "<tool_call>api_fetch\n"
+                    f"<arg_key>body</arg_key>\n<arg_value>{raw}</arg_value>\n"
+                    "</tool_call>"
+                )
+                result = Glm4MoeDetector().detect_and_parse(text, tools)
+                params = json.loads(result.calls[0].parameters)
+                self.assertEqual(params, {"body": expected})
+                self.assertIsInstance(params["body"], str)
+
+    def test_nullable_string_null_preserved_streaming(self):
+        tools = self._make_nullable_tools()
+        text = (
+            "<tool_call>api_fetch\n"
+            "<arg_key>body</arg_key>\n<arg_value>null</arg_value>\n"
+            "<arg_key>params</arg_key>\n<arg_value>null</arg_value>\n"
+            "</tool_call>"
+        )
+        merged = self._stream_collect(list(text), tools)
+        self.assertEqual(json.loads(merged), {"body": None, "params": None})
+
+    def test_nullable_check_follows_refs(self):
+        """A `$ref` branch makes an argument nullable only if its target allows null."""
+        for count_schema, expected in (
+            ({"type": "integer"}, "None"),
+            ({"type": "null"}, None),
+        ):
+            with self.subTest(count=count_schema):
+                parameters = {
+                    "type": "object",
+                    "properties": {
+                        "x": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/count"}]}
+                    },
+                    "$defs": {"count": count_schema},
+                    "required": ["x"],
+                }
+                tools = [
+                    Tool(
+                        type="function",
+                        function=Function(name="f", parameters=parameters),
+                    )
+                ]
+                text = (
+                    "<tool_call>f\n"
+                    "<arg_key>x</arg_key>\n<arg_value>null</arg_value>\n"
+                    "</tool_call>"
+                )
+                result = Glm4MoeDetector().detect_and_parse(text, tools)
+                self.assertEqual(json.loads(result.calls[0].parameters)["x"], expected)
 
 
 class TestGlm47MoeDetector(unittest.TestCase):

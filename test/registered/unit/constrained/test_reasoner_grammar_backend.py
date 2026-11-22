@@ -20,7 +20,7 @@ from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.function_call.inkling_detector import (
     InklingDetector as InklingToolDetector,
 )
-from sglang.srt.function_call.kimik3_format import THINK_CLOSE
+from sglang.srt.function_call.kimik3_format import THINK_CLOSE, TOOLS_OPEN
 from sglang.srt.parser.inkling_tokenizer import (
     CONTENT_INVOKE_TOOL_JSON,
     CONTENT_MODEL_END_SAMPLING,
@@ -222,6 +222,7 @@ class TestReasonerGrammarBackend(CustomTestCase):
                 "<|end_of_msg|>": [12],
                 "[EOS]": [13],
                 "[EOT]": [14],
+                TOOLS_OPEN: [1, 15, 3],
                 **control_ids,
             }
         )

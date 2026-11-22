@@ -17,6 +17,10 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import safe_literal_eval
+from sglang.srt.function_call.glm4_moe_detector import (
+    _argument_allows_null,
+    _is_json_null,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -310,9 +314,13 @@ class Glm47MoeDetector(BaseFormatDetector):
         self.use_full_assistant_constraint = False
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
-        self.func_call_regex = r"<tool_call>.*?</tool_call>"
+        # An unclosed trailing call matches the second branch, with group 1 unset,
+        # so the scan does not restart from every opener in the unclosed tail.
+        self.func_call_regex = r"(<tool_call>.*?</tool_call>)|<tool_call>.*"
+        # Each split call starts at its opener, and a later opener sees a subset of
+        # the text, so anchoring keeps a failed search from rescanning per opener.
         self.func_detail_regex = re.compile(
-            r"<tool_call>(.*?)(<arg_key>.*?)?</tool_call>", re.DOTALL
+            r"\A<tool_call>(.*?)(<arg_key>.*?)?</tool_call>", re.DOTALL
         )
         self.func_arg_regex = re.compile(
             r"<arg_key>(.*?)</arg_key>(?:\\n|\s)*<arg_value>(.*?)</arg_value>",
@@ -364,6 +372,8 @@ class Glm47MoeDetector(BaseFormatDetector):
 
         # Find all tool call matches
         for match in re.finditer(self.func_call_regex, text, re.DOTALL):
+            if match.group(1) is None:
+                continue
             # Add text before this tool call
             if match.start() > last_end:
                 normal_text_parts.append(text[last_end : match.start()])
@@ -884,7 +894,15 @@ class Glm47MoeDetector(BaseFormatDetector):
                 arg_value, arg_type or "string"
             )
 
-            if arg_type == "string":
+            if (
+                arg_type == "string"
+                and is_good_json
+                and parsed_value is None
+                and _is_json_null(arg_value)
+                and _argument_allows_null(func_name, arg_key, tools)
+            ):
+                arguments[arg_key] = None
+            elif arg_type == "string":
                 if isinstance(parsed_value, str):
                     arguments[arg_key] = parsed_value
                 else:

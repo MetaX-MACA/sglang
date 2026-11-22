@@ -909,6 +909,10 @@ class ChatCompletionRequest(BaseModel):
         "models that expose a maximum-effort tier above 'high'; models that don't "
         "support it treat it the same as 'high'.",
     )
+    # Internal flag set by OpenAIServingChat when a GLM-5.3 request carries
+    # enable_thinking=false / reasoning_effort=none (mapped to "low"). Tells the
+    # response path to stop emitting reasoning_content. Not part of the API.
+    glm53_reasoning_disabled: bool = False
     task: Optional[
         Literal["action", "query", "authority", "domain", "title", "read_url"]
     ] = Field(
