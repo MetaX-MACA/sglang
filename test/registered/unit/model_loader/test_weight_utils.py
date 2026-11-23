@@ -7,8 +7,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.model_loader.weight_utils import (
     filter_duplicate_safetensors_files,
+    initialize_dummy_weights,
     maybe_add_mtp_safetensors,
 )
 from sglang.srt.utils import runai_utils
@@ -197,6 +200,21 @@ class TestMaybeAddMtpSafetensors(CustomTestCase):
                     [model, mtp],
                 )
                 listing.assert_not_called()
+
+class TestInitializeDummyWeights(CustomTestCase):
+    def test_ue8m0_dummy_block_scales_are_neutral(self):
+        model = torch.nn.Linear(8, 4, bias=False)
+        model.register_buffer(
+            "w13_weight_scale_inv", torch.zeros(4, 2, dtype=torch.uint8)
+        )
+
+        initialize_dummy_weights(model, low=0.25, high=0.75)
+
+        self.assertTrue(
+            torch.equal(
+                model.w13_weight_scale_inv, torch.full((4, 2), 127, dtype=torch.uint8)
+            )
+        )
 
 
 if __name__ == "__main__":
