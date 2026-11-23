@@ -225,7 +225,12 @@ class EagerRunner(BaseRunner):
         return False
 
     def load_batch(
-        self, forward_batch: ForwardBatch, pp_proxy_tensors=None, **kwargs
+        self,
+        forward_batch: ForwardBatch,
+        pp_proxy_tensors=None,
+        *,
+        use_small_copy: bool = True,
+        **kwargs,
     ) -> ForwardBatch:
         """Copy the live batch into the fixed-max eager static buffers (sliced to
         this batch's shape) — the eager counterpart of the cuda-graph runners'
@@ -247,6 +252,7 @@ class EagerRunner(BaseRunner):
             raw_num_tokens=raw_num_tokens,
             padded_num_tokens=raw_num_tokens,
             pp_proxy_tensors=pp_proxy_tensors,
+            use_small_copy=use_small_copy,
         )
         return registry.extract_buffer(
             padded_bs=raw_bs,
@@ -258,6 +264,10 @@ class EagerRunner(BaseRunner):
         self, forward_batch: ForwardBatch, pp_proxy_tensors=None, **kwargs
     ) -> Any:
         mode = forward_batch.forward_mode
+        # Skip only target prefill. Check the mode before MIXED normalization.
+        use_small_copy = (
+            self.model_runner.is_draft_worker or mode != ForwardMode.EXTEND
+        )
         if mode.is_mixed() and not is_npu() and get_cp_strategy() is None:
             # A mixed batch is extend-shaped (decode tails are 1-token
             # extends); run it as EXTEND. NPU keeps MIXED for its dedicated
@@ -269,7 +279,9 @@ class EagerRunner(BaseRunner):
         if mode.is_idle():
             return self._execute_idle(forward_batch, pp_proxy_tensors)
         if mode.is_extend(include_draft_extend_v2=True):
-            return self._execute_extend(forward_batch, pp_proxy_tensors)
+            return self._execute_extend(
+                forward_batch, pp_proxy_tensors, use_small_copy=use_small_copy
+            )
         raise ValueError(f"Invalid forward mode for eager runner: {mode}")
 
     def _resolve_decode_pdmux(
@@ -318,12 +330,16 @@ class EagerRunner(BaseRunner):
         self,
         forward_batch: ForwardBatch,
         pp_proxy_tensors=None,
+        *,
+        use_small_copy: bool = True,
     ) -> Union[LogitsProcessorOutput, PPProxyTensors, EmbeddingPoolerOutput]:
         model_runner = self.model_runner
         kwargs = model_runner._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
 
         if not self.enable_pdmux:
-            forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
+            forward_batch = self.load_batch(
+                forward_batch, pp_proxy_tensors, use_small_copy=use_small_copy
+            )
 
         cp_active = is_cp_active(forward_batch)
         if cp_active:
