@@ -217,7 +217,8 @@ from sglang.srt.utils import (
     make_layers,
     use_intel_amx_backend,
     align_packed_tensor_size,
-    get_bool_env_var
+    get_bool_env_var,
+    get_int_env_var,
 )
 from sglang.srt.utils.common import is_maca
 from sglang.srt.utils.custom_op import register_custom_op
@@ -983,6 +984,18 @@ class DeepseekV2MoE(nn.Module):
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
         self._moe_int8_quant_once: Optional[bool] = None
+        self.balance_tensor = None
+        if "ENABLE_EP_MOCK_BALANCE" in os.environ:
+            from sglang.srt.eplb.mock_balance_tensor import EP_BALANCED_TENSOR
+            work_rank = get_parallel().tp_rank
+            self.balance_tensor = EP_BALANCED_TENSOR[work_rank].to(
+                torch.cuda.current_device()
+            )
+        self.use_single_stream_dispatch_overlap = False
+        if 'USE_SINGLE_STREAM_DISPATCH_OVERLAP' in os.environ:
+            self.use_single_stream_dispatch_overlap = True
+            self.alt_stream = None
+        self.sbo_tokens_threshold = get_int_env_var("SBO_TOKENS_THRESHOLD", 32)
 
     def get_moe_weights(self):
         # EPLB only rebalances physical routed experts. Fused shared expert
@@ -1593,21 +1606,22 @@ class DeepseekV2MoE(nn.Module):
             packed_hidden = hidden_states
             if self.use_fused_quant and packed_hidden.shape[0] == 0:
                 packed_hidden = torch.empty(
-                    (0, align_packed_tensor_size(packed_hidden.shape[-1], envs.MX_DEEPEP_DISPATCH_PACK_ALIGN_SIZE.get())), 
-                    dtype=hidden_states.dtype, 
+                    (0, align_packed_tensor_size(packed_hidden.shape[-1], envs.MX_DEEPEP_DISPATCH_PACK_ALIGN_SIZE.get())),
+                    dtype=hidden_states.dtype,
                     device=hidden_states.device
                 )
 
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states, forward_batch=forward_batch)
-            if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
-                if (self.alt_stream is not None 
+            if not sbo_enabled_flag and not self.use_single_stream_dispatch_overlap and self.num_fused_shared_experts == 0:
+                if (self.alt_stream is not None
                     and sglang_enable_shared_experts_multi_stream
                 ):
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(self.alt_stream):
-                        shared_output = self._forward_shared_experts(hidden_states)
+                        shared_output = self._forward_shared_experts(tensor_scale_tuple if self.use_fused_quant and tensor_scale_tuple is not None
+                            else hidden_states)
                         shared_output.record_stream(self.alt_stream)
                         shared_event = self.alt_stream.record_event()
                     if is_in_breakable_cuda_graph():
@@ -1641,8 +1655,9 @@ class DeepseekV2MoE(nn.Module):
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device, layer_id=self.layer_id
             )
-
-        if sbo_overlap_dispatch_flag:
+        if self.balance_tensor is not None:
+            topk_output.topk_ids[:,0:8] = self.balance_tensor[:topk_output.topk_ids.shape[0]]
+        if sbo_overlap_dispatch_flag or self.use_single_stream_dispatch_overlap:
             shared_output = None
 
             def _deepep_dispatch_hook(dispatcher: BaseDispatcher):
@@ -1680,12 +1695,14 @@ class DeepseekV2MoE(nn.Module):
                     _deepep_dispatch_hook
                 )
             )
-            post_dispatch_hook_handle = (
-                self.experts.dispatcher.register_post_dispatch_hook(_post_dispatch_hook)
-            )
-            post_combine_hook_handle = (
-                self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
-            )
+            if sbo_overlap_dispatch_flag and not self.is_nextn:
+                post_dispatch_hook_handle = (
+                    self.experts.dispatcher.register_post_dispatch_hook(_post_dispatch_hook)
+                )
+
+                post_combine_hook_handle = (
+                    self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
+                )
 
         elif sbo_overlap_combine_flag:
             shared_output = None
@@ -2068,24 +2085,38 @@ class DeepseekV2MoE(nn.Module):
         )
 
     def op_gate(self, state):
-        if state.hidden_states_mlp_input.shape[0] > 0:
+        hidden_states = state.hidden_states_mlp_input
+        if isinstance(state.hidden_states_mlp_input,tuple):
+            hidden_states = state.hidden_states_mlp_input[1]
+        if is_non_idle_and_non_empty(
+            state.forward_batch.forward_mode, hidden_states
+        ):
             # router_logits: (num_tokens, n_experts)
-            state.router_logits = self.gate(state.hidden_states_mlp_input)
+            state.router_logits = self.gate(hidden_states)
         else:
             state.router_logits = None
 
     def op_shared_experts(self, state):
         hidden_states_mlp_input = state.pop("hidden_states_mlp_input")
+        hidden_states = hidden_states_mlp_input
+        if isinstance(hidden_states_mlp_input,tuple):
+            hidden_states = hidden_states_mlp_input[1]
         if (self.num_fused_shared_experts == 0) and is_non_idle_and_non_empty(
-            state.forward_batch.forward_mode, hidden_states_mlp_input
+            state.forward_batch.forward_mode, hidden_states
         ):
-            state.shared_output = self.shared_experts(hidden_states_mlp_input)
+            if isinstance(hidden_states_mlp_input,tuple):
+                state.shared_output = self.shared_experts(hidden_states_mlp_input[2])
+            else:
+                state.shared_output = self.shared_experts(hidden_states_mlp_input)
         else:
             state.shared_output = None
 
     def op_select_experts(self, state):
         router_logits = state.pop("router_logits")
-        hidden_states = state.hidden_states_mlp_input
+        if isinstance(state.hidden_states_mlp_input,tuple):
+            hidden_states = state.hidden_states_mlp_input[1]
+        else:
+            hidden_states = state.hidden_states_mlp_input
 
         # Hash MoE layers (e.g. DeepSeek-V4) route on input_ids; forward_deepep
         # passes them as a topk kwarg. The per-ubatch forward_batch.input_ids is
@@ -2446,6 +2477,7 @@ class DeepseekV2AttentionMLA(
         self.init_mla_forward()
         self.init_mla_fused_rope_rocm_forward()
         self.init_mla_fused_rope_cpu_forward()
+        self.topk_indices = None
 
     @contextmanager
     def maybe_use_decode_attn_tp(self, forward_batch: ForwardBatch):
@@ -3134,10 +3166,7 @@ class DeepseekV2Model(nn.Module):
             else None
         )
 
-        if (
-            "USE_SINGLE_STREAM" in os.environ
-            or "USE_SINGLE_STREAM_DISPATCH_OVERLAP" in os.environ
-        ):
+        if 'USE_SINGLE_STREAM_DISPATCH_OVERLAP' in os.environ:
             self.alt_stream = None
 
         self.layers, self.start_layer, self.end_layer = make_layers(
@@ -3613,10 +3642,12 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
-        with get_attn_tp_context().maybe_input_scattered(forward_batch):
-            hidden_states = self.model(
-                input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
-            )
+        execute_stream = torch.cuda.current_stream()
+        with torch.cuda.stream(execute_stream):
+            with get_attn_tp_context().maybe_input_scattered(forward_batch):
+                hidden_states = self.model(
+                    input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+                )
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
