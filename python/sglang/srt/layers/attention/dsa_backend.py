@@ -4183,7 +4183,7 @@ class DeepseekSparseAttnBackend(
 
         # TODO the 2nd dim is seq_len_q, need to be >1 when MTP
         q_all = q_all.view(-1, 1, layer.tp_q_head_num, layer.head_dim)
-        if kv_cache_is_fp8:
+        if kv_cache_is_fp8 and not _support_fp8_mma(torch.cuda.current_device()):
             # The xcore1600 FlashMLA FP8 KV sparse-decode path expects only the
             # absorbed NoPE query part (512 dims for DeepSeek V3.2), not q_nope
             # concatenated with the 64-dim RoPE query.
