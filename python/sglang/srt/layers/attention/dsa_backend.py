@@ -3489,17 +3489,24 @@ class DeepseekSparseAttnBackend(
         # dequantize the selected KV rows to bf16, mirroring the
         # flashmla_sparse decode branch.
         kv_cache_is_fp8 = self.dsa_kv_cache_store_fp8
-        if kv_cache_is_fp8 and not _support_fp8_mma(torch.cuda.current_device()):
+        # 656 B/token (512 NoPE + 16 scale + 64 bf16 RoPE). Other INT8 rows
+        # are dequantized; slicing Q to 512 makes FlashMLA require a V4 size.
+        native_int8 = self.dsa_kv_cache_store_int8 and self.qk_rope_head_dim == 64
+        if (self.dsa_kv_cache_store_int8 and not native_int8) or (
+            kv_cache_is_fp8 and not _support_fp8_mma(torch.cuda.current_device())
+        ):
             kv_cache, page_table_1 = _dequantize_selected_kv_cache_for_flashmla_kv(
-                kv_cache, page_table_1, self.real_page_size
+                kv_cache, page_table_1, self.physical_page_size
             )
             kv_cache_is_fp8 = False
 
         # TODO the 2nd dim is seq_len_q, need to be >1 when MTP
         q_all = q_all.view(-1, 1, layer.tp_q_head_num, layer.head_dim)
-        # if self.dsa_kv_cache_is_quantized:
-        #     # MACA's packed FP8/INT8 decode consumes the absorbed NoPE query.
-        #     q_all = q_all[..., : self.kv_lora_rank]
+        if kv_cache_is_fp8 and not _support_fp8_mma(torch.cuda.current_device()):
+            # The xcore1600 FlashMLA FP8 KV sparse-decode path expects only the
+            # absorbed NoPE query part (512 dims for DeepSeek V3.2), not q_nope
+            # concatenated with the 64-dim RoPE query.
+            q_all = q_all[..., : self.kv_lora_rank]
         num_q_heads = q_all.shape[2]
         target_q_heads = (
             self.flashmla_kv_num_q_heads_prefill
@@ -3509,21 +3516,6 @@ class DeepseekSparseAttnBackend(
         topk_length = None
         if dcp_partial:
             page_table_1, topk_length = dcp_localize_compact(page_table_1)
-
-        # FP8 KV store on a device without FP8-MMA support (MACA C500/C600):
-        # dequantize only the selected KV rows to bf16 for FlashMLA.
-        kv_cache_is_fp8 = self.dsa_kv_cache_is_quantized
-        if self.dsa_kv_cache_store_fp8 and not _support_fp8_mma(
-            torch.cuda.current_device()
-        ):
-            kv_cache, page_table_1 = _dequantize_selected_kv_cache_for_flashmla_kv(
-                kv_cache, page_table_1, self.physical_page_size
-            )
-            kv_cache_is_fp8 = False
-
-        if kv_cache_is_fp8:
-            # MACA's packed FP8 sparse-decode consumes the absorbed NoPE query.
-            q_all = q_all[..., : self.kv_lora_rank]
 
         if target_q_heads != num_q_heads:
             q_input = q_all.new_zeros(
@@ -3557,7 +3549,7 @@ class DeepseekSparseAttnBackend(
             block_table=torch.empty(
                 (q_all.shape[0], 0), dtype=torch.int32, device=q_all.device
             ),
-            is_fp8_kvcache=kv_cache_is_fp8,
+            is_fp8_kvcache=kv_cache_is_fp8 or native_int8,
             **kwargs,
         )
         o = o[:, :, :num_q_heads, :]
