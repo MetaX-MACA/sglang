@@ -27,7 +27,7 @@ dependencies = [
   "compressed-tensors==0.15.0.1",
   "datasets==5.1.0",
   "decord2 ; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'arm64' or platform_machine == 'armv7l')",
-  "diffusers[torch]==0.37.0",
+  "diffusers[torch]==0.41.0",
   "dill==0.4.1",
   "distro",
   "easydict",  # Required by remote model code (e.g. DeepSeek-OCR) loaded via trust_remote_code; validated by transformers 5.4+ check_imports

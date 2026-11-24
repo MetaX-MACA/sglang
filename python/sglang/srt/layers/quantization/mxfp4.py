@@ -516,8 +516,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 intermediate_size_per_partition_after_pad
                 - layer.intermediate_size_per_partition
             )
-        elif self.use_deep_gemm or self.use_mega_moe:
-            # DeepGEMM fp8_fp4 grouped GEMM consumes the checkpoint layout
+        elif self.use_deep_gemm or self.use_mega_moe or self.use_mxfp4_w4a8:
+            # DeepGEMM / MXFP4 W4A8 grouped GEMM consumes the checkpoint layout
             # directly (packed e2m1 K-major + ue8m0 g32 scales); no padding.
             pass
         elif get_platform().is_sm100:
@@ -1667,6 +1667,27 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 w2_scale=layer.w2_weight_scale,
                 block_shape=[0, 32],
                 is_fp4_experts=True,
+            )
+            return self.runner.run(dispatch_output, quant_info)
+
+        if self.use_mxfp4_w4a8 and (
+            self.runner.fused_func is None or self.runner.lora_enabled
+        ):
+            from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
+
+            quant_info = DeepGemmMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                w2_weight=layer.w2_weight,
+                use_fp8=True,
+                w13_scale=layer.w13_weight_scale,
+                w2_scale=layer.w2_weight_scale,
+                block_shape=[128, 128],
+                is_fp4_experts=True,
+                use_fp4_w4a8=True,
+                w13_scale_b=layer.w13_weight_scale_b,
+                w13_scale_t=layer.w13_weight_scale_t,
+                w2_scale_b=layer.w2_weight_scale_b,
+                w2_scale_t=layer.w2_weight_scale_t,
             )
             return self.runner.run(dispatch_output, quant_info)
 

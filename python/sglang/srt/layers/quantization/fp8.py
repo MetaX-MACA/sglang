@@ -1350,11 +1350,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     "--moe-runner-backend mxfp4_w4a8 keeps weights in FP4; "
                     "disable SGLANG_DSV4_FP4_DEQUANT."
                 )
-            if not get_moe_a2a_backend().is_none():
-                raise ValueError(
-                    "--moe-runner-backend mxfp4_w4a8 currently requires "
-                    "--moe-a2a-backend none (the MCTlass fused MoE path)."
-                )
         self.with_bias = False
         # The MxFP4 wrapper methods borrow this instance for weight loading;
         # they never call create_moe_runner, so moe_runner_config is unset.
@@ -3251,6 +3246,23 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
         elif self.runner.runner_backend.is_hpc_ops():
             quant_info = self._get_hpc_ops_quant_info(layer)
+        elif self.runner.runner_backend.is_mxfp4_w4a8() and (
+            self.runner.fused_func is None or self.runner.lora_enabled
+        ):
+            quant_info = DeepGemmMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                w2_weight=layer.w2_weight,
+                use_fp8=True,
+                w13_scale=layer.w13_weight_scale_inv,
+                w2_scale=layer.w2_weight_scale_inv,
+                block_shape=[128, 128],
+                is_fp4_experts=True,
+                use_fp4_w4a8=True,
+                w13_scale_b=layer.w13_weight_scale_b,
+                w13_scale_t=layer.w13_weight_scale_t,
+                w2_scale_b=layer.w2_weight_scale_b,
+                w2_scale_t=layer.w2_weight_scale_t,
+            )
         elif (
             self.runner.runner_backend.is_triton()
             or self.runner.runner_backend.is_mxfp4_w4a8()

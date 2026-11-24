@@ -778,7 +778,10 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 # Target verify uses its DCP-compacted branch indices against
                 # the local pool. dcp_kv_buffer is only populated for ordinary
                 # extend all-gather and is not valid for speculative branches.
-                and not forward_batch.forward_mode.is_target_verify()
+                and (
+                    not forward_batch.forward_mode.is_target_verify()
+                    or self.mla_kv_cache_store_int8
+                )
             ):
                 k_buf = forward_batch.attn_dcp_metadata.dcp_kv_buffer.to(q.dtype)
             else:
@@ -815,6 +818,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             return_lse = (
                 get_parallel().dcp_enabled
                 and forward_batch.forward_mode.is_target_verify()
+                and not self.mla_kv_cache_store_int8
             )
             result = prefill_wrapper_paged.run(
                 q,
@@ -1033,7 +1037,10 @@ class FlashInferMLAIndicesUpdaterDecode:
             # Under DCP they are still in the global request address space, so
             # compact them to this rank's cyclic shard before planning the
             # FlashInfer paged wrapper, just as ordinary decode does.
-            if get_parallel().dcp_enabled:
+            if (
+                get_parallel().dcp_enabled
+                and not self.attn_backend.mla_kv_cache_store_int8
+            ):
                 kv_lens = kv_indptr[1 : bs + 1] - kv_indptr[:bs]
                 n_kernel_ids = plan_dcp_decode_metadata(
                     kv_lens,
@@ -1210,7 +1217,11 @@ class FlashInferMLAIndicesUpdaterPrefill:
                 )
             )
 
-        if spec_info is not None and get_parallel().dcp_enabled:
+        if (
+            spec_info is not None
+            and get_parallel().dcp_enabled
+            and not self.attn_backend.mla_kv_cache_store_int8
+        ):
             # Target verification is dispatched to forward_extend even when
             # speculative_attention_mode is "decode". Its branch-expanded
             # stream is global here; compact it to this rank's cyclic KV shard

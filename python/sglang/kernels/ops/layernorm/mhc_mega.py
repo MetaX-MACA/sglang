@@ -70,6 +70,25 @@ def mhc_mega_boundary(
         y_int8 = None
         y_int8_scale = None
 
+    packed = None
+    if packed_quant:
+        if packed_size is None or packed_size * 2 < hidden + 4:
+            raise ValueError(
+                "packed_quant requires a DeepEP packed size covering "
+                f"{hidden} INT8 bytes plus one FP32 scale, got {packed_size} "
+                "BF16 elements"
+            )
+        if (packed_size * 2) % 16:
+            raise ValueError(
+                "packed_quant requires a 16-byte aligned DeepEP row pitch, "
+                f"got {packed_size * 2} bytes"
+            )
+        # MACA-C writes the dispatch row directly: INT8 values, the FP32
+        # per-token scale and padding to the caller-provided row pitch.
+        packed = torch.empty(
+            (rows, packed_size), device=x.device, dtype=torch.bfloat16
+        )
+
     deep_gemm.mega_mhc(
         x=x,
         residual=residual,
@@ -95,23 +114,10 @@ def mhc_mega_boundary(
         y_bf16=normalized,
         y_int8=y_int8,
         y_int8_scale=y_int8_scale,
+        y_quant_pack=packed,
     )
 
     if packed_quant:
-        if packed_size is None or packed_size * 2 < hidden + 4:
-            raise ValueError(
-                "packed_quant requires a DeepEP packed size covering "
-                f"{hidden} INT8 bytes plus one FP32 scale, got {packed_size} "
-                "BF16 elements"
-            )
-        packed = torch.empty(
-            (rows, packed_size), device=x.device, dtype=torch.bfloat16
-        )
-        packed_bytes = packed.view(torch.uint8)
-        packed_bytes[:, :hidden].copy_(y_int8)
-        packed_bytes[:, hidden : hidden + 4].copy_(
-            y_int8_scale.view(torch.uint8).view(rows, 4)
-        )
         # This is the tuple consumed by the existing DSV4 DeepEP MoE path:
         # packed transport storage, BF16 router/shared input, INT8 expert input.
         layer_input = (packed, normalized, (y_int8, y_int8_scale))

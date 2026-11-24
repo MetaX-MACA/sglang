@@ -219,6 +219,10 @@ class LogitsProcessorOutput:
 
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None
+    # Set when a DSpark capture layer was skipped on an intermediate prefill
+    # chunk. The packed capture rows are placeholders and must not enter draft KV.
+    skip_dspark_prefill_injection: bool = False
+    skip_prefill_logits: bool = False
 
     ## Part 2: This part will be assigned in python/sglang/srt/layers/sampler.py::Sampler
     # he log probs of output tokens, if SGLANG_RETURN_ORIGINAL_LOGPROB = True, will get the log probs before applying temperature. If False, will get the log probs before applying temperature.
