@@ -193,6 +193,10 @@ class DeepEPMoE(FusedMoE):
             self.deprecate_flag = True
         elif _is_npu:
             self.deprecate_flag = True
+        elif get_moe_runner_backend().is_mxfp4_w4a8() and isinstance(
+            quant_config, (Fp8Config, CompressedTensorsConfig, Mxfp4Config)
+        ):
+            self.deprecate_flag = True
         elif deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
             if (isinstance(quant_config, Fp8Config) or \
             isinstance(quant_config, CompressedTensorsConfig) or \

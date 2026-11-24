@@ -7,9 +7,14 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils.common import get_bool_env_var
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_USE_SGL_KERNEL_QUANT = get_bool_env_var("USE_SGL_KERNEL_QUANT", "True")
+if _USE_SGL_KERNEL_QUANT:
+    from sgl_kernel import scaled_int8_quant
+
 if _is_cuda:
     from sglang.kernels.ops.quantization.per_token_group_quant import (
         per_token_group_quant,
@@ -114,6 +119,10 @@ def _get_per_token_quant_rows_per_program(n_rows: int, n_cols: int) -> int:
 
 
 def per_token_quant_int8(x, scale_dtype=torch.float32, cal_sum=False):
+    if _USE_SGL_KERNEL_QUANT:
+        x, scale, _ = scaled_int8_quant(x)
+        return x, scale
+
     M = x.numel() // x.shape[-1]
     N = x.shape[-1]
     x_q = torch.empty_like(x, device=x.device, dtype=torch.int8)

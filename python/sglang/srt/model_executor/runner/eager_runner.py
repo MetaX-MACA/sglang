@@ -76,6 +76,28 @@ logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
 
+
+def _is_intermediate_prefill_chunk(forward_batch: ForwardBatch) -> bool:
+    if hasattr(forward_batch, "contains_last_prefill_chunk"):
+        return not forward_batch.contains_last_prefill_chunk
+    if (
+        forward_batch.orig_seq_lens is None
+        or forward_batch.extend_prefix_lens_cpu is None
+        or forward_batch.extend_seq_lens_cpu is None
+    ):
+        return False
+    bs = forward_batch.batch_size
+    orig_lens = forward_batch.orig_seq_lens[:bs].tolist()
+    return all(
+        prefix + extend < orig
+        for prefix, extend, orig in zip(
+            forward_batch.extend_prefix_lens_cpu,
+            forward_batch.extend_seq_lens_cpu,
+            orig_lens,
+        )
+    )
+
+
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -203,7 +225,12 @@ class EagerRunner(BaseRunner):
         return False
 
     def load_batch(
-        self, forward_batch: ForwardBatch, pp_proxy_tensors=None, **kwargs
+        self,
+        forward_batch: ForwardBatch,
+        pp_proxy_tensors=None,
+        *,
+        use_small_copy: bool = True,
+        **kwargs,
     ) -> ForwardBatch:
         """Copy the live batch into the fixed-max eager static buffers (sliced to
         this batch's shape) — the eager counterpart of the cuda-graph runners'
@@ -225,6 +252,7 @@ class EagerRunner(BaseRunner):
             raw_num_tokens=raw_num_tokens,
             padded_num_tokens=raw_num_tokens,
             pp_proxy_tensors=pp_proxy_tensors,
+            use_small_copy=use_small_copy,
         )
         return registry.extract_buffer(
             padded_bs=raw_bs,
@@ -236,6 +264,10 @@ class EagerRunner(BaseRunner):
         self, forward_batch: ForwardBatch, pp_proxy_tensors=None, **kwargs
     ) -> Any:
         mode = forward_batch.forward_mode
+        # Skip only target prefill. Check the mode before MIXED normalization.
+        use_small_copy = (
+            self.model_runner.is_draft_worker or mode != ForwardMode.EXTEND
+        )
         if mode.is_mixed() and not is_npu() and get_cp_strategy() is None:
             # A mixed batch is extend-shaped (decode tails are 1-token
             # extends); run it as EXTEND. NPU keeps MIXED for its dedicated
@@ -247,7 +279,9 @@ class EagerRunner(BaseRunner):
         if mode.is_idle():
             return self._execute_idle(forward_batch, pp_proxy_tensors)
         if mode.is_extend(include_draft_extend_v2=True):
-            return self._execute_extend(forward_batch, pp_proxy_tensors)
+            return self._execute_extend(
+                forward_batch, pp_proxy_tensors, use_small_copy=use_small_copy
+            )
         raise ValueError(f"Invalid forward mode for eager runner: {mode}")
 
     def _resolve_decode_pdmux(
@@ -296,12 +330,16 @@ class EagerRunner(BaseRunner):
         self,
         forward_batch: ForwardBatch,
         pp_proxy_tensors=None,
+        *,
+        use_small_copy: bool = True,
     ) -> Union[LogitsProcessorOutput, PPProxyTensors, EmbeddingPoolerOutput]:
         model_runner = self.model_runner
         kwargs = model_runner._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
 
         if not self.enable_pdmux:
-            forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
+            forward_batch = self.load_batch(
+                forward_batch, pp_proxy_tensors, use_small_copy=use_small_copy
+            )
 
         cp_active = is_cp_active(forward_batch)
         if cp_active:
@@ -467,6 +505,53 @@ class EagerRunner(BaseRunner):
                 else hidden_states
             )
 
+        if forward_batch.skip_late_layers_for_intermediate_chunk:
+            # The intermediate chunk cannot emit a token and its partial aux
+            # hidden states are placeholders. Avoid both CP gathers and LM head.
+            from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+            output = LogitsProcessorOutput(next_token_logits=None)
+            postprocess = getattr(model, "postprocess_cp_logits_output", None)
+            if postprocess is not None:
+                output = postprocess(output, forward_batch)
+            return output
+        if (
+            hasattr(model, "postprocess_cp_logits_output")
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and _is_intermediate_prefill_chunk(forward_batch)
+        ):
+            # The final chunk emits the token. Preserve captured aux hidden for
+            # DSpark KV injection, but skip the unused main-state gather and LM head.
+            tail = _cp_late_layer_tail(model, forward_batch)
+            if tail is not None:
+                forward_batch.attn_cp_metadata = tail.cp_metadata
+            captured_hidden = None
+            if aux_hidden_states is not None:
+                stream = torch.cuda.current_stream()
+                if isinstance(aux_hidden_states, torch.Tensor):
+                    aux_hidden_states = cp_gather_after_forward(
+                        aux_hidden_states, forward_batch, stream
+                    )
+                else:
+                    aux_hidden_states = [
+                        cp_gather_after_forward(aux, forward_batch, stream)
+                        for aux in aux_hidden_states
+                    ]
+                from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
+
+                captured_hidden = pack_aux_hidden_states(aux_hidden_states)
+            output = LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=captured_hidden,
+                skip_prefill_logits=True,
+            )
+            if tail is not None:
+                output.hidden_states_token_indices = tail.cp_extend_indices
+            postprocess = getattr(model, "postprocess_cp_logits_output", None)
+            if postprocess is not None:
+                output = postprocess(output, forward_batch)
+            return output
+
         stream = torch.cuda.current_stream()
         tail = (
             _cp_late_layer_tail(model, forward_batch)
@@ -516,6 +601,9 @@ class EagerRunner(BaseRunner):
         )
         if tail is not None:
             output.hidden_states_token_indices = tail.cp_extend_indices
+        postprocess = getattr(model, "postprocess_cp_logits_output", None)
+        if postprocess is not None:
+            output = postprocess(output, forward_batch)
         return output
 
     def _execute_idle(
