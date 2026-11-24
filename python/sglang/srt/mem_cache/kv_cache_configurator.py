@@ -106,6 +106,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_model,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
     max_speculative_num_draft_tokens,
@@ -481,6 +482,16 @@ class KVCacheConfigurator:
     @property
     def loc_space_scale(self) -> int:
         dcp_size = get_parallel().attn_dcp_size
+        if (
+            self.is_draft_worker
+            and dcp_size > 1
+            and self.is_hybrid_swa
+            and get_platform().is_maca
+            and is_deepseek_v4(self.model_config.hf_config)
+        ):
+            # The DSV4 SWA allocator is already sized in logical slots. Only
+            # the target's physical KV pools are divided among DCP ranks.
+            return 1
         return dcp_size if (self.is_draft_worker and dcp_size > 1) else 1
 
     @property

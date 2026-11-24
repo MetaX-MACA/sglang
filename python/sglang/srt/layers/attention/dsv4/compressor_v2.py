@@ -228,6 +228,10 @@ class CompressorBackendMixin:
             kv_layout = token_to_kv_pool.get_extra_key_layout(layer_id)
             if hasattr(compress_kv_pool, "translate_loc_to_hisparse_device"):
                 out_loc = compress_kv_pool._translate_loc_to_hisparse_device(out_loc)
+            if token_to_kv_pool.dsv4_dcp_size > 1:
+                out_loc = token_to_kv_pool.localize_dsv4_dcp_slots(
+                    out_loc, compressor.ratio
+                )
         self._forward_compress_all_in_one(
             kv_score_buffer=state_pool.kv_score_buffer.kv_score,
             kv_score_input=kv_score_input,

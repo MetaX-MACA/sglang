@@ -757,6 +757,19 @@ class Envs:
     MX_MASKED_INT8_INT4_GEMM_NUM_BLOCKS = EnvInt(0)
     MX_ENABLE_WARMUP_OUTPUT = EnvBool(True)
     MX_DSV4_PAGED_MQA_LOGITS_BACKEND = EnvStr("maca_c")
+    # Independently disable these paths for same-build DCP A/B comparisons.
+    MX_DSV4_DCP_INDEXER = EnvBool(True)
+    MX_DSV4_DCP_PEER_MERGE = EnvBool(False)
+    MX_DSV4_DCP_FUSED_MERGE = EnvBool(True)
+    MX_DSV4_DCP_COMPACT_PAIR = EnvBool(True)
+    MX_DSV4_DCP_FUSED_LOCALIZE = EnvBool(True)
+    # Avoid post-collective copies in BF16 decode Q and query-sharded indices.
+    MX_DSV4_DCP_Q_HEAD_MAJOR = EnvBool(True)
+    MX_DSV4_DCP_DIRECT_INDEX_GATHER = EnvBool(True)
+    # Opt-in: exact top-k values, but tied-index choice/order can differ from v1.
+    MX_DSV4_DCP_TOPK_V2 = EnvBool(False)
+    # Opt-in: reuse layer-invariant C128 compaction within one decode forward.
+    MX_DSV4_DCP_REUSE_C128_COMPACTION = EnvBool(False)
     MX_OPT_DSV4_PREFILL_ATTN = EnvBool(True)
     MX_OPT_TOPK_TRANSFORM = EnvBool(True)
     MX_OPT_MHC_PRE = EnvBool(True)

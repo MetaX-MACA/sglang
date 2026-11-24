@@ -82,6 +82,35 @@ def cp_lse_ag_out_rs_mha(
     return out
 
 
+def cp_lse_ag_out_rs_mha_fused(
+    out, lse, group, attn_sink, output_dtype, *, allow_peer_merge=False
+):
+    """Natural-log merge with FP32 ReduceScatter and fused sink/cast.
+
+    Keep the global sink outside partial softmax. The prepare kernel treats
+    non-finite LSE as empty (MACA FlashMLA uses +inf for empty shards).
+    """
+    from sglang.srt.environ import envs
+
+    if allow_peer_merge and envs.MX_DSV4_DCP_PEER_MERGE.get():
+        from sglang.kernels.ops.attention.dcp_peer_merge_maca import try_peer_merge
+
+        result = try_peer_merge(out, lse, group, attn_sink, output_dtype)
+        if result is not None:
+            return result
+
+    from sglang.kernels.ops.attention.dcp_optimized import (
+        finish_dcp_merge,
+        prepare_dcp_merge,
+    )
+
+    gathered = _ag_lse(lse.contiguous(), group)
+    with use_symmetric_memory(group):
+        weighted, global_lse = prepare_dcp_merge(out, gathered, group.rank_in_group)
+    reduced = group.reduce_scatter_along_dim(weighted, dim=0)
+    return finish_dcp_merge(reduced, global_lse, attn_sink, output_dtype)
+
+
 def cp_lse_ag_out_rs_mla(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,

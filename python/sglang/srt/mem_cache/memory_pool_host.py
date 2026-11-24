@@ -55,7 +55,6 @@ from sglang.srt.mem_cache.pool_host.base import (
 )
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
-    HostTensorAllocator,
     get_allocator_from_storage,
     make_kernel_ptr_table,
 )
@@ -348,9 +347,10 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self.can_use_write_back_jit = _is_cuda and can_use_write_back_jit_kernel(
             element_size=self.item_bytes * self.dtype.itemsize,
         )
-        if is_maca() and type(self.allocator) is not HostTensorAllocator:
+        if is_maca() and torch.device(self.gpu_device).type == "cuda":
             # The legacy wheel's page-first reader uses a raw host address.
-            # This JIT reader resolves the registered mapping on its device.
+            # Registered torch storage can also have a different device address.
+            # Reuse the JIT reader that resolves that mapping on its device.
             self._use_page_first_load_jit = can_use_page_unified_load_back_jit_kernel(
                 group_bytes=self.item_bytes,
             )
@@ -920,7 +920,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
         self.can_use_write_back_jit = _is_cuda and can_use_write_back_jit_kernel(
             element_size=self.state_page_bytes * self.dtype.itemsize,
         )
-        if is_maca() and type(self.allocator) is not HostTensorAllocator:
+        if is_maca() and torch.device(self.gpu_device).type == "cuda":
             self._use_page_first_load_jit = can_use_page_unified_load_back_jit_kernel(
                 group_bytes=self.state_page_bytes,
             )

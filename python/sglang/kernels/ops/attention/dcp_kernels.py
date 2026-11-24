@@ -28,6 +28,101 @@ import triton.language as tl
 
 
 # ---------------------------------------------------------------------------
+# Sparse-index localization: stable-pack one DCP rank's indices and lengths.
+# ---------------------------------------------------------------------------
+@triton.jit
+def compact_dcp_sparse_indices_kernel(
+    indices_ptr,
+    lengths_ptr,
+    output_ptr,
+    output_lengths_ptr,
+    indices_row_stride: tl.constexpr,
+    output_row_stride: tl.constexpr,
+    DCP_SIZE: tl.constexpr,
+    DCP_RANK: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+):
+    """Localize and stable-pack one sparse-index row per Triton program."""
+    row = tl.program_id(0)
+    offsets = tl.arange(0, BLOCK_TOPK)
+    raw_length = tl.load(lengths_ptr + row).to(tl.int32)
+    valid_length = tl.minimum(tl.maximum(raw_length, 0), TOPK)
+    in_prefix = offsets < valid_length
+    slots = tl.load(
+        indices_ptr + row * indices_row_stride + offsets,
+        mask=offsets < TOPK,
+        other=-1,
+    )
+    owned = in_prefix & (slots >= 0) & (slots % DCP_SIZE == DCP_RANK)
+    packed_offsets = tl.cumsum(owned.to(tl.int32), axis=0) - 1
+    count = tl.sum(owned.to(tl.int32), axis=0)
+
+    tl.store(
+        output_ptr + row * output_row_stride + packed_offsets,
+        slots // DCP_SIZE,
+        mask=owned,
+    )
+    tail_offsets = count + offsets
+    tl.store(
+        output_ptr + row * output_row_stride + tail_offsets,
+        -1,
+        mask=tail_offsets < TOPK,
+    )
+    tl.store(output_lengths_ptr + row, count)
+
+
+def compact_dcp_sparse_indices(
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    dcp_size: int,
+    dcp_rank: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return this DCP rank's packed local indices and exact valid lengths.
+
+    Only the active prefix selected by lengths is eligible. This matters for
+    reused CUDA-graph buffers, whose inactive suffix can still contain stale,
+    non-negative indices. Valid entries keep their original order; all remaining
+    output slots are filled with -1. A rank outside dcp_size naturally receives
+    empty rows, which is used when a compressed pool has fewer shards than the
+    enclosing DCP group.
+    """
+    assert indices.ndim == 2
+    assert indices.dtype == torch.int32
+    assert indices.stride(1) == 1
+    assert lengths.dtype == torch.int32
+    assert lengths.is_contiguous()
+    assert lengths.numel() == indices.shape[0]
+    assert lengths.device == indices.device
+    assert dcp_size >= 1
+    assert dcp_rank >= 0
+
+    num_rows, topk = indices.shape
+    output = torch.empty(indices.shape, dtype=indices.dtype, device=indices.device)
+    output_lengths = torch.empty_like(lengths)
+    if num_rows == 0 or topk == 0:
+        output.fill_(-1)
+        output_lengths.zero_()
+        return output, output_lengths
+
+    block_topk = triton.next_power_of_2(topk)
+    compact_dcp_sparse_indices_kernel[(num_rows,)](
+        indices,
+        lengths,
+        output,
+        output_lengths,
+        indices.stride(0),
+        output.stride(0),
+        DCP_SIZE=dcp_size,
+        DCP_RANK=dcp_rank,
+        TOPK=topk,
+        BLOCK_TOPK=block_topk,
+        num_warps=8 if block_topk >= 2048 else 4,
+    )
+    return output, output_lengths
+
+
+# ---------------------------------------------------------------------------
 # KV-index build (PR #25090, Triton/MHA): per-rank local KV indices.
 # ---------------------------------------------------------------------------
 @triton.jit

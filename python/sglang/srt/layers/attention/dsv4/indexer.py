@@ -581,7 +581,11 @@ class C4IndexerBackendMixin:
         # indexer cache layout. Explicitly reject HIP, NPU, and other devices.
         if not is_cuda() or is_hip():
             return False
-        if is_maca() and get_dsv4_index_cache_type() != "fp8":
+        if is_maca() and (
+            get_dsv4_index_cache_type() != "fp8"
+            # The MACA DeepGEMM API lacks the bounded max_seqlen_k argument.
+            or get_parallel().attn_dcp_size > 1
+        ):
             return False
         # The gather plan is built from eager, child-local ForwardBatch metadata.
         # Rewritten, TBO-split, and graph-backed batches must use the paged path.
@@ -944,14 +948,17 @@ class C4IndexerBackendMixin:
             rows: slice,
             logits: torch.Tensor,
             topk_plan: Optional[torch.Tensor] = None,
+            row_output: Optional[torch.Tensor] = None,
         ) -> None:
+            if row_output is None:
+                row_output = c4_sparse_page_indices[rows]
             row_raw_indices = raw_indices[rows] if raw_indices is not None else None
             if self.dsa_topk_backend.is_torch():
                 topk_transform_pytorch_vectorized(
                     logits,
                     c4_seq_lens[rows],
                     page_table[rows],
-                    c4_sparse_page_indices[rows],
+                    row_output,
                     indexer_metadata.compressed_page_size,
                     row_raw_indices,
                 )
@@ -960,7 +967,7 @@ class C4IndexerBackendMixin:
                     logits,
                     c4_seq_lens[rows],
                     page_table[rows],
-                    c4_sparse_page_indices[rows],
+                    row_output,
                     indexer_metadata.compressed_page_size,
                     row_raw_indices,
                 )
@@ -977,7 +984,7 @@ class C4IndexerBackendMixin:
                     logits,
                     c4_seq_lens[rows],
                     page_table[rows],
-                    c4_sparse_page_indices[rows],
+                    row_output,
                     indexer_metadata.compressed_page_size,
                     topk_plan,
                     row_raw_indices,
@@ -987,7 +994,7 @@ class C4IndexerBackendMixin:
                     logits,
                     c4_seq_lens[rows],
                     page_table[rows],
-                    c4_sparse_page_indices[rows],
+                    row_output,
                     indexer_metadata.compressed_page_size,
                     row_raw_indices,
                 )
@@ -1097,7 +1104,64 @@ class C4IndexerBackendMixin:
                 run_topk_transform(rows, logits, topk_plan)
 
             deep_gemm_metadata = indexer_metadata.deep_gemm_metadata
-            if isinstance(deep_gemm_metadata, list):
+            dcp_size = get_parallel().attn_dcp_size
+            use_dcp_indexer = (
+                is_maca()
+                and envs.MX_DSV4_DCP_INDEXER.get()
+                and get_parallel().attn_dcp_size > 1
+                and forward_batch.forward_mode.is_decode()
+                and not use_fp4_indexer
+                and not (_use_tilelang or _use_aiter or _use_torch_fn)
+                and hisparse_coordinator is None
+                and not isinstance(deep_gemm_metadata, list)
+                and query_rows == indexer_metadata.compressed_seq_lens.numel()
+                and page_table.shape == indexer_metadata.page_table.shape
+                and indexer_metadata.row_chunk == 0
+                and query_rows > 0
+                and query_rows % dcp_size == 0
+            )
+            if use_dcp_indexer:
+                from sglang.srt.layers.attention.dsv4.dcp_indexer import (
+                    gather_indexer_rows,
+                )
+
+                group = get_parallel().dcp_group
+                plan = indexer_metadata.get_dcp_indexer_plan(group)
+                kwargs = {} if use_bf16_indexer else {
+                    "backend": envs.MX_DSV4_PAGED_MQA_LOGITS_BACKEND.get()
+                }
+                rows = plan.rows
+                logits = fn(
+                    q[rows], c4_indexer_kv_cache, weights[rows].contiguous(),
+                    plan.lengths, plan.pages, plan.schedule, plan.max_length,
+                    False, **kwargs,
+                )
+                direct_gather = (
+                    envs.MX_DSV4_DCP_DIRECT_INDEX_GATHER.get()
+                    and raw_indices is None
+                    and c4_sparse_page_indices.is_contiguous()
+                )
+                local_output = (
+                    torch.empty_like(c4_sparse_page_indices[rows])
+                    if direct_gather else c4_sparse_page_indices[rows]
+                )
+                if (
+                    envs.MX_DSV4_DCP_TOPK_V2.get()
+                    and self.dsa_topk_backend.is_sgl_kernel()
+                ):
+                    topk_transform_paged_v2(
+                        logits, c4_seq_lens[rows], page_table[rows],
+                        local_output,
+                        indexer_metadata.compressed_page_size, plan.topk_plan,
+                        raw_indices[rows] if raw_indices is not None else None,
+                    )
+                else:
+                    run_topk_transform(rows, logits, row_output=local_output)
+                gather_indexer_rows(
+                    group, rows, c4_sparse_page_indices, raw_indices,
+                    local_output=local_output if direct_gather else None,
+                )
+            elif isinstance(deep_gemm_metadata, list):
                 # PagedIndexerMetadata split this forward into row chunks (SM120
                 # kernel cap and/or logits memory budget), one schedule each.
                 num_rows = _c4sl.shape[0]

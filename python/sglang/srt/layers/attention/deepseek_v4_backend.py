@@ -439,7 +439,7 @@ def _dsv4_run_bf16_sparse_prefill_attention_v2(
     extra_kv: Optional[torch.Tensor] = None,
     extra_indices: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     import flash_mla
 
     q = q.squeeze(1).contiguous()
@@ -463,7 +463,7 @@ def _dsv4_run_bf16_sparse_prefill_attention_v2(
         extra_kv=extra_kv,
         extra_indices=extra_indices,
         extra_topk_length=extra_topk_length,
-    )[0]
+    )
 
 def _create_flashmla_metadata():
     if get_platform().is_sm120 or _is_xpu:
@@ -4175,6 +4175,163 @@ class DeepseekV4AttnBackend(
             extra_indices = match_num_queries(extra_indices, value=-1)
             extra_topk_lengths = match_num_queries(extra_topk_lengths, value=1)
 
+            if token_to_kv_pool.dsv4_dcp_size > 1:
+                from flash_mla import flash_mla_with_kvcache
+
+                from sglang.kernels.ops.attention.dcp_kernels import (
+                    compact_dcp_sparse_indices,
+                )
+
+                group = get_parallel().dcp_group
+                local_heads = layer.tp_q_head_num
+                compact_cache = None
+                if (
+                    envs.MX_DSV4_DCP_REUSE_C128_COMPACTION.get()
+                    and token_to_kv_pool.dtype == torch.bfloat16
+                    and forward_batch.forward_mode.is_decode()
+                ):
+                    from sglang.kernels.ops.attention.dcp_decode_compact_cache import (
+                        DCPDecodeCompactCache,
+                    )
+
+                    if not hasattr(self, "_dcp_decode_compact_cache"):
+                        self._dcp_decode_compact_cache = DCPDecodeCompactCache()
+                    compact_cache = self._dcp_decode_compact_cache
+                    compact_cache.begin_layer(
+                        layer_id, core_attn_metadata,
+                        torch.cuda.is_current_stream_capturing(),
+                    )
+                if (
+                    envs.MX_DSV4_DCP_Q_HEAD_MAJOR.get()
+                    and token_to_kv_pool.dtype == torch.bfloat16
+                    and forward_batch.forward_mode.is_decode()
+                ):
+                    # Pack the existing local-head slice in head-major order.
+                    # The gathered result can then be viewed as [B, H, D]
+                    # without the concat-along-heads transpose/copy.
+                    q_local = q[:, :local_heads].transpose(0, 1).contiguous()
+                    q = group.all_gather(q_local, dim=0).transpose(0, 1)
+                else:
+                    q = group.all_gather(q[:, :local_heads].contiguous(), dim=1)
+                # MetaX FlashMLA requires at least 64 query heads.
+                group_heads = q.shape[1]
+                q_kernel = q.unsqueeze(1)
+                if group_heads < 64:
+                    q_kernel = F.pad(q_kernel, (0, 0, 0, 64 - group_heads))
+                is_int8 = token_to_kv_pool.dtype is torch.int8
+                logical_mode = _get_logical_forward_mode(forward_batch)
+                is_prefill = logical_mode.is_extend_without_speculative()
+                is_int8_prefill = is_int8 and is_prefill
+                if not is_int8_prefill:
+                    if (
+                        envs.MX_DSV4_DCP_COMPACT_PAIR.get()
+                        and extra_indices is not None
+                        and extra_indices.shape[1] > 0
+                    ):
+                        from sglang.kernels.ops.attention.dcp_optimized import (
+                            compact_dcp_sparse_pair,
+                        )
+
+                        compact_args = (
+                            swa_page_indices, swa_topk_lengths,
+                            extra_indices, extra_topk_lengths,
+                            token_to_kv_pool.get_dsv4_dcp_pool_shards(),
+                            token_to_kv_pool.get_dsv4_dcp_pool_shards(compress_ratio),
+                            token_to_kv_pool.dsv4_dcp_rank,
+                        )
+                        if compact_cache is not None and compress_ratio == 128:
+                            compact_result = compact_cache.compact_pair(
+                                compress_ratio, *compact_args, compute=compact_dcp_sparse_pair,
+                            )
+                        else:
+                            compact_result = compact_dcp_sparse_pair(*compact_args)
+                        swa_indices, swa_topk_lengths, extra_indices, extra_topk_lengths = compact_result
+                    else:
+                        swa_indices, swa_topk_lengths = compact_dcp_sparse_indices(
+                            swa_page_indices, swa_topk_lengths,
+                            dcp_size=token_to_kv_pool.get_dsv4_dcp_pool_shards(),
+                            dcp_rank=token_to_kv_pool.dsv4_dcp_rank,
+                        )
+                        if extra_indices is not None:
+                            extra_indices, extra_topk_lengths = compact_dcp_sparse_indices(
+                                extra_indices, extra_topk_lengths,
+                                dcp_size=token_to_kv_pool.get_dsv4_dcp_pool_shards(compress_ratio),
+                                dcp_rank=token_to_kv_pool.dsv4_dcp_rank,
+                            )
+                    swa_indices = swa_indices.unsqueeze(1)
+                    if extra_indices is not None:
+                        extra_indices = extra_indices.unsqueeze(1)
+                if is_int8_prefill:
+                    out, lse = self._forward_prefill_sparse(
+                        q_kernel,
+                        layer_id,
+                        compress_ratio,
+                        forward_batch,
+                        token_to_kv_pool,
+                        core_attn_metadata,
+                        attn_sink=None,
+                    )
+                elif is_prefill:
+                    # Prefill uses the native sparse kernel, whose scheduler
+                    # supports larger query batches than sparse decode.
+                    out, _, lse = _dsv4_run_bf16_sparse_prefill_attention_v2(
+                        q=q_kernel,
+                        kv=swa_k_cache,
+                        indices=swa_indices,
+                        sm_scale=self.softmax_scale,
+                        d_v=self.head_dim_v,
+                        topk_length=swa_topk_lengths,
+                        extra_kv=extra_k_cache,
+                        extra_indices=extra_indices,
+                        extra_topk_length=extra_topk_lengths,
+                    )
+                else:
+                    flashmla_metadata = core_attn_metadata.get_flashmla_metadata(
+                        compress_ratio
+                    )
+                    if compress_ratio in (1, 2, 4):
+                        # These indexer-owned tables can have different local
+                        # ownership counts in every layer. Keep the metadata
+                        # wrapper alive for CUDA graphs, but force FlashMLA to
+                        # rebuild its split schedule from this layer's lengths.
+                        flashmla_metadata.tile_scheduler_metadata = None
+                        flashmla_metadata.num_splits = None
+                    out, lse = flash_mla_with_kvcache(
+                        q=q_kernel,
+                        k_cache=swa_k_cache,
+                        head_dim_v=self.head_dim_v,
+                        block_table=None,
+                        cache_seqlens=None,
+                        tile_scheduler_metadata=flashmla_metadata,
+                        softmax_scale=self.softmax_scale,
+                        indices=swa_indices,
+                        topk_length=swa_topk_lengths,
+                        is_fp8_kvcache=is_int8,
+                        extra_k_cache=extra_k_cache,
+                        extra_indices_in_kvcache=extra_indices,
+                        extra_topk_length=extra_topk_lengths,
+                    )
+                    out, lse = out.squeeze(1), lse.squeeze(-1)
+                out = out[:, :group_heads]
+                lse = lse[:, :group_heads]
+                if envs.MX_DSV4_DCP_FUSED_MERGE.get():
+                    from sglang.srt.layers.dcp.comm import cp_lse_ag_out_rs_mha_fused
+
+                    return cp_lse_ag_out_rs_mha_fused(
+                        out, lse, group, attn_sink[:local_heads], q.dtype,
+                        allow_peer_merge=forward_batch.forward_mode.is_decode(),
+                    )
+                # MACA FlashMLA reports +inf LSE when a shard has no valid rows.
+                # Include the single shared sink only in the global denominator.
+                lse = lse.masked_fill(~torch.isfinite(lse), -torch.inf)
+                from sglang.srt.layers.dcp.comm import cp_lse_ag_out_rs_mha
+
+                out, lse = cp_lse_ag_out_rs_mha(
+                    out.float(), lse, group, return_lse=True
+                )
+                out *= (lse - torch.logaddexp(lse, attn_sink[:local_heads])).exp().unsqueeze(-1)
+                return out.to(q.dtype)
+
             if self.trtllm_attn:
                 # The uniform-FP8 pool is readable only by trtllm-gen.
                 return self._forward_trtllm(
@@ -4237,7 +4394,7 @@ class DeepseekV4AttnBackend(
                             extra_kv=extra_k_cache,
                             extra_indices=extra_indices,
                             extra_topk_length=extra_topk_lengths,
-                        )
+                        )[0]
                     q_prefill, kv_unified, indices_unified = (
                         _dsv4_build_unified_prefill_inputs_from_real_decode(
                             q=q,
@@ -4266,7 +4423,7 @@ class DeepseekV4AttnBackend(
                         token_to_kv_pool=token_to_kv_pool,
                         core_attn_metadata=core_attn_metadata,
                         attn_sink=attn_sink,
-                    )
+                    )[0]
 
             if (
                 self.is_dsv41
@@ -4405,8 +4562,8 @@ class DeepseekV4AttnBackend(
         forward_batch: ForwardBatch,
         token_to_kv_pool: DeepSeekV4TokenToKVPool,
         core_attn_metadata: DSV4AttnMetadata,
-        attn_sink: torch.Tensor,
-    ) -> torch.Tensor:
+        attn_sink: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Gathers each request's SWA window and c4/c128 cache into a flat bf16
         workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
         if _is_xpu:
@@ -4441,7 +4598,13 @@ class DeepseekV4AttnBackend(
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
             flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
-                compress_ratio, core_attn_metadata, extra_page_size
+                compress_ratio,
+                core_attn_metadata,
+                extra_page_size
+                * min(
+                    token_to_kv_pool.dsv4_dcp_page_shards,
+                    token_to_kv_pool.page_size // compress_ratio,
+                ),
             )
             if compress_ratio == 4 and self.hisparse_coordinator is not None:
                 flat_token_ids = (
@@ -4455,6 +4618,23 @@ class DeepseekV4AttnBackend(
             )
             compressed_slice = workspace[:n_compressed]
             swa_slice = workspace[n_compressed:]
+
+        swa_token_ids = cache.swa_token_ids
+        if token_to_kv_pool.dsv4_dcp_size > 1:
+            swa_token_ids = token_to_kv_pool.localize_dsv4_dcp_slots(swa_token_ids)
+            owned = swa_token_ids >= 0
+            swa_token_ids = swa_token_ids.clamp_min(0)
+            if flat_token_ids is not None:
+                flat_token_ids = token_to_kv_pool.localize_dsv4_dcp_slots(
+                    flat_token_ids, compress_ratio
+                )
+                owned = torch.cat((flat_token_ids >= 0, owned))
+                flat_token_ids = flat_token_ids.clamp_min(0)
+            # Unowned rows use a valid dummy slot for dequantization and are
+            # excluded from attention in the combined workspace indices.
+            combined_indices = combined_indices.masked_fill(
+                ~owned[combined_indices.clamp(0, owned.numel() - 1)], -1
+            )
 
         # dequantize_k_cache_paged picks the reader from the layout each pool
         # reports, so the extra and SWA reads can legitimately differ (a V41
@@ -4470,14 +4650,14 @@ class DeepseekV4AttnBackend(
             )
         dequantize_k_cache_paged(
             token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
-            cache.swa_token_ids,
+            swa_token_ids,
             page_size=cache.swa_page_size,
             out=swa_slice,
             layout=token_to_kv_pool.get_swa_key_layout(),
         )
         kv = workspace
 
-        o, _, _ = flash_mla_sparse_fwd(
+        o, _, lse = flash_mla_sparse_fwd(
             q=q_flat,
             kv=kv,
             indices=combined_indices.unsqueeze(1),
@@ -4486,7 +4666,7 @@ class DeepseekV4AttnBackend(
             attn_sink=attn_sink,
             topk_length=combined_lens,
         )
-        return o
+        return o, lse
 
     def _prepare_q8kv8_q_and_sink(
         self,

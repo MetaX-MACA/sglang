@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     get_swa_ring_size,
     resolve_compress_state_ring_size,
 )
+from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     get_minimax_sparse_index_dtype,
@@ -57,6 +58,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
     max_speculative_num_draft_tokens,
@@ -1269,13 +1271,55 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self.bytes_per_swa_token = self._get_bytes_per_swa_token()
         self.bytes_per_full_token = self._get_bytes_per_full_token()
         if self.is_speculative and not self.encoder_replay:
-            # Reserve the draft worker by inflating per-token bytes by
-            # (target+draft)/target, as scale_kv_cell_size_per_token_for_dflash does.
-            draft_layers = 1
-            target_layers = self.num_layers_total
-            self._spec_infl = (target_layers + draft_layers) / target_layers
-            self.bytes_per_full_token *= self._spec_infl
-            self.bytes_per_swa_token *= self._spec_infl
+            if (
+                get_platform().is_maca
+                and not self._unified
+                and kvc.spec_algorithm.is_dspark()
+            ):
+                # DSpark shares logical SWA slots with the target, but its
+                # draft layers each keep an unsharded SWA pool, without C4/C128.
+                from sglang.srt.speculative.dspark_components.dspark_config import (
+                    parse_dspark_draft_config,
+                )
+
+                draft_hf_config = kvc.spec_aux_config.draft_model_config.hf_config
+                stage_ids = parse_dspark_draft_config(
+                    draft_hf_config=draft_hf_config
+                ).target_layer_ids
+                # Match DeepseekV4ForCausalLMDSpark.num_stages. Bundled
+                # checkpoints retain the target's num_hidden_layers (e.g. 43).
+                draft_layers = (
+                    len(stage_ids)
+                    if stage_ids is not None
+                    else int(getattr(draft_hf_config, "num_nextn_predict_layers", 1) or 1)
+                )
+                assert draft_layers > 0, "DSpark draft layer count is required"
+                _, draft_dtype = configure_kv_cache_dtype(
+                    server_args_kv_cache_dtype=self.kv_cache_dtype_str,
+                    speculative_draft_kv_cache_dtype=(
+                        get_spec().speculative_draft_kv_cache_dtype
+                    ),
+                    model=None,
+                    model_dtype=kvc.spec_aux_config.draft_model_config.dtype,
+                    is_draft_worker=True,
+                    is_dflash=True,
+                    speculative_draft_attention_backend=(
+                        get_spec().speculative_draft_attention_backend
+                    ),
+                )
+                self.bytes_per_swa_token += draft_layers * (
+                    self._get_paged_kv_bytes_per_token(
+                        dcp_size=1, kv_cache_dtype=draft_dtype
+                    )
+                )
+                self.bytes_per_full_token = self._get_bytes_per_full_token()
+            else:
+                # Retain the existing estimate for the other draft layouts.
+                draft_layers = 1
+                target_layers = self.num_layers_total
+                self._spec_infl = (target_layers + draft_layers) / target_layers
+                self.bytes_per_full_token *= self._spec_infl
+                self.bytes_per_swa_token *= self._spec_infl
 
         # Speculative online c128 writes each verified prefix into a separate
         # request-scoped bank, then commits only the accepted prefix.
@@ -1389,9 +1433,27 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         headroom = self.swa_prefix_tails * (self.sliding_window_size + self.page_size)
         return ceil_align(cap + headroom, self.page_size)
 
-    def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
-        if self.kv_cache_dtype is torch.bfloat16 and not self._unified:
-            return (self.qk_nope_head_dim + self.qk_rope_head_dim) * 2
+    def _get_paged_kv_bytes_per_token(
+        self,
+        compress_ratio: int = 0,
+        *,
+        dcp_size: Optional[int] = None,
+        kv_cache_dtype: Optional[torch.dtype] = None,
+    ) -> float:
+        if dcp_size is None:
+            dcp_size = get_parallel().attn_dcp_size if get_platform().is_maca else 1
+        if kv_cache_dtype is None:
+            kv_cache_dtype = self.kv_cache_dtype
+        if kv_cache_dtype is torch.bfloat16 and not self._unified:
+            row_bytes = (self.qk_nope_head_dim + self.qk_rope_head_dim) * 2
+            if get_platform().is_maca:
+                # The paged pool shards SWA/C4/C128 payloads, not the indexer
+                # or compressor state. Those are budgeted separately.
+                shards = dcp_size
+                if compress_ratio and get_memory().enable_hierarchical_cache:
+                    shards = min(shards, self.page_size // compress_ratio)
+                row_bytes /= shards
+            return row_bytes
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
@@ -1408,11 +1470,17 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 layout, compress_ratio, compressed_option
             )
             page_size = self.page_size // compress_ratio
-        if self.kv_cache_dtype is torch.int8:
+        if kv_cache_dtype is torch.int8:
             if layout.value not in ("v4", "v41_int8"):
                 raise ValueError("INT8 main KV requires V4/v41_int8 packed pages")
+            physical_page_size = page_size
+            if dcp_size > 1 and get_memory().enable_hierarchical_cache:
+                dcp_size = min(dcp_size, page_size)
+                physical_page_size //= dcp_size
             return (
-                kv_cache_page_bytes(layout, self.kv_cache_dtype, page_size) / page_size
+                kv_cache_page_bytes(layout, kv_cache_dtype, physical_page_size)
+                / physical_page_size
+                / dcp_size
             )
         return layout.page_bytes(page_size) / page_size
 

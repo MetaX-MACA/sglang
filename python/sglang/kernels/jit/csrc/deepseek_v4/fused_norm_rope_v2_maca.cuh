@@ -508,6 +508,7 @@ FLASHMLA_KERNEL void fused_norm_rope_flashmla(const FusedNormRopeStoreParams par
   } else {
     static_assert(host::dependent_false_v<DType>, "Unsupported Mode");
   }
+  if (out_loc < 0) return;
   const auto freqs_cis = params.freqs_cis + position * kRopeDim;
 
   PDLWaitPrimary<kUsePDL>();
