@@ -140,6 +140,9 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
+from sglang.srt.model_executor.model_interfaces import (
+    LanguageModelInputPreparation,
+)
 from sglang.srt.model_executor.runner import (
     compile_in_capture_mode,
     get_is_capture_mode,
@@ -5282,7 +5285,7 @@ class DeepseekV4Model(nn.Module):
         return hidden_states, pre_hc_head
 
 
-class DeepseekV4ForCausalLM(nn.Module):
+class DeepseekV4ForCausalLM(nn.Module, LanguageModelInputPreparation):
     supports_cuda_vmm_feature_transport = True
 
     def __init__(
