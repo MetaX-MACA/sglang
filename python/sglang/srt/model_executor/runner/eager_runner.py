@@ -50,6 +50,7 @@ from sglang.srt.model_executor.forward_context import (
     get_req_to_token_pool,
     get_token_to_kv_pool,
 )
+from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     enable_tc_piecewise_cuda_graph,
@@ -465,14 +466,23 @@ class EagerRunner(BaseRunner):
         """
         model = self.model_runner.model
 
+        input_ids = forward_batch.input_ids
         if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
             input_embeds, positions, model_kwargs = prepare_inputs(
                 forward_batch, **kwargs
             )
         else:
             input_embeds = kwargs.get("input_embeds")
+            # Prepare multimodal embeddings and model IDs in global token order.
+            # The image span still carries the scheduler's MM_PAD_SHIFT_VALUE +
+            # hash sentinels here; embedding those ids directly silently turns
+            # the whole span into zero rows (CCPM-10974). Mirrors upstream
+            # sgl-project/sglang#40333.
+            input_ids, input_embeds = prepare_language_model_inputs(
+                model, input_ids, forward_batch, input_embeds
+            )
             if input_embeds is None:
-                input_embeds = model.get_input_embeddings()(forward_batch.input_ids)
+                input_embeds = model.get_input_embeddings()(input_ids)
             positions = forward_batch.positions
             model_kwargs = {}
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
@@ -482,7 +492,7 @@ class EagerRunner(BaseRunner):
             input_embeds,
             positions,
             forward_batch,
-            forward_batch.input_ids,
+            input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
             model_kwargs["input_embeds"] = sharded_input_embeds
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
@@ -580,7 +590,6 @@ class EagerRunner(BaseRunner):
             # DSpark aux capture is on, else it overrides the packed aux.
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
-        input_ids = forward_batch.input_ids
         logits_metadata = forward_batch
         if tail is not None:
             # Mirrors the implementation in DeepseekV4Model::forward()
