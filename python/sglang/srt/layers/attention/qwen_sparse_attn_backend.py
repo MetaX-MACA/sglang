@@ -196,8 +196,14 @@ class QwenSparseAttnBackend(AttentionBackend):
                 MacaQSAPagedAttention,
             )
 
-            self._external_qsa = MacaQSAPagedAttention()
-            logger.info("External qwen_sparse_attn paged QSA kernel enabled")
+            try:
+                self._external_qsa = MacaQSAPagedAttention()
+            except ModuleNotFoundError as e:
+                if e.name != "qwen_sparse_attn":
+                    raise
+                logger.warning("qwen_sparse_attn is not installed; using built-in QSA")
+            else:
+                logger.info("External qwen_sparse_attn paged QSA kernel enabled")
         self.token_to_kv_pool = getattr(runner, "token_to_kv_pool", None)
         self.device = getattr(runner, "device", None)
         model_config = getattr(runner, "model_config", None)
