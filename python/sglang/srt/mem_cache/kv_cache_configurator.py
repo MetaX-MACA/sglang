@@ -2415,6 +2415,7 @@ class KVCacheConfigurator:
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
             )
+
         token_to_kv_pool = pool_class(
             page_size=self.pool_page_size,
             size=max_total_num_tokens,
@@ -3177,13 +3178,13 @@ def calculate_mla_kv_cache_dim(
     ):
         return kv_cache_dim
 
-    # CUDA TileLang uses raw FP8 rows without per-block scales. Argument
-    # validation requires both consumers to use the same TileLang layout.
-    if (
-        get_exec().kernel.dsa_prefill_backend == "tilelang"
-        and get_exec().kernel.dsa_decode_backend == "tilelang"
-    ):
-        return kv_cache_dim
+    # # CUDA TileLang uses raw FP8 rows without per-block scales. Argument
+    # # validation requires both consumers to use the same TileLang layout.
+    # if (
+    #     get_exec().kernel.dsa_prefill_backend == "tilelang"
+    #     and get_exec().kernel.dsa_decode_backend == "tilelang"
+    # ):
+    #     return kv_cache_dim
 
     quant_block_size = DSATokenToKVPool.quant_block_size
 
