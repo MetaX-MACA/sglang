@@ -13,9 +13,14 @@ dense layer 0 is dropped — dense attention happens only in the window):
   every layer (layer 0 included) runs sparse.
 * Other layers build a fresh sampling plan on steps ``dense_steps+1,
   dense_steps+1+interval, ...`` (default every 4) and REUSE it between
-  refreshes, exactly like the reference ``VideoAttention.attend``. Plans are
-  kept in pinned host RAM so the video model fits on one GPU (reference
-  ``_store_plan``); each layer's pinned storage is allocated once and reused.
+  refreshes, exactly like the reference ``VideoAttention.attend``. Plans
+  are streamed dit-layerwise-offload style: each build is staged D2H once
+  into pinned host RAM, the first sparse layer's plan stays resident in
+  HBM, and while layer x infers with its plan, layer x+1's plan is
+  H2D-prefetched on a side stream into a small preallocated device ring.
+  Reloads overlap compute, the steady state performs no allocation, and
+  only the resident plan plus the ring sit in HBM (keeping every layer's
+  plan resident OOMs single-GPU long-sequence runs).
 * Video tokens are regrouped into 4x4x4 spatio-temporal cubes inside the
   attention call (reference ``use_cube_layout``): the permutation is applied
   after RoPE and undone on the output, so KV4 fine blocks pool a local
@@ -209,6 +214,174 @@ class AbAttentionMetadataBuilder(AttentionMetadataBuilder):
         )
 
 
+# Device plans the H2D prefetches ping-pong through. Three slots: the one
+# being written next, the one being consumed now, and one layer of slack.
+_PLAN_RING_SLOTS = 3
+
+
+class _PlanStreamer:
+    """Streams sampling plans into HBM, dit-layerwise-offload style.
+
+    Each built plan is staged D2H once into a per-layer pinned host slot
+    (``publish``; the copy runs on a side stream so it overlaps compute).
+    The first layer to publish under a (plan_epoch, anchor) tag keeps its
+    plan resident in HBM — the head of every later pass has no earlier
+    layer to overlap its load with. Every other layer's plan is copied
+    H2D on the side stream while the previous layer infers. The copies
+    land in a small ring of preallocated device plans, so the reuse path
+    allocates nothing. That matters on MACA: freeing a block whose last
+    use was on another stream leaves it reserved-but-unusable (measured:
+    one 78-layer wave of per-prefetch allocations stranded ~26 GiB that
+    way). Steady state is one resident plan plus the ring.
+    """
+
+    def __init__(self) -> None:
+        self._tag: tuple[int, int] | None = None
+        self._order: list[str] = []            # publish order == exec order
+        self._slots: dict[str, SamplePlan] = {}  # pinned host storage
+        self._first_key: str | None = None
+        self._resident: SamplePlan | None = None  # first key's HBM plan
+        self._pending: tuple[str, SamplePlan, Any] | None = None
+        self._side: Any = None                 # side stream
+        self._keep: list[SamplePlan] = []      # refs vs allocator races
+        self._ring: list[SamplePlan] | None = None  # H2D prefetch targets
+        self._ring_pos: int = 0
+
+    def _drop_pending(self) -> None:
+        """Drop an unconsumed prefetch. Its ring slot is handed out again
+        only behind a side.wait_stream(compute) join at the next prefetch,
+        so no event wait is needed here (ring slots are never freed)."""
+        self._pending = None
+
+    def _invalidate(self) -> None:
+        """Reset per-tag state on a new (plan_epoch, anchor) wave."""
+        self._drop_pending()
+        self._resident = None
+        self._first_key = None
+        self._order = []
+
+    def publish(self, key: str, tag: tuple[int, int], plan: SamplePlan) -> None:
+        """Stage a freshly built plan D2H; the first key stays resident."""
+        if self._tag != tag:
+            self._invalidate()
+            self._tag = tag
+        if key not in self._order:
+            self._order.append(key)
+        slot = self._slots.get(key)
+        if slot is None or any(
+            s.shape != t.shape or s.dtype != t.dtype
+            for s, t in zip(slot, plan)
+        ):
+            slot = SamplePlan(
+                *(torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+                  for t in plan)
+            )
+            self._slots[key] = slot
+        dev_mod = torch.get_device_module()
+        side = self._side_stream()
+        # the plan was produced on the compute stream; the D2H below must
+        # wait for those kernels (layerwise-offload prefetch issue pattern)
+        side.wait_stream(dev_mod.current_stream())
+        with dev_mod.stream(side):
+            for storage, tensor in zip(slot, plan):
+                storage.copy_(tensor, non_blocking=True)
+        for tensor in plan:
+            # keep the plan's storage live until the staging copy completes
+            tensor.record_stream(side)
+        # belt and suspenders on top of record_stream: keep the last two
+        # staged plans referenced
+        self._keep.append(plan)
+        del self._keep[:-2]
+        if self._ring is None or any(
+            r.shape != t.shape or r.dtype != t.dtype
+            for r, t in zip(self._ring[0], plan)
+        ):
+            # (re)build the device ring the H2D prefetches ping-pong
+            # through — only when the plan shape changes (new request /
+            # sequence length). Dropping an old ring needs no join: every
+            # ring slot's last side-stream write was already waited on by
+            # its consumer (wait_event in acquire), so later default-stream
+            # work — including any new allocation touching the freed
+            # blocks — is ordered behind it.
+            self._ring = [
+                SamplePlan(
+                    *(torch.empty(t.shape, dtype=t.dtype, device=t.device)
+                      for t in plan)
+                )
+                for _ in range(_PLAN_RING_SLOTS)
+            ]
+            self._ring_pos = 0
+        if self._first_key is None:
+            self._first_key = key
+            self._resident = plan
+
+    def _side_stream(self):
+        if self._side is None:
+            self._side = torch.get_device_module().Stream()
+        return self._side
+
+    def _prefetch(self, key: str, device: torch.device) -> None:
+        """Issue key's H2D into the next ring slot, on the side stream."""
+        slot = self._slots.get(key)
+        ring = self._ring
+        if slot is None or ring is None:
+            return
+        dev_mod = torch.get_device_module()
+        side = self._side_stream()
+        dev = ring[self._ring_pos]
+        self._ring_pos = (self._ring_pos + 1) % len(ring)
+        # this slot's previous consumer ran on the compute stream and was
+        # enqueued before this call (layer x's kernels precede layer x+1's
+        # acquire); wait_stream orders the overwrite behind all of them.
+        side.wait_stream(dev_mod.current_stream())
+        with dev_mod.stream(side):
+            for dst, src in zip(dev, slot):
+                dst.copy_(src, non_blocking=True)
+            done = dev_mod.Event()
+            done.record(side)
+        self._pending = (key, dev, done)
+
+    def _prefetch_next(self, key: str, device: torch.device) -> None:
+        """Prefetch the key that follows `key` in execution order."""
+        if key not in self._order:
+            return
+        nxt = self._order.index(key) + 1
+        if nxt >= len(self._order):
+            return  # wraps to the first key, which stays resident
+        self._prefetch(self._order[nxt], device)
+
+    def acquire(
+        self, key: str, tag: tuple[int, int], device: torch.device
+    ) -> SamplePlan | None:
+        """Return key's plan on `device`, or None when it must be rebuilt.
+
+        The steady path never host-blocks: the prefetched copy is joined
+        to the compute stream with wait_event, and its destination is a
+        persistent ring slot — nothing on this path is ever freed.
+        """
+        # _order holds exactly the keys published under the current tag
+        # (_slots persists across tags, so it must not gate the fallback)
+        if self._tag != tag or key not in self._order:
+            return None
+        if key == self._first_key and self._resident is not None:
+            plan = self._resident
+        elif self._pending is not None and self._pending[0] == key:
+            dev_mod = torch.get_device_module()
+            _, dev, done = self._pending
+            # orders the side-stream copy before the consuming kernels
+            dev_mod.current_stream().wait_event(done)
+            plan = dev
+            self._pending = None
+        else:
+            # out-of-order access (order capture missed): blocking reload
+            self._drop_pending()
+            plan = SamplePlan(*(t.to(device) for t in self._slots[key]))
+        self._prefetch_next(key, device)
+        return plan
+
+
+_PLAN_STREAMER = _PlanStreamer()
+
 class AbAttentionImpl(AttentionImpl):
 
     def __init__(
@@ -235,47 +408,17 @@ class AbAttentionImpl(AttentionImpl):
             )
         self.prefix = prefix
         self.layer_idx = self._get_layer_idx(prefix)
-        # Plan slot for this (tower, layer): impl instances are per attention
-        # module and each Wan2.2 tower is a separate module tree, so instance
-        # state is already keyed by (tower, layer). Wan's two sequential CFG
-        # calls share one plan, matching the reference schedule.
-        self._plan_epoch = -1
-        self._plan_anchor: int | None = None
-        self._plan_device: SamplePlan | None = None
-        self._plan_host: SamplePlan | None = None
+        # Sampling plans live in the shared _PLAN_STREAMER, keyed by this
+        # impl's prefix (unique per (tower, layer): impl instances are per
+        # attention module and each Wan2.2 tower is a separate module tree).
+        # Wan's two sequential CFG calls share one plan per tower, matching
+        # the reference schedule.
 
     def _get_layer_idx(self, prefix: str) -> int:
         parts = prefix.split(".")
         if len(parts) < 3:
             raise ValueError(f"Invalid prefix for AbAttentionImpl: {prefix}")
         return int(parts[-3])
-
-    # -- plan store / reload (reference _store_plan) -----------------------
-
-    def _store_plan(self, plan: SamplePlan) -> None:
-        """Stage the plan into pinned RAM, reusing the existing storage.
-
-        The pinned storage is allocated once per layer and kept for the whole
-        server lifetime (no alloc/free churn); it is reallocated only when
-        the request shape changes.
-        """
-        host = self._plan_host
-        if host is None or any(
-            s.shape != t.shape or s.dtype != t.dtype
-            for s, t in zip(host, plan)
-        ):
-            host = SamplePlan(
-                *(torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
-                  for t in plan)
-            )
-            self._plan_host = host
-        for storage, tensor in zip(host, plan):
-            storage.copy_(tensor, non_blocking=True)
-
-    def _load_plan(self, device: torch.device) -> SamplePlan:
-        return SamplePlan(
-            *(t.to(device, non_blocking=True) for t in self._plan_host)
-        )
 
     # -- forward -----------------------------------------------------------
 
@@ -307,22 +450,18 @@ class AbAttentionImpl(AttentionImpl):
         interval = max(1, attn_metadata.refresh_interval)
         anchor = base + (step - base) // interval * interval
 
-        plan = None
-        if (
-            self._plan_host is not None
-            and self._plan_epoch == attn_metadata.plan_epoch
-            and self._plan_anchor == anchor
-        ):
-            plan = self._load_plan(q.device)
+        plan = _PLAN_STREAMER.acquire(
+            self.prefix, (attn_metadata.plan_epoch, anchor), q.device
+        )
         if plan is None:
             seed = 42 + self.layer_idx * 1_000_003 + anchor * 97
             plan = _ab.build_plan(
                 q_cube, k_cube,
                 sample_pages=attn_metadata.sample_pages, seed=seed,
             )
-            self._store_plan(plan)
-            self._plan_epoch = attn_metadata.plan_epoch
-            self._plan_anchor = anchor
+            _PLAN_STREAMER.publish(
+                self.prefix, (attn_metadata.plan_epoch, anchor), plan
+            )
             logger.debug(
                 "AB layer %s step %s: built plan (anchor %s, pages %s)",
                 self.layer_idx, step, anchor, attn_metadata.sample_pages,
