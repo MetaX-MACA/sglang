@@ -87,6 +87,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -131,6 +132,7 @@ from sglang.srt.utils.common import (
     LazyValue,
     add_prefix,
     align_packed_tensor_size,
+    is_maca,
     log_info_on_rank0,
     make_layers,
     set_weight_attrs,
@@ -358,11 +360,12 @@ class Glm5NextLinearAttention(nn.Module):
         quant_config: Optional[QuantizationConfig],
         prefix: str,
         *fused_projs: str,
+        w8a8_inputs: bool = False,
     ) -> bool:
         if get_lora().enable_lora or get_lora().lora_paths:
             return False
         if quant_config is None:
-            return True
+            return not w8a8_inputs
         from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 
         if isinstance(quant_config, W8A8Int8Config):
@@ -370,15 +373,15 @@ class Glm5NextLinearAttention(nn.Module):
                 should_ignore_layer,
             )
 
-            # W8A8Int8Config has no packed mapping for qkv_proj: check the BF16
-            # source projections (q/k/v unpacked) against the ignore list
-            # directly.
+            # Check the original projection names before constructing a fused layer.
+            # W8A8 packs six quantized inputs while the two B projections stay BF16.
             return all(
                 should_ignore_layer(
                     f"{prefix}.{n}",
                     ignore=quant_config.ignore,
                     fused_mapping=quant_config.packed_modules_mapping,
                 )
+                == (not w8a8_inputs or n in ("f_b_proj", "g_b_proj"))
                 for n in (
                     "q_proj",
                     "k_proj",
@@ -390,7 +393,7 @@ class Glm5NextLinearAttention(nn.Module):
                     "g_b_proj",
                 )
             )
-        if quant_config.get_name() not in {
+        if w8a8_inputs or quant_config.get_name() not in {
             "fp8",
             "mxfp8",
             "modelopt_fp8",
@@ -451,7 +454,12 @@ class Glm5NextLinearAttention(nn.Module):
         self.conv_size = config.linear_attn_config["short_conv_kernel_size"]
 
         self._fused_qkvbfg_original_n = None
-        self.do_fuse_qkvbfg = self._can_fuse_proj(
+        fuse_w8a8 = (
+            is_maca()
+            and envs.MX_ENABLE_KDA_PROJECTION_FUSION.get()
+            and self._can_fuse_proj(quant_config, prefix, w8a8_inputs=True)
+        )
+        self.do_fuse_qkvbfg = fuse_w8a8 or self._can_fuse_proj(
             quant_config, prefix, "fused_qkvbfg_a_proj", "fused_fg_b_proj"
         )
         self.fuse_bfg = not self.do_fuse_qkvbfg and self._can_fuse_proj(
@@ -479,7 +487,7 @@ class Glm5NextLinearAttention(nn.Module):
                 self.qkvb_sizes,
                 self.fg_sizes + ([pad_n] if pad_n else []),
                 # Eligibility is resolved using the original projection names.
-                quant_config=None,
+                quant_config=quant_config if fuse_w8a8 else None,
                 prefix=f"{prefix}.fused_qkvbfg_a_proj",
                 tp_rank=head_shard_rank,
                 tp_size=head_shard_size,
@@ -662,7 +670,11 @@ class Glm5NextLinearAttention(nn.Module):
     def _zero_fused_qkvbfg_pad(self) -> None:
         """Zero the never-loaded padding rows of the fused projection weight."""
         if self.do_fuse_qkvbfg and self._fused_qkvbfg_original_n is not None:
-            self.fused_qkvbfg_a_proj.weight.data[self._fused_qkvbfg_original_n :].zero_()
+            projection = self.fused_qkvbfg_a_proj
+            tail = slice(self._fused_qkvbfg_original_n, None)
+            projection.weight.data[tail].zero_()
+            if hasattr(projection, "weight_scale"):
+                projection.weight_scale.data[tail].fill_(1)
 
     def forward_qkvbfg_fused(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
@@ -843,6 +855,12 @@ class Glm5NextDecoderLayer(nn.Module):
             packed_quant=packed_quant,
             packed_size=align_packed_tensor_size(config.hidden_size),
         )
+        self.use_mega_mhc = (
+            self.config.mhc
+            and not is_nextn
+            and is_maca()
+            and envs.MX_ENABLE_GLM5_NEXT_MEGA_MHC.get()
+        )
 
         if self.config.mhc:
             hc_mult = config.hc_mult
@@ -866,7 +884,7 @@ class Glm5NextDecoderLayer(nn.Module):
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
         residual = PLAIN_RESIDUAL
         if self.config.mhc:
-            residual = MHCState(
+            self.mhc_state = MHCState(
                 hc_mult=config.hc_mult,
                 hc_attn_pre=self.hc_attn_pre,
                 hc_ffn_pre=self.hc_ffn_pre,
@@ -877,7 +895,8 @@ class Glm5NextDecoderLayer(nn.Module):
                     else None
                 ),
                 is_last_layer=terminal,
-            ).layer_residual()
+            )
+            residual = self.mhc_state.layer_residual()
         self.attn_boundary, self.ffn_boundary = make_stages(
             (
                 declare_attn(
@@ -987,6 +1006,77 @@ class Glm5NextDecoderLayer(nn.Module):
             norm_fused,
         )
 
+    def _mega_mhc_attn_to_mlp(
+        self, hidden_states, residual, h_res, h_post, out_norm_weight, out_norm_eps
+    ):
+        fused = self._mega_mhc_boundary(hidden_states, residual, h_res, h_post)
+        if fused is None and is_cross_layer_mhc_fusion_enabled():
+            return self.hc_ffn_post_pre(
+                hidden_states, residual, h_res, h_post, out_norm_weight, out_norm_eps
+            )
+        return fused
+
+    def _mega_mhc_mlp_to_attn(self, hidden_states, residual, h_res, h_post):
+        fused = self._mega_mhc_boundary(
+            hidden_states, residual, h_res, h_post, attention_input=True
+        )
+        if fused is None:
+            return None
+        layer_input, next_residual, next_comb, next_post, _ = fused
+        self.mhc_state.prepared_attention = (
+            next_residual, layer_input, next_comb, next_post
+        )
+        return next_residual
+
+    def _mega_mhc_boundary(
+        self, hidden_states, residual, h_res, h_post, *, attention_input=False
+    ):
+        num_tokens, hidden_size = hidden_states.shape
+        hc_mult = self.config.hc_mult
+        norm = self.input_layernorm if attention_input else self.post_attention_layernorm
+        # Match the native MACA backend's hidden size and residual stream limits.
+        if (
+            not 0 < num_tokens <= (1 << 20)
+            or hc_mult != 4
+            or not 0 < hidden_size <= 7424
+            or hidden_size % 512 != 0
+            or self.config.hc_sinkhorn_iters < 1
+            or hidden_states.dtype != torch.bfloat16
+            or residual.dtype != torch.bfloat16
+            or norm.weight.dtype != torch.bfloat16
+        ):
+            return None
+
+        from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
+
+        fused = mhc_mega_boundary(
+            x=hidden_states.contiguous(),
+            residual=residual.view(num_tokens, hc_mult, hidden_size).contiguous(),
+            post=h_post.view(num_tokens, hc_mult).contiguous(),
+            comb=h_res.view(num_tokens, hc_mult, hc_mult).contiguous(),
+            fn=self.hc_attn_fn if attention_input else self.hc_ffn_fn,
+            scale=self.hc_attn_scale if attention_input else self.hc_ffn_scale,
+            base=self.hc_attn_base if attention_input else self.hc_ffn_base,
+            pre=None,
+            norm=norm,
+            rms_eps=self.config.rms_norm_eps,
+            hc_eps=self.config.hc_eps,
+            sinkhorn_iters=self.config.hc_sinkhorn_iters,
+            fused_quant=norm.fused_quant,
+            packed_quant=norm.fused_quant and norm.packed_quant,
+            packed_size=norm.packed_size if norm.packed_quant else None,
+        )
+        if fused is None:
+            return None
+        next_residual, layer_input, _, next_post, next_comb = fused
+        return (
+            layer_input,
+            next_residual.flatten(1),
+            next_comb.flatten(1),
+            next_post,
+            True,
+        )
+
     def hc_post(self, hidden_states, residual, h_res, h_post):
         assert self.config.mhc, "hc_post is only valid when config.mhc=True"
         return _hc_post_fn(
@@ -1013,6 +1103,7 @@ class Glm5NextDecoderLayer(nn.Module):
         gemm_output_zero_allocator: BumpAllocator = None,
         prev_topk_indices: Optional[torch.Tensor] = None,
         capture_output=None,
+        next_mhc_layer: Optional["Glm5NextDecoderLayer"] = None,
     ):
         hidden_states_orig = residual_access.buffer(hidden_states)
 
@@ -1036,8 +1127,24 @@ class Glm5NextDecoderLayer(nn.Module):
             topk_indices = None
         get_attn_tp_context().clear_attn_inputs()
 
+        use_mega_mhc = False
+        if self.use_mega_mhc and hidden_states.is_cuda and not torch.compiler.is_compiling():
+            mode = forward_batch.forward_mode
+            use_mega_mhc = mode.is_decode() or mode.is_target_verify() or (
+                mode.is_extend_without_speculative()
+                and not get_is_capture_mode()
+                and not torch.cuda.is_current_stream_capturing()
+            )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        if use_mega_mhc:
+            default_boundary = self.mhc_state.hc_ffn_post_pre
+            self.mhc_state.hc_ffn_post_pre = self._mega_mhc_attn_to_mlp
+            try:
+                hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+            finally:
+                self.mhc_state.hc_ffn_post_pre = default_boundary
+        else:
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, Glm5NextMLP):
             gemm_output_zero_allocator = None
@@ -1059,7 +1166,14 @@ class Glm5NextDecoderLayer(nn.Module):
                 forward_batch,
                 gemm_output_zero_allocator,
             )
-        hidden_states = ffn_exit.finish(hidden_states)
+        if use_mega_mhc and next_mhc_layer is not None:
+            self.mhc_state.hc_mlp_to_attn = next_mhc_layer._mega_mhc_mlp_to_attn
+            try:
+                hidden_states = ffn_exit.finish(hidden_states)
+            finally:
+                self.mhc_state.hc_mlp_to_attn = None
+        else:
+            hidden_states = ffn_exit.finish(hidden_states)
 
         return (hidden_states, topk_indices)
 
@@ -1234,6 +1348,9 @@ class Glm5NextModel(nn.Module):
                 normal_end_layer = normal_start_layer = 0
         aux_hidden_states = AuxHiddenStateList()
         topk_indices = None
+        fuse_mhc_attn_input = (
+            self.config.mhc and envs.MX_ENABLE_GLM5_NEXT_MEGA_MHC_ATTN_INPUT.get()
+        )
         for i in range(normal_start_layer, normal_end_layer):
             # NOTE: torch dynamo does not support graph break in context manager
             ctx = (
@@ -1260,6 +1377,11 @@ class Glm5NextModel(nn.Module):
                     zero_allocator,
                     gemm_output_zero_allocator,
                     prev_topk_indices=topk_indices,
+                    next_mhc_layer=(
+                        self.layers[i + 1]
+                        if fuse_mhc_attn_input and i + 1 < normal_end_layer
+                        else None
+                    ),
                     capture_output=capture_output
                     if i in self.layers_to_capture
                     else None,
@@ -1353,7 +1475,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         text_config.hidden_size,
                         quant_config=quant_config,
                         prefix=add_prefix("lm_head", prefix),
-                        use_attn_tp_group=get_parallel().enable_dp_lm_head,
+                        use_attn_tp_group=(
+                            get_parallel().enable_dp_lm_head
+                            and get_parallel().lm_head_tp_size <= 1
+                        ),
+                        use_lm_head_tp_group=get_parallel().lm_head_tp_size > 1,
                     )
             else:
                 self.lm_head = PPMissingLayer()

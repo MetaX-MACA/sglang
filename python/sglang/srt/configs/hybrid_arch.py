@@ -133,6 +133,15 @@ def glm5_next_config(model_config: ModelConfig):
     return None
 
 
+def uses_glm5_next_pd_kv_only_cache(model_config, disagg, speculative_algorithm) -> bool:
+    return (
+        disagg.disaggregation_mode == "decode"
+        and disagg.disaggregation_decode_enable_radix_cache
+        and speculative_algorithm in ("NEXTN", "EAGLE")
+        and glm5_next_config(model_config) is not None
+    )
+
+
 def hybrid_kda_config(model_config: ModelConfig):
     return kimi_linear_config(model_config) or glm5_next_config(model_config)
 

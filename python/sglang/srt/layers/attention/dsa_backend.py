@@ -3175,12 +3175,22 @@ class DeepseekSparseAttnBackend(
         )
 
     @property
+    def _dequantize_flashmla_kpool_fp8(self) -> bool:
+        return (
+            is_maca()
+            and self.dsa_index_kpool > 1
+            and self.dsa_kv_cache_store_fp8
+            and envs.MX_ENABLE_NSA_FP8_KV_STORE.get()
+        )
+
+    @property
     def _use_triton_flashmla_kv(self) -> bool:
         # The upstream FP8 FlashMLA ABI does not interpret INT8 packed values.
         # MACA keeps its vendor path unless the correctness fallback is enabled.
         return (self.dsa_kv_cache_store_int8 and not is_maca()) or (
             self.dsa_kv_cache_is_quantized
             and envs.SGLANG_DSA_TRITON_FLASHMLA_KV.get()
+            and not self._dequantize_flashmla_kpool_fp8
         )
 
     def _forward_flashmla_kv_maca(
@@ -3210,7 +3220,11 @@ class DeepseekSparseAttnBackend(
         # (656 bytes per row). No-RoPE INT8 rows occupy only 528 bytes.
         native_int8 = self.dsa_kv_cache_store_int8 and self.qk_rope_head_dim == 64
         if (self.dsa_kv_cache_store_int8 and not native_int8) or (
-            kv_cache_is_fp8 and not _support_fp8_mma(torch.cuda.current_device())
+            kv_cache_is_fp8
+            and (
+                self._dequantize_flashmla_kpool_fp8
+                or not _support_fp8_mma(torch.cuda.current_device())
+            )
         ):
             kv_cache, page_table_1 = _dequantize_selected_kv_cache_for_flashmla_kv(
                 kv_cache, page_table_1, self.real_page_size
@@ -3243,13 +3257,15 @@ class DeepseekSparseAttnBackend(
         #     kv_cache = quantize_k_cache(kv_cache)
 
         indices = page_table_1.unsqueeze(1)
-        assert (
-            indices.shape[-1] == self.dsa_index_topk
-        )  # requirement of FlashMLA decode kernel
-
-        flashmla_opt = get_bool_env_var("MX_ENABLE_FLASH_MLA_OPT", default="true")
+        index_width = self.dsa_index_topk
         # The vendor ABI uses the same packed-cache flag for FP8 and INT8.
         packed_kv = kv_cache_is_fp8 or native_int8
+        if self.dsa_index_kpool > 1 and not packed_kv:
+            # MACA sparse decode accepts the tail-extended width and masks -1.
+            index_width += self.dsa_index_kpool - 1
+        assert indices.shape[-1] == index_width
+
+        flashmla_opt = get_bool_env_var("MX_ENABLE_FLASH_MLA_OPT", default="true")
         if flashmla_opt:
             decode_mask = (indices != -1).all(dim=-1, keepdim=True)
             o, _ = flash_mla_with_kvcache(
@@ -4169,6 +4185,9 @@ class DeepseekSparseAttnBackend(
 
 
 class DeepseekSparseAttnMultiStepBackend:
+    # Eager planning delegates independently to each step's backend.
+    eager_replan_per_step = True
+
     # Per-step draft decode replays from precomputed GPU metadata; opt out so
     # decide_needs_cpu_seq_lens' OR over the backends stays False.
     needs_cpu_seq_lens: bool = False

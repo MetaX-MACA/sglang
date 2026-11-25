@@ -6,7 +6,24 @@ launch. The W4A8 path consumes the INT8 row directly; other consumers receive
 the BF16 normalized row.
 """
 
+from functools import cache
+from inspect import signature
+
 import torch
+
+
+@cache
+def _glm_kernel_parameters():
+    try:
+        from deep_gemm import mega_mhc
+
+        params = signature(mega_mhc).parameters
+        backend = params.get("backend")
+        if backend is not None and backend.default == "maca_c":
+            return params
+    except (ImportError, TypeError, ValueError):
+        pass
+    return {}
 
 
 def mhc_mega_boundary(
@@ -27,6 +44,16 @@ def mhc_mega_boundary(
     packed_size=None,
     norm_weight=None,
 ):
+    # GLM uses normal mode, without the shifted pre-mix carried by DSV4.
+    normal_mode = pre is None
+    native_pack = True
+    if normal_mode:
+        params = _glm_kernel_parameters()
+        if not params or (
+            fused_quant and not {"y_int8", "y_int8_scale"}.issubset(params)
+        ):
+            return None
+        native_pack = "y_quant_pack" in params
     import deep_gemm
 
     rows, hidden = x.shape
@@ -39,7 +66,8 @@ def mhc_mega_boundary(
 
     x = x.contiguous()
     residual = residual.contiguous()
-    pre = pre.contiguous()
+    if pre is not None:
+        pre = pre.contiguous()
     post = post.contiguous()
     comb = comb.contiguous()
     fn = fn.contiguous()
@@ -53,10 +81,8 @@ def mhc_mega_boundary(
 
     updated = torch.empty_like(residual)
     normalized = torch.empty_like(x)
-    next_pre = torch.empty(
-        (rows, hc, 1), device=x.device, dtype=torch.float32
-    )
-    next_post = torch.empty_like(next_pre)
+    next_post = torch.empty((rows, hc, 1), device=x.device, dtype=torch.float32)
+    next_pre = None if normal_mode else torch.empty_like(next_post)
     next_comb = torch.empty_like(comb)
 
     if fused_quant or packed_quant:
@@ -89,10 +115,15 @@ def mhc_mega_boundary(
             (rows, packed_size), device=x.device, dtype=torch.bfloat16
         )
 
+    optional_outputs = {}
+    if not normal_mode or fused_quant:
+        optional_outputs.update(y_int8=y_int8, y_int8_scale=y_int8_scale)
+    if native_pack:
+        optional_outputs["y_quant_pack"] = packed
     deep_gemm.mega_mhc(
         x=x,
         residual=residual,
-        shifted_prev_mix=pre.unsqueeze(-1),
+        shifted_prev_mix=pre.unsqueeze(-1) if pre is not None else None,
         post_mix=post.unsqueeze(-1),
         comb_res_mix=comb,
         fn=fn,
@@ -112,11 +143,16 @@ def mhc_mega_boundary(
         new_post_mix=next_post,
         new_comb_res_mix=next_comb,
         y_bf16=normalized,
-        y_int8=y_int8,
-        y_int8_scale=y_int8_scale,
-        y_quant_pack=packed,
+        **optional_outputs,
     )
 
+    if normal_mode and fused_quant:
+        y_int8_scale = y_int8_scale.view(rows, 1)
+        if packed is not None and not native_pack:
+            packed_bytes = packed.view(torch.uint8)
+            packed_bytes[:, :hidden].copy_(y_int8.view(torch.uint8))
+            packed_bytes[:, hidden : hidden + 4].copy_(y_int8_scale.view(torch.uint8))
+            packed_bytes[:, hidden + 4 :].zero_()
     if packed_quant:
         # This is the tuple consumed by the existing DSV4 DeepEP MoE path:
         # packed transport storage, BF16 router/shared input, INT8 expert input.
@@ -128,7 +164,7 @@ def mhc_mega_boundary(
     return (
         updated,
         layer_input,
-        next_pre.squeeze(-1),
+        next_pre.squeeze(-1) if next_pre is not None else None,
         next_post.squeeze(-1),
         next_comb,
     )

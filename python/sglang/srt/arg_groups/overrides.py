@@ -432,9 +432,18 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
 @register_post_process
 def _mamba_radix_cache_resolution(view: Any) -> dict:
     """Resolve hybrid-Mamba cache settings using the current page size and overlap policy."""
+    from sglang.srt.configs.hybrid_arch import uses_glm5_next_pd_kv_only_cache
     from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
 
-    hf_config = model_config_of(view).hf_config
+    model_config = model_config_of(view)
+    if uses_glm5_next_pd_kv_only_cache(model_config, view, view.speculative_algorithm):
+        # Prefill supplies the recurrent state even on a decode KV prefix hit.
+        return {
+            "uses_mamba_radix_cache": False,
+            "mamba_radix_cache_strategy": "no_buffer",
+        }
+
+    hf_config = model_config.hf_config
     model_arch = hf_config.architectures[0]
 
     in_branch = model_arch in _MAMBA_RADIX_CACHE_ARCHS
@@ -1578,6 +1587,7 @@ def _tp_lm_head_all_to_all_default(view: Any) -> dict:
         and view.dp_size > 1
         and view.tp_size == view.dp_size
         and view.attn_cp_size == 1
+        and view.lm_head_tp_size == 1
         and not view.enable_dp_lm_head
     )
     return {"enable_tp_lm_head_all_to_all": enable}
@@ -1585,7 +1595,20 @@ def _tp_lm_head_all_to_all_default(view: Any) -> dict:
 
 @register_post_process
 def _dp_lm_head_validation(view: Any) -> dict:
-    """Require DP attention for DP LM head and TP LM-head all-to-all."""
+    """Check LM-head widths and the DP-attention communication modes."""
+    width = view.lm_head_tp_size
+    assert width >= 1 and view.tp_size % width == 0, (
+        "--lm-head-tp-size must be a positive divisor of --tp-size"
+    )
+    if width > 1 and view.enable_dp_attention:
+        ranks_per_dp = view.tp_size // view.dp_size
+        assert width % ranks_per_dp == 0 or ranks_per_dp % width == 0, (
+            "LM-head TP subgroups must align with attention DP replicas"
+        )
+    if width > 1:
+        assert not view.enable_tp_lm_head_all_to_all, (
+            "--enable-tp-lm-head-all-to-all requires the default LM-head layout"
+        )
     if view.enable_dp_lm_head:
         assert view.enable_dp_attention, (
             "Please enable dp attention when setting enable_dp_lm_head. "

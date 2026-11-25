@@ -95,11 +95,23 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                     "with --disaggregation-transfer-backend fake"
                 )
             if cfg.speculative_algorithm not in (None, "DSPARK"):
-                raise ValueError(
-                    "--disaggregation-decode-enable-radix-cache is incompatible "
-                    "with speculative decoding "
-                    f"(--speculative-algorithm {cfg.speculative_algorithm})"
+                from sglang.srt.configs.hybrid_arch import (
+                    uses_glm5_next_pd_kv_only_cache,
                 )
+
+                if not (
+                    cfg.speculative_algorithm in ("NEXTN", "EAGLE")
+                    and cfg.speculative_eagle_topk in (None, 1)
+                    and cfg.speculative_draft_model_path in (None, cfg.model_path)
+                    and uses_glm5_next_pd_kv_only_cache(
+                        model_config_of(cfg), cfg, cfg.speculative_algorithm
+                    )
+                ):
+                    raise ValueError(
+                        "--disaggregation-decode-enable-radix-cache supports "
+                        "speculative decoding with DSPARK or GLM5Next's built-in "
+                        "NEXTN (EAGLE top-k 1) draft."
+                    )
 
             if resolved_view(server_args).enable_dp_attention:
                 logger.warning(

@@ -736,6 +736,9 @@ class Envs:
     # ===================================================================
     MX_ENABLE_FUSE_RMSNORM_QUANT = EnvBool(False)
     MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL = EnvBool(False)
+    MX_ENABLE_GLM5_NEXT_MEGA_MHC = EnvBool(False)
+    MX_ENABLE_GLM5_NEXT_MEGA_MHC_ATTN_INPUT = EnvBool(False)
+    MX_ENABLE_GLM5_NEXT_TILELANG_MHC_RMSNORM = EnvBool(False)
     MX_ENABLE_FUSE_SILUMUL_QUANT = EnvBool(False)
     MX_DEEPEP_DISPATCH_PACK_ALIGN_SIZE = EnvInt(256)
     MX_ENABLE_WARMUP_OUTPUT = EnvBool(False)
@@ -752,6 +755,7 @@ class Envs:
     MX_ENABLE_FLASH_MLA_METADATA_CACHE = EnvBool(False)
     MX_ENABLE_DSA_INDEXER_GEMM_BF16 = EnvBool(False)
     MX_USE_INDEXER_LOGITS_OPT = EnvBool(True)
+    MX_ENABLE_KDA_PROJECTION_FUSION = EnvBool(False)
     MX_ENABLE_KDA_CPU_TOKENS = EnvBool(False)
     # GLM5.3 KDA (MACA): use mcoplib fused_sigmoid_gating_delta_rule_update
     # (recurrent/verify) and chunk_gated_delta_rule_fwd_h (chunk-H) kernels.
