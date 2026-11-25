@@ -96,10 +96,16 @@ from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
+from sglang.srt.models.deepseek_common.online_rotation import (
+    build_rotation,
+    check_online_rotation_weights,
+    get_online_rotation_module_config,
+)
 from sglang.srt.models.deepseek_common.utils import (
     _device_sm,
     _is_cuda,
     _use_aiter_gfx95,
+    quant_blocks_shared_experts_fusion,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
@@ -1135,6 +1141,21 @@ class Glm5NextModel(nn.Module):
         else:
             self.norm = PPMissingLayer(return_tuple=True)
 
+        rotation_config = get_online_rotation_module_config(
+            config,
+            add_prefix(
+                "prenorm_hadamard_rotation",
+                add_prefix("language_model", prefix),
+            ),
+        )
+        if rotation_config is not None and self.pp_group.is_last_rank:
+            self.prenorm_hadamard_rotation = build_rotation(rotation_config)
+            log_info_on_rank0(
+                logger, "Glm5NextModel prenorm_hadamard_rotation enabled"
+            )
+        else:
+            self.prenorm_hadamard_rotation = None
+
         self.gemm_output_zero_allocator_size = 0
         if (
             _use_aiter_gfx95
@@ -1297,7 +1318,10 @@ class Glm5NextModel(nn.Module):
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
             if not forward_batch.forward_mode.is_idle():
                 hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.norm
+                    hidden_states,
+                    forward_batch,
+                    self.norm,
+                    pre_norm=self.prenorm_hadamard_rotation,
                 )
 
         if len(aux_hidden_states) == 0:
@@ -1381,7 +1405,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             if self.num_fused_shared_experts:
                 log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
             self.model = Glm5NextModel(
-                text_config, quant_config, prefix=add_prefix("language_model", "model")
+                text_config, quant_config, prefix=add_prefix("model", prefix)
             )
             if self.pp_group.is_last_rank:
                 if self.pp_group.world_size == 1 and text_config.tie_word_embeddings:
@@ -1424,7 +1448,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             self.visual = Glm5NextVisionModel(
                 config.vision_config,
                 quant_config=quant_config,
-                prefix=add_prefix("visual", "model"),
+                prefix=add_prefix("visual", prefix),
                 use_data_parallel=self.use_data_parallel,
             )
         self.is_mrope_enabled = not self.encoder_only and "mrope_section" in (
@@ -1459,6 +1483,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
             return "No shared experts are defined in the config."
         if getattr(text_config, "n_shared_experts", None) != 1:
             return "Shared experts fusion requires exactly one shared expert."
+        if quant_blocks_shared_experts_fusion(quant_config):
+            return (
+                "Quantization keeps shared experts at a higher precision than the "
+                "routed experts, so they cannot be fused into the quantized "
+                "routed-expert path."
+            )
         if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
             first_sparse_layer = getattr(text_config, "first_k_dense_replace", 0)
             for layer_id in range(first_sparse_layer, text_config.num_hidden_layers):
@@ -1825,6 +1855,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if is_nextn:
             nextn_layer_prefix = f"model.layers.{nextn_layer_id}"
             nextn_spec_weight_names = [
+                "shared_head.prenorm_hadamard_rotation",
                 "shared_head.norm",
                 "eh_proj",
                 "enorm",
@@ -2039,6 +2070,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
             DeepseekV2WeightLoaderMixin.post_load_weights(
                 self, is_nextn=is_nextn, weight_names=weight_names
             )
+
+        if isinstance(self, nn.Module):
+            check_online_rotation_weights(self, loaded_params)
 
         missing = set(params_dict.keys()) - loaded_params
         if missing:

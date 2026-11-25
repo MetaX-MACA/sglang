@@ -1272,6 +1272,7 @@ def invoke_fused_moe_kernel(
         )
         EM = sorted_token_ids.shape[0]
         B = B.view(dtype=torch.quint4x2)
+        C1 = C.view(-1, C.size(-1)).contiguous()
         gemm(
             A.size(0),
             B.size(1),
@@ -1281,7 +1282,7 @@ def invoke_fused_moe_kernel(
             top_k,
             A,
             B,
-            C,
+            C1,
             A_scale,
             B_scale,
             None,

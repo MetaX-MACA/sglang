@@ -101,6 +101,33 @@ class W8A8Int8Config(QuantizationConfig):
         filenames = []
         return filenames
 
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper) -> None:
+        """Map checkpoint-named ignore entries to SGLang module prefixes."""
+        self.ignore = hf_to_sglang_mapper.apply_list(list(self.ignore))
+
+    def can_fuse_shared_expert(self) -> bool:
+        """Whether shared experts can fuse into the routed-expert path.
+
+        ``--quantization w8a8_int8`` is also accepted for compressed-tensors
+        checkpoints, including mixed INT8/INT4 ones (e.g. GLM-5.3-Flash
+        W4A8). Fusing INT8 shared experts into a different-precision routed
+        expert path produces wrong results, so refuse fusion when the
+        checkpoint declares any non-8-bit weight scheme.
+        """
+        groups = self.quant_description.get("config_groups")
+        if not isinstance(groups, dict):
+            return True
+        for group in groups.values():
+            if not isinstance(group, dict):
+                continue
+            weights = group.get("weights")
+            if not isinstance(weights, dict):
+                continue
+            num_bits = weights.get("num_bits")
+            if num_bits is not None and num_bits != 8:
+                return False
+        return True
+
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> W8A8Int8Config:
         return cls(config)

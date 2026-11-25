@@ -136,6 +136,28 @@ _EXPERT_PROBE_TAILS = tuple(
 )
 
 
+def _scheme_signature(scheme: Dict[str, Any]) -> Tuple[Any, Any, Any]:
+    """Comparable form of one compressed-tensors target scheme."""
+
+    def quant_signature(quant_args) -> Optional[Tuple[Any, ...]]:
+        if quant_args is None:
+            return None
+        return (
+            quant_args.type,
+            quant_args.num_bits,
+            str(quant_args.strategy),
+            quant_args.dynamic,
+            quant_args.symmetric,
+            quant_args.group_size,
+        )
+
+    return (
+        scheme.get("format"),
+        quant_signature(scheme.get("weights")),
+        quant_signature(scheme.get("input_activations")),
+    )
+
+
 class CompressedTensorsConfig(QuantizationConfig):
     def __init__(
         self,
@@ -226,12 +248,20 @@ class CompressedTensorsConfig(QuantizationConfig):
         in either direction: fusion would load BF16 weights into quantized
         expert buffers, or quantized weights into BF16 ones. Each projection
         is resolved per MoE layer with should_ignore_layer, so names and
-        regexes match alike. The explicit Linear and FusedMoE weight schemes
-        must also agree on bit width.
+        regexes match alike. The explicit Linear and FusedMoE schemes must
+        also agree on format and on the weight/activation settings.
         """
-        linear = (self.target_scheme_map.get("Linear") or {}).get("weights")
-        moe = (self.target_scheme_map.get("FusedMoE") or {}).get("weights")
-        if linear is not None and moe is not None and linear.num_bits != moe.num_bits:
+        # Shared experts are plain Linear layers, the routed experts are the
+        # FusedMoE. Compare the whole scheme: a checkpoint can keep the shared
+        # expert at INT8 while the routed experts are INT4 (GLM-5.3 W4A8), and
+        # fusing would run the INT8 weights through the INT4 expert path.
+        self._add_fused_moe_to_target_scheme_map()
+        linear_scheme = self.target_scheme_map.get("Linear")
+        moe_scheme = self.target_scheme_map.get("FusedMoE")
+        if linear_scheme is None or moe_scheme is None:
+            if linear_scheme is not moe_scheme:
+                return False
+        elif _scheme_signature(linear_scheme) != _scheme_signature(moe_scheme):
             return False
 
         prefixes = set()

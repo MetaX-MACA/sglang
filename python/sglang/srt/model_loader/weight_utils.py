@@ -21,6 +21,7 @@ import threading
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
     Generator,
@@ -428,6 +429,23 @@ def _modelopt_quant_section(config: dict) -> dict:
 
 
 # TODO(woosuk): Move this to other place.
+def _is_mixed_precision_compressed_tensors_config(hf_quant_config: Dict[str, Any]) -> bool:
+    """Whether a compressed-tensors config declares any non-8-bit weight group."""
+    groups = hf_quant_config.get("config_groups")
+    if not isinstance(groups, dict):
+        return False
+    for group in groups.values():
+        if not isinstance(group, dict):
+            continue
+        weights = group.get("weights")
+        if not isinstance(weights, dict):
+            continue
+        num_bits = weights.get("num_bits")
+        if num_bits is not None and num_bits != 8:
+            return True
+    return False
+
+
 def get_quant_config(
     model_config: ModelConfig,
     load_config: LoadConfig,
@@ -458,6 +476,22 @@ def get_quant_config(
             )
         )
         if not modelopt_mixed_config_incomplete:
+            # ``--quantization w8a8_int8`` is accepted for compressed-tensors
+            # checkpoints, but W8A8Int8Config only understands plain 8-bit
+            # weights. Mixed INT8/INT4 checkpoints (e.g. GLM-5.3-Flash W4A8,
+            # packed INT4 routed experts) must go through CompressedTensorsConfig
+            # so the per-group schemes and weight layouts match the checkpoint.
+            declared = (checkpoint_quant_spec.declared_method or "").lower()
+            if (
+                model_config.quantization in {"w8a8_int8", "w8a8_fp8"}
+                and declared in {"compressed-tensors", "compressed_tensors"}
+                and _is_mixed_precision_compressed_tensors_config(hf_quant_config)
+            ):
+                from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+                    CompressedTensorsConfig,
+                )
+
+                quant_cls = CompressedTensorsConfig
             hf_quant_config["packed_modules_mapping"] = packed_modules_mapping
             hf_quant_config["hf_config"] = model_config.hf_config
 
