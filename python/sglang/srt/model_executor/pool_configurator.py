@@ -37,6 +37,10 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.allocation_sizing import get_alloc_len_per_decode
+from sglang.srt.layers.attention.dsv4.dcp_layout import (
+    LOCAL_HOT_KV_RATIOS,
+    use_dsv4_local_hot_kv,
+)
 from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
 from sglang.srt.mem_cache.allocator.hisparse import HiSparseSpecLayout
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
@@ -1087,6 +1091,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
     # object.__new__ stubs (SWA floor tests) skip __init__
     _dspark_draft_on_bf16 = False
+    local_hot_kv = False
     _hisparse_spec_layout = None
 
     def __init__(self, kvc: KVCacheConfigurator):
@@ -1200,6 +1205,11 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         }
 
         self.kv_cache_dtype = kvc.kv_cache_dtype
+        self.local_hot_kv = (
+            not kvc.is_draft_worker
+            and self.kv_cache_dtype is torch.int8
+            and use_dsv4_local_hot_kv()
+        )
         self.num_layers_total = len(self.stage_compress_ratios)
         self.low_ratio_index_bytes = get_dsv4_indexer_bytes_per_token(
             self.indexer_head_dim,
@@ -1496,7 +1506,13 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         c4_indexer_state_bytes = 2 * 2 * self.indexer_head_dim * c4_state_dtype_size
 
         c4_state_ratio = self.ring_sizes.get(4, 0) / self.page_size
-        return self._get_paged_kv_bytes_per_token() * self.num_layers_total + (
+        sharded_row_bytes = self._get_paged_kv_bytes_per_token()
+        swa_bytes = sharded_row_bytes * self.num_layers_total
+        if self.local_hot_kv:
+            local_layers = sum(r in LOCAL_HOT_KV_RATIOS for r in self.stage_compress_ratios)
+            replicated_row_bytes = self._get_paged_kv_bytes_per_token(dcp_size=1)
+            swa_bytes += local_layers * (replicated_row_bytes - sharded_row_bytes)
+        return swa_bytes + (
             c4_state_ratio
             * (c4_state_bytes + c4_indexer_state_bytes)
             * self.num_layers(4)
@@ -1514,7 +1530,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 + 1 / 4 * self.indexer_bytes_per_token
             )
         assert ratio == 128, f"unsupported compression ratio: {ratio}"
-        return 1 / 128 * self._get_paged_kv_bytes_per_token(128)
+        return self._get_paged_kv_bytes_per_token(
+            128, dcp_size=1 if self.local_hot_kv else None
+        ) / 128
 
     def _get_bytes_per_full_token(self) -> float:
         # Cap mode and ring mode both move the SWA pool and the c4 state that

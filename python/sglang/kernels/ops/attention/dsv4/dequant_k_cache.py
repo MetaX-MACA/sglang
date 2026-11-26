@@ -49,6 +49,8 @@ def dequantize_k_cache_paged(
     page_size: int,
     out: Optional[torch.Tensor] = None,
     layout: Union[KVLayout, str] = KVLayout.V4,
+    dcp_size: int = 1,
+    dcp_rank: int = 0,
 ) -> torch.Tensor:
     """Dequantize the DeepSeek v4 paged KV cache for a list of token IDs.
 
@@ -64,6 +66,8 @@ def dequantize_k_cache_paged(
             for the paged readers: V4 is decoded here (FP8 or INT8 by buffer
             dtype), V41 / V41_FP4 go to :func:`dequantize_k_cache_paged_v41`,
             V41_INT8 to :func:`dequantize_k_cache_paged_int8_v41`.
+        dcp_size: number of KV owners; localize global token IDs when > 1.
+        dcp_rank: owner rank; write unowned rows as zero.
 
     Returns:
         (num_tokens, 1, DIM_NOPE + DIM_ROPE) bfloat16.
@@ -73,11 +77,12 @@ def dequantize_k_cache_paged(
     # torch.int8 but have different rows (576 B with a bf16 RoPE tail plus 32 B
     # of scales, vs 512 B of quantized RoPE plus 64 B of fp32 scales), so
     # falling through to the V4 reader would silently misread the buffer.
-    if layout is KVLayout.V41_INT8:
-        return dequantize_k_cache_paged_int8_v41(
-            quant_k_cache, page_table_1_flattened, page_size, out=out, layout=layout
-        )
     if layout is not KVLayout.V4:
+        assert dcp_size == 1 and dcp_rank == 0
+        if layout is KVLayout.V41_INT8:
+            return dequantize_k_cache_paged_int8_v41(
+                quant_k_cache, page_table_1_flattened, page_size, out=out, layout=layout
+            )
         return dequantize_k_cache_paged_v41(
             quant_k_cache, page_table_1_flattened, page_size, out=out, layout=layout
         )
@@ -110,6 +115,9 @@ def dequantize_k_cache_paged(
         assert out.shape == (num_tokens, 1, DIM_NOPE + DIM_ROPE)
         assert out.dtype == torch.bfloat16
 
+    if num_tokens == 0:
+        return out
+
     _dequantize_k_cache_paged_kernel[(num_tokens,)](
         out,
         buf_fp8,
@@ -135,6 +143,8 @@ def dequantize_k_cache_paged(
         ),
         S_OFFSET_BYTES=s_offset_bytes,
         CACHE_FORMAT=int(cache_format),
+        DCP_SIZE=dcp_size,
+        DCP_RANK=dcp_rank,
     )
     return out
 
@@ -427,11 +437,17 @@ def _dequantize_k_cache_paged_kernel(
     SCALE_BYTES_PER_TOKEN: tl.constexpr,
     S_OFFSET_BYTES: tl.constexpr,
     CACHE_FORMAT: tl.constexpr,
+    DCP_SIZE: tl.constexpr,
+    DCP_RANK: tl.constexpr,
 ):
     # One program per token: load page_table[token_id] once and emit all
     # NUM_SCALE_TILES nope tiles + rope tail via tl.static_range.
     token_id = tl.program_id(0).to(tl.int64)
     loc = tl.load(page_table_ptr + token_id).to(tl.int64)
+    owned = True
+    if DCP_SIZE > 1 or DCP_RANK > 0:
+        owned = (loc >= 0) & (loc % DCP_SIZE == DCP_RANK)
+        loc = tl.where(owned, loc // DCP_SIZE, 0)
     page_idx = loc // PAGE_SIZE
     in_page = loc % PAGE_SIZE
     page_byte_base = page_idx * BYTES_PER_PAGE
@@ -453,13 +469,15 @@ def _dequantize_k_cache_paged_kernel(
         out_off = out_row_base + tile_id * TILE_SIZE + nope_offs
         tl.store(
             output_ptr + out_off,
-            (quant_vals * scale).to(output_ptr.dtype.element_ty),
+            tl.where(owned, quant_vals * scale, 0).to(output_ptr.dtype.element_ty),
         )
 
     rope_offs = tl.arange(0, DIM_ROPE)
     bf16_off = (token_data_base + DIM_NOPE) // 2 + rope_offs
     rope_data = tl.load(buf_bf16_ptr + bf16_off)
-    tl.store(output_ptr + out_row_base + DIM_NOPE + rope_offs, rope_data)
+    tl.store(
+        output_ptr + out_row_base + DIM_NOPE + rope_offs, tl.where(owned, rope_data, 0)
+    )
 
 
 @triton.jit

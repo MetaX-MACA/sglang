@@ -13,8 +13,8 @@ from typing import Callable, Optional, Tuple
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_schedule
-from sglang.srt.utils import get_device_module, is_hip, is_xpu
+from sglang.srt.runtime_context import attention_backends, get_parallel, get_schedule
+from sglang.srt.utils import get_device_module, is_hip, is_maca, is_xpu
 from sglang.srt.utils.common import ceil_div
 
 MQA_LOGITS_BYTES_PER_ELEM = 4
@@ -62,6 +62,36 @@ def mqa_logits_budget_bytes(*, device_index: int, allow_sync: bool) -> int:
     budget = mqa_logits_static_budget_bytes(device_index=device_index)
     if allow_sync and not is_xpu():
         free_mem, _ = torch.cuda.mem_get_info(device_index)
+        if (
+            is_maca()
+            and free_mem * mqa_logits_free_mem_fraction()
+            < MQA_LOGITS_STATIC_SKIP_ELEMS * MQA_LOGITS_BYTES_PER_ELEM
+            and get_parallel().attn_dcp_size > 1
+            and attention_backends()[0] == "dsv4"
+            and torch.cuda.get_allocator_backend() == "native"
+        ):
+            # Driver-free memory excludes reusable allocator blocks. Under
+            # pressure this can otherwise degenerate to one query per chunk.
+            # Count one splittable block, excluding other streams and graph pools.
+            stream = torch.cuda.current_stream(device_index).cuda_stream
+            # MACA reports the unlimited size_t split limit as signed -1.
+            max_split_size = torch.cuda.memory_stats(device_index).get(
+                "max_split_size", 0
+            )
+            cached_block = max(
+                (
+                    block["size"]
+                    for segment in torch.cuda.memory_snapshot()
+                    if segment["device"] == device_index
+                    and segment["stream"] == stream
+                    and segment["segment_pool_id"] == (0, 0)
+                    for block in segment["blocks"]
+                    if block["state"] == "inactive"
+                    and (max_split_size == -1 or block["size"] < max_split_size)
+                ),
+                default=0,
+            )
+            free_mem = max(free_mem, cached_block)
         budget = min(int(free_mem * mqa_logits_free_mem_fraction()), budget)
     if is_hip():
         budget = min(budget, MQA_LOGITS_MAX_BYTES_ROCM)

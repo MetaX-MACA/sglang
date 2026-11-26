@@ -2539,7 +2539,21 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         )
 
         if _is_fake_transfer(decode_req.req):
-            pass
+            # A synthetic handoff has no C4 history. A resumed decode request
+            # bypasses this transfer callback and keeps its restored state.
+            req = decode_req.req
+            scheduler = self.scheduler
+            pool = scheduler.token_to_kv_pool_allocator.get_kvcache()
+            if isinstance(pool, DeepSeekV4TokenToKVPool) and pool.dsv4_dcp_size > 1:
+                end = req.kv.kv_committed_len
+                start = max(req.kv.cache_protected_len, end - pool.get_ring_size(4))
+                if start < end:
+                    if scheduler.enable_overlap:
+                        scheduler.schedule_stream.wait_stream(scheduler.forward_stream)
+                    tail = scheduler.req_to_token_pool.req_to_token[
+                        req.kv.req_pool_idx, start:end
+                    ]
+                    pool.clear_fake_prefill_c4_state(tail)
         elif actual_room == 0:
             # Should never happen: _poll_with_metadata_gate already confirmed
             # readiness on all TP ranks. Abort deterministically to avoid

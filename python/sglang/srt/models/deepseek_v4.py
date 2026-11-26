@@ -63,6 +63,12 @@ from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
+from sglang.srt.layers.attention.dsv4.dcp_layout import (
+    LOCAL_HOT_KV_RATIOS,
+    can_use_dsv4_peer_kv,
+    grouped_verify_width,
+    use_dsv4_local_hot_kv,
+)
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     DeepseekV41Compressor,
     DeepseekV41Indexer,
@@ -81,6 +87,7 @@ from sglang.srt.layers.dp_attention import (
     attn_tp_all_gather,
     attn_tp_all_gather_into_tensor,
     attn_tp_all_reduce,
+    attn_tp_reduce_scatter_tensor,
     dp_gather_partial,
     dp_gather_replicate,
     dp_reduce_scatter_tensor,
@@ -101,7 +108,11 @@ from sglang.srt.layers.engram import Engram, EngramHasher, EngramLayout
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.layer_boundary.ops import attn_cp_interleave_reduce_scatter
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
+from sglang.srt.layers.linear import (
+    ColumnParallelLinear,
+    ReplicatedParallelGroup,
+    RowParallelLinear,
+)
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.moe import get_moe_a2a_backend, should_use_dp_reduce_scatterv
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -200,6 +211,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     LazyValue,
+    is_maca,
     add_prefix,
     get_bool_env_var,
     is_gfx95_supported,
@@ -829,6 +841,7 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(True)(
 
 
 class MqaAttentionBase(nn.Module):
+    _use_peer_output_projection = False
     # Class-level default for subclasses that read it without running __init__.
     wo_a_fp8: bool = False
 
@@ -845,6 +858,7 @@ class MqaAttentionBase(nn.Module):
         wo_a_keeps_quant_config: Optional[bool] = None,
         wo_b_reduce_results: Optional[bool] = None,
         rope_original_seq_len: Optional[int] = None,
+        q_proj_replicas: int = 1,
     ) -> None:
         super().__init__()
         self.is_dsv41 = getattr(config, "model_type", None) == "deepseek_v41"
@@ -859,6 +873,7 @@ class MqaAttentionBase(nn.Module):
         self.head_dim = self.qk_rope_head_dim + self.qk_nope_head_dim
         self.rope_head_dim = config.qk_rope_head_dim
         self.n_heads = config.num_attention_heads
+        self.q_proj_replicas = q_proj_replicas
         self.n_local_heads = self.n_heads // self.attn_tp_size
         self.n_groups = config.o_groups
         self.n_local_groups = self.n_groups // self.attn_tp_size
@@ -953,16 +968,36 @@ class MqaAttentionBase(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=add_prefix("wq_b", prefix),
-            parallel_group="attn_tp",
+            parallel_group=(
+                ReplicatedParallelGroup("attn_tp", q_proj_replicas)
+                if q_proj_replicas > 1
+                else "attn_tp"
+            ),
         )
         self.kv_norm = RMSNorm(self.head_dim, eps=self.eps)
+        self._use_peer_output_projection = (
+            use_dsv4_local_hot_kv()
+            and self.compress_ratio == 4
+            and q_proj_replicas == self.attn_tp_size
+            and self.n_groups % self.attn_tp_size == 0
+            and self.n_heads == 64
+            and self.n_groups == 8
+            and self.o_lora_rank == 1024
+            and self.head_dim == 512
+            and not quantize_wo_a
+            and wo_a_quant_config is None
+            and grouped_verify_width() is not None
+            and can_use_dsv4_peer_kv()
+        )
         self.wo_a = ColumnParallelLinear(
             self.n_heads * self.head_dim // self.n_groups,
             self.n_groups * self.o_lora_rank,
             bias=False,
             quant_config=wo_a_quant_config,
             prefix=add_prefix("wo_a", prefix),
-            parallel_group="attn_tp",
+            parallel_group=ReplicatedParallelGroup("attn_tp", self.attn_tp_size)
+            if self._use_peer_output_projection
+            else "attn_tp",
             **({} if quantize_wo_a else {"params_dtype": torch.bfloat16}),
         )
         if quantize_wo_a:
@@ -1142,6 +1177,23 @@ class MQALayer(MqaAttentionBase):
             quant_config,
             prefix,
             compress_ratio=compress_ratio_override,
+            q_proj_replicas=(
+                get_parallel().dcp_size
+                if get_parallel().dcp_replicate_q_proj
+                and is_maca()
+                and getattr(config, "model_type", None) == "deepseek_v4"
+                and quant_config is not None
+                and quant_config.get_name() == "compressed_tensors"
+                and not (
+                    use_dsv4_local_hot_kv()
+                    and (
+                        config.compress_ratios[layer_id]
+                        if compress_ratio_override is None
+                        else compress_ratio_override
+                    ) in LOCAL_HOT_KV_RATIOS
+                )
+                else 1
+            ),
         )
 
         active_rope_scaling = None
@@ -1262,6 +1314,7 @@ class MQALayer(MqaAttentionBase):
             prefix=add_prefix("attn_mqa", prefix),
         )
 
+        self.attn_mqa.dsv4_q_proj_replicas = self.q_proj_replicas
         self.use_fused_qk_norm_rope = _is_hip and _hip.use_fused_qk_norm_rope(self)
         # Static eligibility; token count and wo_b's output format are checked
         # in forward, after weights have loaded.
@@ -1398,7 +1451,7 @@ class MQALayer(MqaAttentionBase):
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         q, _ = self.wq_b(q)
-        q = q.view(-1, self.n_local_heads, self.head_dim)
+        q = q.view(-1, self.n_local_heads * self.q_proj_replicas, self.head_dim)
         if not self.q_head_norm:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
@@ -2211,6 +2264,7 @@ class MQALayer(MqaAttentionBase):
         forward_batch: ForwardBatch,
         x_quant: Optional[torch.Tensor] = None,
         defer_all_reduce: bool = False,
+        row_sharded: bool = False,
     ) -> Union[torch.Tensor, mhc.AttnOutput]:
         if not get_attn_tp_context().input_scattered and x.shape[0] == 0:
             return x
@@ -2331,6 +2385,11 @@ class MQALayer(MqaAttentionBase):
                 k_nope = nope_pool.new_empty((x.shape[0], nope_pool.shape[-1]))
                 k_rope = rope_pool.new_empty((x.shape[0], rope_pool.shape[-1]))
             kernel_num_heads = self.n_local_heads
+        elif self.q_proj_replicas > 1:
+            # The DCP group heads already arrive contiguous. Only this rank's
+            # output heads flow through wo_a/wo_b (including an idle graph).
+            kernel_num_heads = self.n_local_heads
+            tp_slice = slice(0, self.n_local_heads)
         else:
             kernel_num_heads = (
                 self.n_local_heads
@@ -2489,6 +2548,17 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache,
                 )
             else:
+                backend_kwargs = {} if inv_rope is None else {"inv_rope": inv_rope}
+                if (
+                    self._use_peer_output_projection
+                    and forward_batch.forward_mode.is_target_verify()
+                ):
+                    backend_kwargs["peer_projection"] = (
+                        self.wo_a.weight,
+                        self.attn_sink,
+                        self.freqs_cis,
+                        positions,
+                    )
                 o = attn_backend.forward(
                     q=attn_q,
                     k=attn_k,
@@ -2498,9 +2568,13 @@ class MQALayer(MqaAttentionBase):
                     compress_ratio=self.compress_ratio,
                     attn_sink=attn_sink,
                     save_kv_cache=save_kv_cache,
-                    # HIP only, for the same reason as rope_kwargs above
-                    **({} if inv_rope is None else {"inv_rope": inv_rope}),
+                    **backend_kwargs,
                 )
+            if self._use_peer_output_projection and o.shape[-2:] == (
+                self.n_local_groups,
+                self.o_lora_rank,
+            ):
+                return self._project_wo_b(o, defer_all_reduce, row_sharded)
             o = o[:, tp_slice, :]
         if (
             self.wo_a_fp8
@@ -2623,6 +2697,10 @@ class MQALayer(MqaAttentionBase):
                 o = output
             else:
                 wo_a_weight = getattr(self.wo_a, "weight", None)
+                if self._use_peer_output_projection:
+                    wo_a_weight = wo_a_weight.chunk(self.attn_tp_size, dim=0)[
+                        self.attn_tp_rank
+                    ]
                 if wo_a_weight is not None:
                     if (
                         _NPU_BF16_WO_A_GEMM
@@ -2658,9 +2736,11 @@ class MQALayer(MqaAttentionBase):
                         self.o_lora_rank,
                     )
 
-        return self._project_wo_b(o, defer_all_reduce)
+        return self._project_wo_b(o, defer_all_reduce, row_sharded)
 
-    def _project_wo_b(self, o, defer_all_reduce: bool = False):
+    def _project_wo_b(
+        self, o, defer_all_reduce: bool = False, row_sharded: bool = False
+    ):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 
         defer_all_reduce = defer_all_reduce and (
@@ -2676,6 +2756,13 @@ class MQALayer(MqaAttentionBase):
         )
         if defer_all_reduce:
             return mhc.AttnOutput(o)
+        if row_sharded:
+            assert (
+                not defer_all_reduce and o.shape[0] % self.attn_tp_size == 0
+            )
+            result = o.new_empty((o.shape[0] // self.attn_tp_size, *o.shape[1:]))
+            attn_tp_reduce_scatter_tensor(result, o.contiguous())
+            return result
         if self.attn_tp_size > 1 and self.attn_tp_size < get_parallel().tp_size:
             o = attn_tp_all_reduce(o)
         return o
@@ -3184,6 +3271,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         prev_residual: Optional[torch.Tensor] = None,
         prev_post: Optional[torch.Tensor] = None,
         prev_comb: Optional[torch.Tensor] = None,
+        row_sharded: bool = False,
     ) -> Tuple[
         torch.Tensor,
         Optional[torch.Tensor],
@@ -3256,6 +3344,10 @@ class DeepseekV4DecoderLayer(nn.Module):
                 self.hc_attn_base,
                 forward_batch=forward_batch,
             )
+            if row_sharded:
+                hidden_states = _attn_tp_all_gather_chunks(
+                    hidden_states, [hidden_states.shape[0]] * get_parallel().attn_tp_size
+                )
             if not norm_fused:
                 if _use_aiter and _is_gfx95_supported:
                     x_quant, hidden_states = _fused_rmsnorm_fp8_quant(
@@ -3280,6 +3372,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     positions=positions,
                     forward_batch=forward_batch,
                     x_quant=x_quant,
+                    row_sharded=row_sharded,
                 )
 
         if use_fused:
@@ -3348,6 +3441,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             hidden_states,
             forward_batch,
             input_ids=input_ids,
+            row_sharded=row_sharded,
             input_ids_global=input_ids_global,
         )
 
@@ -3468,6 +3562,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         input_ids: Optional[torch.Tensor],
         input_ids_global: Optional[torch.Tensor],
         return_moe_output: bool = False,
+        row_sharded: bool = False,
     ) -> Union[torch.Tensor, deepseek_v2.MoEOutput]:
         _use_cp = is_cp_active(forward_batch)
         _use_tp_moe_gather = (
@@ -3476,7 +3571,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             and get_moe_a2a_backend().is_none()
         )
         _use_tp_attn_a2a_scatter = (
-            not _use_cp
+            not row_sharded
+            and not _use_cp
             and get_parallel().attn_tp_size > 1
             and not get_moe_a2a_backend().is_none()
         )
@@ -3965,6 +4061,7 @@ class DeepseekV4Model(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        self.local_hot_kv = use_dsv4_local_hot_kv()
         self.pp_group = get_parallel().pp_group
         self.hidden_size = config.hidden_size
         if self.pp_group.is_first_rank:
@@ -4561,6 +4658,37 @@ class DeepseekV4Model(nn.Module):
             )
         else:
             use_fused = self.use_fused_mhc_post_pre
+            parallel = get_parallel()
+            row_group_size = parallel.attn_tp_size
+            row_sharded = (
+                self.local_hot_kv
+                and capture_dspark
+                and not use_fused
+                and self.pp_group.is_first_rank
+                and self.pp_group.is_last_rank
+                and row_group_size == parallel.attn_dcp_size
+                and parallel.attn_dp_size > 1
+                and get_moe_a2a_backend().is_deepep()
+                and not is_cp_active(forward_batch)
+                and forward_batch.forward_mode.is_target_verify()
+                and not get_attn_tp_context().input_scattered
+                and 0 < positions.numel() == hidden_states.shape[0]
+                and positions.numel() % row_group_size == 0
+                and input_ids is not None
+                and input_ids.shape[0] == positions.numel()
+                and (
+                    input_ids_global is None
+                    or input_ids_global.shape[0] % row_group_size == 0
+                )
+            )
+            if row_sharded:
+                rank = parallel.attn_tp_rank
+                hidden_states = hidden_states.tensor_split(row_group_size)[rank].contiguous()
+                input_ids = input_ids.tensor_split(row_group_size)[rank].contiguous()
+                if input_ids_global is not None:
+                    input_ids_global = input_ids_global.tensor_split(row_group_size)[
+                        rank
+                    ].contiguous()
             prev_residual, prev_post, prev_comb = None, None, None
             last_layer = None
             for i in range(self.start_layer, self.end_layer):
@@ -4580,6 +4708,7 @@ class DeepseekV4Model(nn.Module):
                         input_ids_global=input_ids_global,
                         prev_residual=prev_residual,
                         prev_post=prev_post,
+                        row_sharded=row_sharded,
                         prev_comb=prev_comb,
                     )
                 if capture_dspark and i in self.dspark_layers_to_capture:
@@ -4589,7 +4718,14 @@ class DeepseekV4Model(nn.Module):
                         )
                     else:
                         completed = hidden_states
-                    dspark_aux_hidden_states.append(completed.mean(dim=1))
+                    aux = completed.mean(dim=1)
+                    if row_sharded:
+                        aux = _attn_tp_all_gather_chunks(aux, [aux.shape[0]] * row_group_size)
+                    dspark_aux_hidden_states.append(aux)
+            if row_sharded:
+                hidden_states = _attn_tp_all_gather_chunks(
+                    hidden_states, [hidden_states.shape[0]] * row_group_size
+                )
             if use_fused and last_layer is not None:
                 hidden_states = last_layer.hc_post(
                     hidden_states, prev_residual, prev_post, prev_comb
