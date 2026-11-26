@@ -56,7 +56,7 @@ from sglang.multimodal_gen.runtime.layers.visual_embedding import timestep_embed
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
-from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
+from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT, CachableDiT
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -1589,6 +1589,14 @@ class LTX2VideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
     param_names_mapping = LTX2ArchConfig().param_names_mapping
     reverse_param_names_mapping = LTX2ArchConfig().reverse_param_names_mapping
     lora_param_names_mapping = LTX2ArchConfig().lora_param_names_mapping
+    # Sparse video self-attention joins the preference set the same way
+    # Wan2.2 extends its own (wanvideo.py); selection still requires the
+    # explicit --attention-backend ab_attn. Audio self-attention (head_dim
+    # 64) and every cross-attention module resolve dense backends (head-
+    # size check / is_sparse cross fallback).
+    _supported_attention_backends = (
+        BaseDiT._supported_attention_backends | {AttentionBackendEnum.AB_ATTN}
+    )
 
     @staticmethod
     def _collapse_prompt_timestep(timestep: torch.Tensor) -> torch.Tensor:
@@ -1894,7 +1902,7 @@ class LTX2VideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     ),
                     enable_packed_qkv_input_a2a=arch.enable_packed_qkv_input_a2a,
                     supported_attention_backends=self._supported_attention_backends,
-                    prefix=config.prefix,
+                    prefix=f"{config.prefix}.transformer_blocks.{idx}",
                     quant_config=quant_config,
                 )
                 for idx in range(arch.num_layers)
