@@ -30,11 +30,11 @@
 #include <limits>
 #include <type_traits>
 
-#if !defined(USE_ROCM)
+#if !defined(USE_ROCM) && !defined(__MACACC__)
 // currently only apply cluster for SM90 & SM100, SM120 has poor cluster performance
 #define SUPPORT_CLUSTER (SGL_CUDA_ARCH >= 900 && SGL_CUDA_ARCH < 1100)
 #else
-// AMD doesn't support cluster
+// ROCm and MACA do not support this NVIDIA cluster implementation.
 #define SUPPORT_CLUSTER false
 #endif
 

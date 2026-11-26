@@ -9,6 +9,7 @@ from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
     is_hip_runtime,
+    is_maca_runtime,
     load_jit,
     make_cpp_args,
 )
@@ -45,11 +46,13 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
     if bf16_scores:
         extra_cuda_cflags.append("-DSGL_TOPK_SCORE_BF16")
     arch = current_arch()
-    # on CUDA, ptxas schedules kernels in parallel to speed up compilation
-    if arch.cuda is not None:
+    # MACA exposes CUDA device properties but uses its own compiler and runtime.
+    is_nvidia_cuda = arch.cuda is not None and not is_maca_runtime()
+    # On NVIDIA CUDA, ptxas schedules kernels in parallel to speed up compilation.
+    if is_nvidia_cuda:
         extra_cuda_cflags.append("-Xptxas=--split-compile=0")
     # Enable each cluster path only when its occupancy probe reports capacity.
-    if arch.cuda is not None and arch.cuda.supports_cluster:
+    if is_nvidia_cuda and arch.cuda.supports_cluster:
         for cluster_size, occupancy in ((8, 2), (16, 1)):
             try:
                 max_active_clusters = get_max_active_clusters(
@@ -61,7 +64,7 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
             extra_cuda_cflags.append(
                 f"-DSGL_TOPK_V2_MAX_C{cluster_size}_OCC{occupancy}={max_active_clusters}"
             )
-    args = make_cpp_args(arch.cuda is not None and arch.supports_pdl)
+    args = make_cpp_args(is_nvidia_cuda and arch.supports_pdl)
     kernel = f"TopKKernel<{args}>"
     wrappers = [
         ("topk_transform_paged", f"{kernel}::transform_paged"),
@@ -233,7 +236,7 @@ _CANDIDATES_CLUSTER_FLOOR = 16384
 def _candidates_cluster_size(rows: int) -> int:
     # SM90 / SM100 only, as SUPPORT_CLUSTER in topk_impl.cuh builds the cluster path.
     arch = current_arch()
-    if rows <= 0 or not (arch.is_sm(9) or arch.is_sm(10)):
+    if is_maca_runtime() or rows <= 0 or not (arch.is_sm(9) or arch.is_sm(10)):
         return 0
     from sglang.kernels.jit.utils.occupancy import (
         NoSchedulableClustersError,

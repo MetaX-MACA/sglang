@@ -2923,7 +2923,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and not in_piecewise_or_breakable_cuda_graph
             and forward_batch.attn_cp_metadata is None
         ) or (
+            # The merged-weight fast path also emits FP8 Q; INT8/BF16 index
+            # caches must use the dtype-aware general preparation path.
             self._wk_gate_weight is not None
+            and self.fp8_cache
             and (
                 forward_batch.forward_mode.is_decode_or_idle()
                 or forward_batch.forward_mode.is_target_verify()

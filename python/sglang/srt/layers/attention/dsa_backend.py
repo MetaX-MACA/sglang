@@ -4054,10 +4054,16 @@ class DeepseekSparseAttnBackend(
         from flash_mla import flash_mla_with_kvcache, get_mla_metadata
 
         sched_meta, _ = get_mla_metadata()
-        q_all = q_all.view(-1, 1, layer.tp_q_head_num, layer.head_dim)
-        num_q_heads = q_all.shape[2]
+        num_q_heads = layer.tp_q_head_num
         target_q_heads = self.flashmla_kv_num_q_heads
-        if target_q_heads != num_q_heads:
+        # _flashmla_kv_q may already have padded the head dimension in place.
+        prepadded = q_all.dim() == 3 and q_all.shape[1] == target_q_heads
+        q_all = q_all.view(
+            -1, 1, target_q_heads if prepadded else num_q_heads, layer.head_dim
+        )
+        if prepadded:
+            q_input = q_all
+        elif target_q_heads != num_q_heads:
             q_input = q_all.new_zeros(
                 q_all.shape[0], q_all.shape[1], target_q_heads, q_all.shape[3]
             )
