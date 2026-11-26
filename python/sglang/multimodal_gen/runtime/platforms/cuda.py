@@ -428,31 +428,17 @@ class _AbAttentionBackendResolver(_CudaAttentionBackendResolver):
 
     @classmethod
     def resolve(cls, platform) -> str:
-        try:
-            import os as _os
-            import sys as _sys
+        # Load the optional dependencies only when this backend is selected.
+        from sglang.multimodal_gen.runtime.layers.attention.backends.ab_attn import (
+            ab_available,
+        )
 
-            _dir = _os.environ.get("AB_ATTN_DIR", "")
-            if _dir and _os.path.isdir(_dir) and _dir not in _sys.path:
-                _sys.path.insert(0, _dir)
-            import ab_attention  # noqa: F401
-            from flash_attn import flash_attn_func  # noqa: F401
-
-            from sglang.multimodal_gen.runtime.layers.attention.backends.ab_attn import (  # noqa: F401
-                AbAttentionBackend,
-            )
-
-            return (
-                "sglang.multimodal_gen.runtime.layers.attention.backends."
-                "ab_attn.AbAttentionBackend"
-            )
-        except ImportError as e:
-            logger.error("Failed to import AB-Attention backend: %s", str(e))
+        if not ab_available:
             raise ImportError(
-                "AB-Attention backend is not available. Install the "
-                "ab_attention wheel (or set AB_ATTN_DIR to an AB-Attention "
-                "repo checkout)."
-            ) from e
+                "AB-Attention requires flash_attn and the ab_attention wheel "
+                "(or set AB_ATTN_DIR to an AB-Attention repo checkout)."
+            )
+        return "sglang.multimodal_gen.runtime.layers.attention.backends.ab_attn.AbAttentionBackend"
 
 
 class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):
@@ -503,21 +489,17 @@ class _BlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
 
     @classmethod
     def resolve(cls, platform) -> str | AttentionBackendEnum:
-        # The unified backend picks the kernel stack by availability: the
-        # MetaX block_sparse_attn package on MACA, the NPU attentions ops
-        # elsewhere.
+        # The backend module itself imports no vendor kernels.
         try:
-            from sglang.multimodal_gen.runtime.layers.attention.backends.block_sparse_attn import (  # noqa: F401
-                BlockSparseAttentionBackend,
+            from sglang.multimodal_gen.runtime.layers.attention.backends.block_sparse_attn import (
+                load_maca_block_sparse_kernel,
             )
 
+            load_maca_block_sparse_kernel()
             return "sglang.multimodal_gen.runtime.layers.attention.backends.block_sparse_attn.BlockSparseAttentionBackend"
         except ImportError as e:
-            logger.info(e)
             logger.info(
-                "block_sparse_attn is not importable (on MACA usually torch's "
-                "lib dir missing from LD_LIBRARY_PATH). Falling back to "
-                "Torch SDPA."
+                "Block-sparse kernels unavailable (%s). Falling back to Torch SDPA.", e
             )
             return AttentionBackendEnum.TORCH_SDPA
 
@@ -935,6 +917,20 @@ class CudaPlatformBase(Platform):
                         raise ValueError(
                             f"SageAttention 2 does not support head size {head_size}; "
                             "supported head sizes are 1 through 128"
+                        )
+                if selected_backend in (
+                    AttentionBackendEnum.AB_ATTN,
+                    AttentionBackendEnum.METAX_SOL_ATTN,
+                ):
+                    backend_cls = resolve_name(resolved_backend)
+                    if head_size not in backend_cls.get_supported_head_sizes():
+                        logger.info(
+                            "%s does not support head size %d; using FlashAttention for this module.",
+                            selected_backend,
+                            head_size,
+                        )
+                        return cls._resolve_flash_attention_backend_cls_str(
+                            AttentionBackendEnum.FA, head_size, dtype
                         )
                 return resolved_backend
             target_backend = resolved_backend

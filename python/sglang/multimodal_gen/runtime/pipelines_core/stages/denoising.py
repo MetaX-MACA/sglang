@@ -2457,17 +2457,30 @@ class DenoisingStage(PipelineStage):
                 )
                 if patch_size_t is not None:
                     patch_size = (patch_size_t, patch_size, patch_size)
+            # LTX-2 keeps batch.raw_latent_shape in packed token space
+            # [B, S, C]; its prep stages stash the ready-to-use (T, H, W)
+            # token grid in batch.extra (LTX packs tokens with patch 1 even
+            # though dit_config.patch_size is 2, so the grid needs no
+            # further division). Wan2.2's raw_latent_shape is already the
+            # unpacked (B, C, T, H, W) grid with a matching dit patch.
+            raw_latent_shape = batch.raw_latent_shape
+            ab_token_grid = (batch.extra or {}).get("ab_token_grid")
+            if ab_token_grid is not None:
+                raw_latent_shape = ab_token_grid
+                patch_size = (1, 1, 1)
             attn_metadata = self.attn_metadata_builder.build(
                 step_index=i,
                 current_timestep=(
                     int(timestep_value) if timestep_value is not None else 0
                 ),
-                raw_latent_shape=batch.raw_latent_shape,
+                raw_latent_shape=raw_latent_shape,
                 patch_size=patch_size,
                 dense_steps=ab_cfg.get("ab_dense_steps", 10),
                 dense_layers=ab_cfg.get("ab_dense_layers", -1),
                 refresh_interval=ab_cfg.get("ab_refresh_interval", 4),
                 sample_pages=ab_cfg.get("ab_sample_pages", 64),
+                min_tokens=ab_cfg.get("ab_min_tokens", 16384),
+                use_cube_order=ab_cfg.get("ab_use_cube_order", True),
                 plan_epoch=self._next_ab_plan_epoch(i),
             )
         elif self.attn_backend.get_enum() == AttentionBackendEnum.VMOBA_ATTN:
