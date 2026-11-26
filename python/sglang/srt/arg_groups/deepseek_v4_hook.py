@@ -160,6 +160,9 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
             if not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
                 envs.SGLANG_OPT_USE_TOPK_V2.set(True)
 
+            if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.is_set():
+                envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.set(True)
+
     if cfg.dsv4_attn_backend == "flashmla_mega":
         from sglang.srt.utils.device import is_sm100_supported
 

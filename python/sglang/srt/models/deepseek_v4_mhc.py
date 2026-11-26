@@ -55,12 +55,13 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_xpu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_xpu, is_maca
 
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+_is_maca = is_maca()
 
 
 # The fused all-reduce epilogues have world-size-templated kernels for TP2 and TP4.
@@ -707,7 +708,7 @@ def _compute_triplet(
 def _can_use_mega_mhc(cfg: HcConfig) -> bool:
     return (
         envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get()
-        and get_platform().is_sm100
+        and (get_platform().is_sm100 or _is_maca)
         and not cfg.cp_prefill
     )
 
