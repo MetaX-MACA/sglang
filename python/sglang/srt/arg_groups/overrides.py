@@ -851,7 +851,7 @@ def _pin_dsa_backends(
 
 # Matches the reference fp8_ds_mla cache; trtllm's 576 B layout does not.
 _KIMI_K31_DSA_BACKEND = "flashmla_kv"
-_KIMI_K31_DSA_BACKENDS = ("flashmla_kv", "trtllm", "prims_ts")
+_KIMI_K31_DSA_BACKENDS = ("flashmla_kv", "flashmla_sparse", "trtllm", "prims_ts")
 # ROCm: the Triton kernels dequantize the same fp8_ds_mla rows and run BF16 dots.
 _KIMI_K31_DSA_BACKEND_HIP = "triton"
 
@@ -881,6 +881,24 @@ def _kimi_k31_dsa_backends(view: Any) -> dict:
             lambda option, value: (
                 f"Kimi-K3.1 requires {option} {backend!r} on ROCm; got {value!r}."
             ),
+        )
+    # MACA sparse prefill reads BF16 scratch rows reconstructed from the same
+    # FP8 KV pool that flashmla_kv uses for decode.
+    from sglang.srt.utils.device import is_maca
+
+    if (
+        is_maca()
+        and view.dsa_prefill_backend == "flashmla_sparse"
+        and view.dsa_decode_backend in (None, "flashmla_kv")
+    ):
+        if view.enable_hisparse:
+            raise ValueError(
+                "Kimi-K3.1 HiSparse requires flashmla_kv for both DSA backends."
+            )
+        return (
+            {"dsa_decode_backend": "flashmla_kv"}
+            if view.dsa_decode_backend is None
+            else {}
         )
     fields = ("dsa_prefill_backend", "dsa_decode_backend")
     for field in fields:

@@ -3488,7 +3488,11 @@ class DeepseekSparseAttnBackend(
         need_padding = num_heads % required_padding != 0
 
         if need_padding:
-            assert use_small_heads or required_padding % num_heads == 0, (
+            assert (
+                use_small_heads
+                or required_padding % num_heads == 0
+                or (is_maca() and num_heads < required_padding)
+            ), (
                 f"num_heads {num_heads} cannot be padded to {required_padding}. "
                 f"TP size may be too large for this model."
             )
