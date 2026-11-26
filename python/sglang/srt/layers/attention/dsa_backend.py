@@ -3566,6 +3566,16 @@ class DeepseekSparseAttnBackend(
                 o.reshape(-1, num_q_heads, v_head_dim),
                 lse.reshape(-1, lse.shape[1])[:, :num_q_heads].contiguous(),
             )
+
+        if metadata.flashmla_sched_metadata.tile_scheduler_metadata is None:
+            metadata.flashmla_sched_metadata.tile_scheduler_metadata = sched_meta.tile_scheduler_metadata
+            metadata.flashmla_sched_metadata.num_splits = sched_meta.num_splits
+            metadata.flashmla_sched_metadata.config = sched_meta.config
+            metadata.flashmla_sched_metadata.have_initialized = sched_meta.have_initialized
+
+        if target_q_heads != num_q_heads:
+            o = o[:, :, :num_q_heads, :]
+
         return o
 
     def _forward_flashmla_kv(
@@ -3672,13 +3682,6 @@ class DeepseekSparseAttnBackend(
             is_fp8_kvcache=True,
             kv_format=self.flashmla_kv_format,
         )
-
-
-        if metadata.flashmla_sched_metadata.tile_scheduler_metadata is None:
-            metadata.flashmla_sched_metadata.tile_scheduler_metadata = sched_meta.tile_scheduler_metadata
-            metadata.flashmla_sched_metadata.num_splits = sched_meta.num_splits
-            metadata.flashmla_sched_metadata.config = sched_meta.config
-            metadata.flashmla_sched_metadata.have_initialized = sched_meta.have_initialized
 
         if target_q_heads != num_q_heads:
             o = o[:, :, :num_q_heads, :]
