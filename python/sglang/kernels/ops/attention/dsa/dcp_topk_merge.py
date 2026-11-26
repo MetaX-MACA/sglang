@@ -7,7 +7,14 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_hip_runtime,
+    is_maca_runtime,
+    is_musa_runtime,
+    load_jit,
+    make_cpp_args,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -15,6 +22,10 @@ if TYPE_CHECKING:
 
 @cache_once
 def _jit_dcp_topk_merge_module(num_ranks: int, topk: int, cand_k: int) -> Module:
+    if is_maca_runtime() or is_hip_runtime() or is_musa_runtime():
+        raise RuntimeError(
+            "DSA multicast top-k merge requires NVIDIA NVLink multicast"
+        )
     args = make_cpp_args(num_ranks, topk, cand_k)
     return load_jit(
         "dcp_topk_merge",

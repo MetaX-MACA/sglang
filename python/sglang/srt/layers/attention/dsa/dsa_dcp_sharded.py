@@ -38,6 +38,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.jit.utils import is_maca_runtime
 from sglang.kernels.ops.attention.dcp_kernels import _gather_candidate_prefix_kernel
 from sglang.kernels.ops.attention.dsa.dcp_fused_topk import (
     DCP_FUSED_TOPK_K,
@@ -85,6 +86,8 @@ class DcpCandidateAllGather:
         self.out: Optional[torch.Tensor] = None
         self.prefix_handle = None
         self.group_name = group.device_group.group_name
+        if is_maca_runtime():  # no NVLS multicast; keep the group all-gather
+            return
         if get_platform().is_gfx95:  # no NVLS multimem: keep the group all-gather
             return
         if not all(in_the_same_node_as(group.cpu_group)) and not is_one_nvlink_clique(
@@ -208,6 +211,9 @@ class DcpTopKMerge:
     ) -> Optional[DcpTopKMerge]:
         """Collective over ``group``. None unless it has 8 ranks (16 with the
         megakernel), top-k is 2048, and its GPUs share NVLink multicast."""
+        if is_maca_runtime():
+            print_info_once("DSA DCP multicast top-k merge is NVIDIA-only")
+            return None
         import torch.distributed._symmetric_memory as symm_mem
 
         # the certificate counts rank q's keys as positions p % world == q
@@ -471,11 +477,16 @@ def dcp_global_topk(
     stream = torch.cuda.current_stream()
     side = _side_stream(logits.device)
     side.wait_stream(stream)
+    # The allocator must keep the inputs alive while the side stream reads them.
+    logits.record_stream(side)
+    local_lens.record_stream(side)
     _fill_visible_kernel[(rows, 16)](dense, dense.stride(0), global_lens, BLOCK=2048)
     with torch.cuda.stream(side):
         candidates = _local_candidates(logits, local_lens, topk)
         gathered = all_gather(candidates)
     stream.wait_stream(side)
+    # The gather result was allocated on side but the scatter reads it on stream.
+    gathered.record_stream(stream)
     block = 1024
     _scatter_candidates_kernel[(gathered.shape[0], triton.cdiv(topk, block))](
         gathered,
@@ -561,6 +572,9 @@ class DcpFusedTopK:
     ) -> Optional[DcpFusedTopK]:
         """Collective over ``group``. None unless it has 8 ranks, top-k is 2048,
         the page size is 64, the GPUs are SM100 and share NVLink multicast."""
+        if is_maca_runtime():
+            print_info_once("DSA DCP fused top-k is NVIDIA-only")
+            return None
         import torch.distributed._symmetric_memory as symm_mem
 
         # global position p of a row is local position p // 8 on rank p % 8

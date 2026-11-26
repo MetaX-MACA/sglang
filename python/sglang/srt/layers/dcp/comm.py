@@ -41,7 +41,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_hip
-from sglang.srt.utils.device import is_fi_a2a_supported
+from sglang.srt.utils.device import is_fi_a2a_supported, is_maca
 
 logger = logging.getLogger(__name__)
 
@@ -553,8 +553,9 @@ def init_dcp_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
 
     if _PUSH_COMBINE_COMM is not None or cp_group.world_size == 1:
         return
-    # gfx950 keeps the a2a reduce: the push plane's HIP VMM IPC stalls DCP8 startup
-    if get_platform().is_gfx95:
+    # MACA keeps the a2a reduce: the V2 push plane is unsupported. gfx950's push
+    # plane's HIP VMM IPC also stalls DCP8 startup, so it keeps the a2a reduce too.
+    if is_maca() or get_platform().is_gfx95:
         return
     if not envs.SGLANG_ENABLE_DCP_PUSH_COMBINE.get() or num_heads % cp_group.world_size:
         return

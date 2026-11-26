@@ -15,6 +15,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.device import is_maca
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +113,9 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
             return overrides
 
         prefill_backend, decode_backend = attention_backends_of(cfg)
-        if decode_backend == "cutedsl_mla" or decode_backend is None:
+        if decode_backend == "cutedsl_mla" or (
+            decode_backend is None and not is_maca()
+        ):
             _require_kimi_k3_cutedsl_dcp_support()
             logger.info(
                 "Kimi-K3 DCP keeps decode attention backend 'cutedsl_mla' "
@@ -136,9 +139,23 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
                 prefill_attention_backend=prefill_ab,
                 decode_attention_backend="aiter",
             )
+        elif (
+            decode_backend == "flashinfer" or decode_backend is None
+        ) and is_maca():
+            if cfg.speculative_algorithm == "DSPARK":
+                raise ValueError(
+                    "Kimi-K3 DCP + DSPARK is not supported with the MetaX "
+                    "FlashInfer MLA backend."
+                )
+            overrides.update(
+                prefill_attention_backend="flashinfer",
+                decode_attention_backend="flashinfer",
+            )
         else:
             raise AssertionError(
-                f"Decode attention backend for Kimi-K3 DCP must be 'cutedsl_mla' or 'aiter', got {decode_backend!r}."
+                "Decode attention backend for Kimi-K3 DCP must be "
+                "'cutedsl_mla', 'aiter', or 'flashinfer' on MetaX; "
+                f"got {decode_backend!r}."
             )
 
         if cfg.dcp_replicate_q_proj is None and cfg.dcp_comm_backend in (
@@ -204,6 +221,32 @@ def _kimi_k31_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     overrides = {}
     if cfg.dcp_size > 1:
+        if is_maca() and (
+            cfg.speculative_algorithm is not None
+            or cfg.disaggregation_mode != "null"
+            or cfg.enable_hierarchical_cache
+            or cfg.enable_hisparse
+            or cfg.enable_prefill_cp
+        ):
+            raise ValueError(
+                "Kimi-K3.1 DCP on MACA does not support speculative decoding, "
+                "PD disaggregation, HiCache, HiSparse or prefill CP yet."
+            )
+        if is_maca():
+            from sglang.srt.layers.attention.dsa.utils import get_nsa_index_cache_dtype
+
+            # DCP writes use the fused FP8 index-K store; the MACA default is
+            # INT8, and the pool's dtype is fixed when memory_pool is imported.
+            if get_nsa_index_cache_dtype() != "fp8":
+                raise ValueError(
+                    "Kimi-K3.1 DCP on MACA requires an FP8 index-K cache; set "
+                    "MX_NSA_INDEXER_CACHE_DTYPE=fp8 before starting the server."
+                )
+            if cfg.dcp_comm_backend == "fi_a2a":
+                raise ValueError(
+                    "Kimi-K3.1 DCP on MACA does not support NVIDIA FlashInfer "
+                    "MNNVL communication; use --dcp-comm-backend ag_rs or a2a."
+                )
         if cfg.speculative_algorithm not in (None, "DSPARK", "DFLASH"):
             raise ValueError(
                 "Kimi-K3.1 DCP supports only DSPARK and DFLASH speculative decoding."

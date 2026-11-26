@@ -7,7 +7,13 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_hip_runtime,
+    is_maca_runtime,
+    is_musa_runtime,
+    load_jit,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -24,6 +30,8 @@ DCP_FUSED_TOPK_WINDOW = (176, 336)
 
 @cache_once
 def _jit_dcp_fused_topk_module() -> Module:
+    if is_maca_runtime() or is_hip_runtime() or is_musa_runtime():
+        raise RuntimeError("DSA fused top-k requires NVIDIA NVLink multicast")
     return load_jit(
         "dcp_fused_topk",
         cuda_files=["dsa/dcp_fused_topk.cuh"],

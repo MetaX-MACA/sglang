@@ -4050,12 +4050,25 @@ class DeepseekSparseAttnBackend(
         layer,
         metadata: DSAMetadata,
         page_table_1,
-    ) -> torch.Tensor:
+        dcp_partial: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         from flash_mla import flash_mla_with_kvcache, get_mla_metadata
 
         sched_meta, _ = get_mla_metadata()
         num_q_heads = layer.tp_q_head_num
-        target_q_heads = self.flashmla_kv_num_q_heads
+        target_q_heads = (
+            self.flashmla_kv_num_q_heads_prefill
+            if self.dsa_shards_index_k and not dcp_partial
+            else self.flashmla_kv_num_q_heads
+        )
+        topk_length = None
+        if dcp_partial:
+            # The indexer already returns compact local slots and counts;
+            # re-localizing them would apply the DCP mapping twice.
+            topk_length = metadata.dcp_topk_length
+            pad = page_table_1.shape[0] - topk_length.shape[0]
+            if pad > 0:
+                topk_length = torch.nn.functional.pad(topk_length, (0, pad))
         # _flashmla_kv_q may already have padded the head dimension in place.
         prepadded = q_all.dim() == 3 and q_all.shape[1] == target_q_heads
         q_all = q_all.view(
@@ -4080,7 +4093,9 @@ class DeepseekSparseAttnBackend(
             kwargs["indices_all_valid_per_q"] = (indices != -1).all(
                 dim=-1, keepdim=True
             )
-        o, _ = flash_mla_with_kvcache(
+        if dcp_partial:
+            kwargs["topk_length"] = topk_length
+        o, lse = flash_mla_with_kvcache(
             q=q_input,
             k_cache=kv_cache,
             cache_seqlens=metadata.dsa_cache_seqlens_int32,
@@ -4095,7 +4110,13 @@ class DeepseekSparseAttnBackend(
             is_fp8_kvcache=self.dsa_kv_cache_is_quantized,
             **kwargs,
         )
-        return o[:, :, :num_q_heads, :]
+        o = o[:, :, :num_q_heads, :]
+        if dcp_partial:
+            return (
+                o.reshape(-1, num_q_heads, v_head_dim),
+                lse.reshape(-1, lse.shape[1])[:, :num_q_heads].contiguous(),
+            )
+        return o
 
     def _forward_flashmla_kv(
         self,
@@ -4133,12 +4154,15 @@ class DeepseekSparseAttnBackend(
             )
             return output
         if is_maca():
-            if dcp_partial:
-                raise NotImplementedError(
-                    "MACA DSA FlashMLA does not support DCP partial output"
-                )
             return self._forward_flashmla_kv_maca(
-                q_all, kv_cache, v_head_dim, sm_scale, layer, metadata, page_table_1
+                q_all,
+                kv_cache,
+                v_head_dim,
+                sm_scale,
+                layer,
+                metadata,
+                page_table_1,
+                dcp_partial=dcp_partial,
             )
         cache_seqlens = metadata.dsa_cache_seqlens_int32
         assert metadata.flashmla_metadata is not None

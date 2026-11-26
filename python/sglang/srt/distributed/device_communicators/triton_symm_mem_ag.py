@@ -16,6 +16,7 @@ import torch.distributed._symmetric_memory as symm_mem
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import is_maca_runtime
 from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
@@ -467,8 +468,13 @@ class MultimemAllGatherer:
         self._max_tokens = int(max_tokens)
         self._skip_entry_sync = skip_entry_sync
         # None => always NCCL; _UNINIT => build on first eager call.
+        # MACA has no NVIDIA multicast; keep the group collective fallback.
         # gfx950 has no multicast; the build's symm-mem rendezvous hung MI355X start.
-        self._state = self._UNINIT if enabled and not is_gfx95_supported() else None
+        self._state = (
+            self._UNINIT
+            if enabled and not is_maca_runtime() and not is_gfx95_supported()
+            else None
+        )
         if self._state is self._UNINIT:
             # Lazy import avoids a module-load dependency on the distributed facade.
             from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (

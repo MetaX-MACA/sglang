@@ -2699,9 +2699,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         out_cache_loc: torch.Tensor,
     ) -> None:
         dcp_size, dcp_rank = _index_k_dcp()
+        if is_maca() and dcp_size > 1 and not self.fp8_cache:
+            raise ValueError(
+                "MACA DSA DCP requires an FP8 index-K cache; set "
+                "MX_NSA_INDEXER_CACHE_DTYPE=fp8 before starting the server."
+            )
         if (
             _is_cuda
-            and not is_maca()
+            and (not is_maca() or dcp_size > 1)
             and (not _is_fp8_fnuz)
             and can_use_dsa_fused_store(
                 key.dtype,

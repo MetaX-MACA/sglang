@@ -487,8 +487,13 @@ __global__ void __launch_bounds__(kBlockSize) flashmla_sched_meta_kernel(__grid_
     const int lb_last = last_block_idx_shared[b - 1];
     const int sk_last = seqlens_k_shared[b - 1];
     const int end_block_idx = (sk_last == 0) ? 0 : lb_last + 1;
+#ifdef __MACACC__
+    // Preserve the idle-tail encoding used by the MetaX FlashMLA scheduler.
+    const int begin_block_idx = last_block_idx_shared[0];
+#else
     // `now_block` is 0 once every request is consumed.
     const int begin_block_idx = 0;
+#endif
     const int is_last_req_splitted = (end_block_idx != lb_last + 1) && (sk_last != 0);
     for (int i = first_idle_part_shared + threadIdx.x; i < p.num_sm_parts; i += kBlockSize) {
       int* meta = out_shared + i * kMetaInts;

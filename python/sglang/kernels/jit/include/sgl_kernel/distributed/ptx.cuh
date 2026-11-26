@@ -268,6 +268,7 @@ SGL_DEVICE void multimem_red_add_release(uint32_t* mc_ptr, uint32_t val) {
 // current tag sees the payload written with it.
 // ---------------------------------------------------------------------------
 
+#ifndef __MACACC__
 SGL_DEVICE uint64_t load_relaxed_sys(const uint64_t* ptr) {
   uint64_t val;
   asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
@@ -281,6 +282,7 @@ SGL_DEVICE void store_relaxed_sys(uint64_t* ptr, uint64_t val) {
 SGL_DEVICE void multimem_store_relaxed(uint64_t* mc_ptr, uint64_t val) {
   asm volatile("multimem.st.relaxed.sys.global.b64 [%0], %1;" : : "l"(mc_ptr), "l"(val) : "memory");
 }
+#endif  // NVIDIA self-tagged multicast payloads
 
 #else  // USE_ROCM
 

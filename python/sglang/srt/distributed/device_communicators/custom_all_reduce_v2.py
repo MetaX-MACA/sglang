@@ -52,6 +52,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import is_maca
 from sglang.srt.utils.cuda_vmm_utils import (
     VmmGraphInputManager,
     compute_graph_capture_bases,
@@ -629,6 +630,9 @@ def can_use_custom_all_reduce_v2(
     group: ProcessGroup,
     device: torch.device,
 ) -> bool:
+    # The V2 IPC/VMM kernels are not supported by the MACA backend.
+    if is_maca():
+        return False
     if _is_hip:
         from sglang.srt.utils.hip_vmm_utils import (
             MIN_HIP_VERSION,
