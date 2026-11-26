@@ -757,36 +757,40 @@ class _HostTable:
         self.group = group
         self.dirty = False
         per_node = replication == EngramReplication.PER_NODE
-        if per_node:
-            self.mm = self._map_shared(nbytes, name)
+        if envs.SGLANG_DEBUG_ENGRAM_USE_PIN_MEM.get():
+            self.bytes = torch.empty(nbytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+            self.device_ptr = self.bytes.data_ptr()
         else:
-            self.mm = mmap.mmap(
-                -1,
-                nbytes,
-                flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
-                prot=mmap.PROT_READ | mmap.PROT_WRITE,
-            )
-        # Advisory before the first touch: pages are allocated huge at fault time.
-        try:
-            self.mm.madvise(_MADV_HUGEPAGE)
-        except (AttributeError, OSError, ValueError):
-            logger.warning(
-                "Engram host table: MADV_HUGEPAGE unavailable, continuing without huge-page advice"
-            )
-        self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
-        if not per_node:
-            # Cached checkpoint pages, left by a previous server or by the loader,
-            # make the 512 MiB huge-page faults fall back, so empty them first.
-            _drop_page_cache_once("before pre-faulting the per-rank shard")
-            np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
-        err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
-        if int(err) != 0:
-            raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
-        try:
-            self.device_ptr = _registered_device_ptr(self.bytes)
-        except BaseException:
-            torch.cuda.cudart().cudaHostUnregister(self.bytes.data_ptr())
-            raise
+            if per_node:
+                self.mm = self._map_shared(nbytes, name)
+            else:
+                self.mm = mmap.mmap(
+                    -1,
+                    nbytes,
+                    flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                )
+            # Advisory before the first touch: pages are allocated huge at fault time.
+            try:
+                self.mm.madvise(_MADV_HUGEPAGE)
+            except (AttributeError, OSError, ValueError):
+                logger.warning(
+                    "Engram host table: MADV_HUGEPAGE unavailable, continuing without huge-page advice"
+                )
+            self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
+            if not per_node:
+                # Cached checkpoint pages, left by a previous server or by the loader,
+                # make the 512 MiB huge-page faults fall back, so empty them first.
+                _drop_page_cache_once("before pre-faulting the per-rank shard")
+                np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+            err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
+            if int(err) != 0:
+                raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
+            try:
+                self.device_ptr = _registered_device_ptr(self.bytes)
+            except BaseException:
+                torch.cuda.cudart().cudaHostUnregister(self.bytes.data_ptr())
+                raise
 
     def _map_shared(self, nbytes: int, name: str) -> mmap.mmap:
         fd = None
