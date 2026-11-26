@@ -134,7 +134,13 @@ def _combine_topk_swa_indices_kernel(
         )
         swa_vals = tl.where(swa_vals >= 0, swa_base[:, None] + swa_vals, -1)
     else:
-        swa_start = swa_base + pos - swa_len + 1 - gather_start
+        # A query before the gathered window's first slot (contextual chunks
+        # only gather extend + window - 1 rows) has nothing to attend to in
+        # front of it; clamping the first slot to the window origin keeps the
+        # offset inside its own request's region instead of walking backwards
+        # into the previous request's rows.
+        first_slot = tl.maximum(0, pos - swa_len + 1 - gather_start)
+        swa_start = swa_base + first_slot
         swa_vals = swa_start[:, None] + (offset - topk_len[:, None])
     vals = tl.where(
         in_topk,

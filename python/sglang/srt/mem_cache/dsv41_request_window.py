@@ -11,10 +11,11 @@ from sglang.kernels.ops.kvcache.dsv4_request_window_copy import (
 )
 from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hip, is_maca
 from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect, resolve_level
 
 _is_hip = is_hip()
+_is_maca = is_maca()
 
 # A window row the replay expects but no longer holds; that request's attention
 # would read the wrong rows.
@@ -107,7 +108,7 @@ def window_layout(
     n = pos.numel()
     if n == 0:
         raise ValueError("request-window layout needs at least one query")
-    if req.is_cuda and not _is_hip:
+    if req.is_cuda and not _is_hip and not _is_maca:
         from sglang.kernels.ops.kvcache.dsv41_window_layout import build_window_layout
 
         group, first, last = _first_row_offsets(req)
@@ -150,6 +151,12 @@ def window_layout(
     valid = seen_pos >= 0
     if floor is not None:
         floor = floor.to(torch.int64)
+        if floor.shape[0] != n:
+            # The replay floor is built for the live rows, but the caller can
+            # hand in a floor keyed on the unpadded extend while pos already
+            # carries the padded rows. A row with no floor is unbounded below.
+            assert floor.shape[0] < n, (floor.shape[0], n)
+            floor = torch.nn.functional.pad(floor, (0, n - floor.shape[0]))
         valid &= seen_pos >= floor[:, None]
     indices = torch.where(valid, torch.where(old, old_loc, new_loc), -1).to(torch.int32)
     lengths = valid.sum(-1).to(torch.int32)
@@ -166,8 +173,10 @@ def window_layout(
     history_pos = (g_first[:, None] - window + lookback[None, :]).flatten()
     history_valid = (history_pos >= 0) & g_live.repeat_interleave(window)
     if floor is not None:
+        # floor covers at least the live rows here; extra rows belong to groups
+        # that the scatter drops on the floor.
         g_floor = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
-            0, group, floor
+            0, group, floor[:n]
         )
         history_valid &= history_pos >= g_floor.repeat_interleave(window)
     history_req = g_req.repeat_interleave(window)
@@ -351,6 +360,18 @@ class RequestWindow:
         self.layout = None
         self.prepared = None
         self._idle_layout = None
+        # ``reset()`` wipes a whole window on purpose (the replay keeps only the
+        # last window's rows), so those slots must not be held to the history
+        # contract until they are committed again.
+        # Row ids, not pages: ``reset()`` and the history contract index this
+        # marker exactly like ``tags``, so it has to cover the same extent. The
+        # state view handed in here is page-addressed (``state_pages`` rows),
+        # which is far too small to hold a row id: seeding the marker from it
+        # made ``reset()`` write thousands of elements past the allocation and
+        # the device trapped with an illegal memory access.
+        self.reset_marker = torch.zeros(
+            self.tags.shape[1], dtype=torch.bool, device=self.tags.device
+        )
 
     def row_loc(self, slots, positions):
         return slots * self.capacity + positions % self.capacity
@@ -368,6 +389,7 @@ class RequestWindow:
         )
         # index_fill_ stays on the device; a scalar index_put waits for the stream.
         self.tags.index_fill_(1, loc.flatten(), -1)
+        self.reset_marker[loc.flatten()] = True
         self.prepared = None
 
     def activate(self, layout):
@@ -424,7 +446,8 @@ class RequestWindow:
                 expect(
                     _SWA_HISTORY_PRESENT,
                     (self.tags[layer, src] == layout.history_pos)
-                    | ~layout.history_valid,
+                    | ~layout.history_valid
+                    | self.reset_marker[src],
                     msg="replay or window ownership is invalid",
                 )
             copy_packed_tokens(

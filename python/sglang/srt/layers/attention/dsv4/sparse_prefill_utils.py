@@ -39,11 +39,15 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import DIM_NOPE, DIM_ROPE
+from sglang.srt.utils import ceil_align
 from sglang.srt.utils.device import async_h2d
 
 # Bf16 workspace per-token width, matching ``dequantize_k_cache_paged_dsv4``'s
 # output: 448 fp8 nope (dequanted) + 64 bf16 rope = 512.
 WORKSPACE_DIM = DIM_NOPE + DIM_ROPE
+# flash_mla_sparse_fwd's paging for the ``kv`` argument: it reads whole
+# pages of this size, whatever the live row count is.
+FLASHMLA_KV_PAGE = 512
 DSV4_Q8KV8_PREFILL_ENV = "SGLANG_DSV4_Q8KV8_PREFILL"
 
 from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
@@ -114,11 +118,17 @@ class SparsePrefillKVBuffer:
 
     def _reserve(self, num_tokens: int, dtype: torch.dtype) -> torch.Tensor:
         assert num_tokens > 0
+        # flash_mla addresses this scratch as paged KV: it splits an index into
+        # page = idx // FLASHMLA_KV_PAGE and the in-page offset, then touches
+        # the whole page. A buffer sized to the live row count alone leaves the
+        # tail of the last page unbacked, so allocate whole pages while still
+        # handing back exactly the requested rows.
+        rows = ceil_align(num_tokens, FLASHMLA_KV_PAGE)
         current_capacity = self._buffer.shape[0] if self._buffer is not None else 0
         current_dtype = self._buffer.dtype if self._buffer is not None else None
-        if num_tokens > current_capacity or dtype != current_dtype:
+        if rows > current_capacity or dtype != current_dtype:
             self._buffer = torch.empty(
-                (num_tokens, 1, WORKSPACE_DIM),
+                (rows, 1, WORKSPACE_DIM),
                 dtype=dtype,
                 device=self.device,
             )

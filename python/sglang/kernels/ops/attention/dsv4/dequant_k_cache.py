@@ -631,6 +631,11 @@ def _dequantize_k_cache_paged_int8_v41_kernel(
     tl.static_assert(DATA_BYTES == 512 and SCALE_BYTES == 64 and TILE_SIZE == 32)
     token_id = tl.program_id(0).to(tl.int64)
     loc = tl.load(page_table_ptr + token_id).to(tl.int64)
+    # ``-1`` is the "no row" sentinel: sparse indices and a SWA ring's unwritten
+    # slots both carry it. Fold it onto page 0 and mask every load, so the
+    # address never goes negative (the caller promises zero rows for those).
+    valid = loc >= 0
+    loc = tl.where(valid, loc, 0)
     page_idx = loc // PAGE_SIZE
     in_page = loc % PAGE_SIZE
     page_byte_base = page_idx * BYTES_PER_PAGE
@@ -642,10 +647,14 @@ def _dequantize_k_cache_paged_int8_v41_kernel(
     for tile_id in tl.static_range(NUM_SCALE_TILES):
         # Load 32 INT8 values
         data_off = token_data_base + tile_id * TILE_SIZE + offs
-        quant_vals = tl.load(buf_int8_ptr + data_off).to(tl.float32)
+        quant_vals = tl.load(buf_int8_ptr + data_off, mask=valid, other=0).to(
+            tl.float32
+        )
 
         # Load 1 FP32 scale (token_scale_base is in bytes, buf_fp32_ptr is float32)
-        scale = tl.load(buf_fp32_ptr + token_scale_base // 4 + tile_id)
+        scale = tl.load(
+            buf_fp32_ptr + token_scale_base // 4 + tile_id, mask=valid, other=0.0
+        )
 
         # Dequantize and store
         out_off = out_row_base + tile_id * TILE_SIZE + offs
