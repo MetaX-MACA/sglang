@@ -25,6 +25,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -445,14 +446,22 @@ def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
     based on max_bs. For prefill, bs carries the
     captured token count (one shape knob per phase).
     """
-    capture_sizes = (
-        list(range(4, 33, 4))
-        + list(range(48, 257, 16))
-        + list(range(288, 513, 32))
-        + list(range(576, 1024 + 1, 64))
-        + list(range(1280, 4096 + 1, 256))
-        + list(range(4608, max_bs + 1, 512))
-    )
+    if envs.MX_ENABLE_DSV4_BCG.get():
+        capture_sizes = (
+            list(range(64, 512 + 1, 64))
+            + list(range(640, 1024 + 1, 128))
+            + list(range(1280, 4096 + 1, 256))
+            + list(range(4608, max_bs + 1, 512))
+        )
+    else:
+        capture_sizes = (
+            list(range(4, 33, 4))
+            + list(range(48, 257, 16))
+            + list(range(288, 513, 32))
+            + list(range(576, 1024 + 1, 64))
+            + list(range(1280, 4096 + 1, 256))
+            + list(range(4608, max_bs + 1, 512))
+        )
 
     capture_sizes = [s for s in capture_sizes if s <= max_bs]
 
