@@ -294,8 +294,17 @@ class EagerRunner(BaseRunner):
             or cp_active
             or forward_batch.forward_mode.is_target_verify()
         ):
+            flashmla_prefill = model_runner.prefill_attention_backend_str == "flashmla"
+            int8_sharded_mla = (
+                model_runner.kv_cache_dtype == torch.int8
+                and model_runner.model_config.hf_config.architectures[0]
+                == "KimiK3ForConditionalGeneration"
+                and flashmla_prefill
+                and forward_batch.forward_mode.is_extend_without_speculative()
+            )
             if (
                 get_parallel().attn_dcp_size > 1
+                and not int8_sharded_mla
                 and hasattr(
                     model_runner.model, "prepare_context_parallel_metadata_for_dcp"
                 )

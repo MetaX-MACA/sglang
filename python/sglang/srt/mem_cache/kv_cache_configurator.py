@@ -2627,11 +2627,11 @@ class KVCacheConfigurator:
 
     @property
     def mla_int8_uses_workspace(self) -> bool:
-        return not (
-            self.kv_cache_dtype == torch.int8
-            and self.model_config.hf_config.architectures[0]
-            == "KimiK3ForConditionalGeneration"
-            and attention_backends() == ("flashinfer", "flashmla")
+        # FlashMLA reads packed INT8 pages directly; FlashInfer keeps its
+        # compact dequantization path until graph-safe verify is enabled.
+        return attention_backends() not in (
+            ("flashinfer", "flashmla"),
+            ("flashmla", "flashmla"),
         )
 
     def _build_mla_kv_pool(

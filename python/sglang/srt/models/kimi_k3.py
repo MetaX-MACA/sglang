@@ -3841,6 +3841,10 @@ class KimiK3LinearForCausalLM(nn.Module):
     ):
         if _is_npu:
             return None
+        if kv_cache_dtype == torch.int8:
+            # DCP extend gathers dequantized latent KV, not the packed cache bytes.
+            kv_buffer_shape = (*kv_buffer_shape[:-1], 576)
+            kv_cache_dtype = torch.bfloat16
         return prepare_decode_context_parallel_metadata(
             seq_lens=seq_lens,
             extend_prefix_lens=extend_prefix_lens,
