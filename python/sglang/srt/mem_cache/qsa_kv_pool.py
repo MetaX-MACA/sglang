@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """KV pools carrying the QSA sparse-attention indexer caches.
 
 ``QSATokenToKVPool`` (compressed, Qwen4-Exp) adds the per-request pending

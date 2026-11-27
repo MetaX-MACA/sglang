@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """One K/V load: centroids, V absolute-MAX token, runner-up and concentration."""
 import torch,triton
 import triton.language as tl

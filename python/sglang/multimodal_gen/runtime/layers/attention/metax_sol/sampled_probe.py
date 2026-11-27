@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Direct stratified BF16 scores; no complete Q-mean score matrix."""
 import math
 import torch,triton

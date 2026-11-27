@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """CPU-only PD EAGLE retraction regression against AST-extracted source.
 
 Run from the repository root: python test/registered/unit/disaggregation/test_pd_eagle_retraction.py -v

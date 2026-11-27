@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Share sampled and coarse-CV weight traversal and batch their centroid GEMMs."""
 import torch,triton
 import triton.language as tl
