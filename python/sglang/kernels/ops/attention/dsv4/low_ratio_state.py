@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Fused pair pooling and state-ring updates for DSV4.1 ratio-2 compression."""
 
 from __future__ import annotations

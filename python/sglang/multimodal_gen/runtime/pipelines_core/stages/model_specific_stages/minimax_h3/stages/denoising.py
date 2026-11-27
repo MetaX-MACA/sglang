@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax H3 denoise sink for packed-token DiT stepping, CFG-distilled
 single-branch execution, and payload validation.

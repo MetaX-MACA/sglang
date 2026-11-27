@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Separate value-amplitude and query-response detectors, with bounded scratch.
 
 All scores are unnormalized squared exponential-weight errors in log2 space.

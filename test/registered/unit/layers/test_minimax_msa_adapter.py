@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Dependency-free FMHA loader, planner and backend gate regression tests."""
 
 import ast

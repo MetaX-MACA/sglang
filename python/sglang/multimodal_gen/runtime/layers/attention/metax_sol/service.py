@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """H3 packed attention: FA2 initially, then SOL on the video segment only."""
 import logging
 from functools import lru_cache

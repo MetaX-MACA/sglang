@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """DSV4 attention correctness — SWA + C4/C128 coverage.
 
 Covers eager EXTEND/DECODE plus CUDA-graph-style capture/replay for the

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Token-axis K mean and clipped reciprocal Q/K prequantization balance."""
 from __future__ import annotations

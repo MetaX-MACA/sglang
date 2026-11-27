@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """V4.1 prefill CP + PD disaggregation + DSpark on eight B300 GPUs.
 
 GPU 0-3: TP4/CP4 prefill. GPU 4-7: TP4 decode. Both workers use the

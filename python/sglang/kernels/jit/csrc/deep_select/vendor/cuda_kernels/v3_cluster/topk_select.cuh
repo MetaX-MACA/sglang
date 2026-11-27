@@ -1,3 +1,4 @@
+/* 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved. */
 /*
 TopK select kernel bf16 cluster variant. Use multiple CTAs to calculate one sequence to avoid wave quantization
 

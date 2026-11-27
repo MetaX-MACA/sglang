@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Refine full-Q proxies where skipped-mass sensitivity predicts most error."""
 from functools import lru_cache
 from pathlib import Path

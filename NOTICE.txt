@@ -1,0 +1,585 @@
+The MetaX project is modified from https://github.com/sgl-project/sglang.
+Please see the LICENSE for the license for this project.
+
+This project contains third-party components with separate copyright notices and license terms. Your use of the source code for these third-party components is subject to the terms and conditions of their licenses.
+
+The following files may have been modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. in 2026. Modification copyright 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd.
+
+  1. python/setup.py
+  2. python/sglang/__init__.py
+  3. python/sglang/_maca_device_order.py
+  4. python/sglang/benchmark/serving.py
+  5. python/sglang/jit_kernel/hadamard_tilelang/__init__.py
+  6. python/sglang/jit_kernel/hadamard_tilelang/hadamard.py
+  7. python/sglang/jit_kernel/hadamard_tilelang/tilelang_kernels.py
+  8. python/sglang/jit_kernel/hadamard_tilelang/utils.py
+  9. python/sglang/kernels/aot/csrc/allreduce/custom_all_reduce.cuh
+ 10. python/sglang/kernels/aot/csrc/common_extension.cc
+ 11. python/sglang/kernels/aot/csrc/elementwise/concat_mla.cu
+ 12. python/sglang/kernels/aot/csrc/elementwise/dsv4_norm_rope.cu
+ 13. python/sglang/kernels/aot/csrc/infllm_v2/flash_attn/src/flash_fwd_launch_template.h
+ 14. python/sglang/kernels/aot/csrc/kvcacheio/transfer.cu
+ 15. python/sglang/kernels/aot/csrc/mamba/causal_conv1d.cu
+ 16. python/sglang/kernels/aot/csrc/moe/cutlass_moe_helper.cu
+ 17. python/sglang/kernels/aot/csrc/moe/moe_topk_sigmoid_kernels.cu
+ 18. python/sglang/kernels/aot/csrc/moe/moe_topk_softmax_kernels.cu
+ 19. python/sglang/kernels/aot/csrc/moe/prepare_moe_input.cu
+ 20. python/sglang/kernels/aot/csrc/speculative/speculative_sampling.cuh
+ 21. python/sglang/kernels/aot/include/pytorch_extension_utils.h
+ 22. python/sglang/kernels/aot/include/sgl_kernel_ops.h
+ 23. python/sglang/kernels/aot/python/sgl_kernel/__init__.py
+ 24. python/sglang/kernels/aot/python/sgl_kernel/cutlass_mm.py
+ 25. python/sglang/kernels/aot/python/sgl_kernel/elementwise.py
+ 26. python/sglang/kernels/aot/python/sgl_kernel/flash_attn.py
+ 27. python/sglang/kernels/aot/python/sgl_kernel/flash_mla.py
+ 28. python/sglang/kernels/aot/python/sgl_kernel/load_utils.py
+ 29. python/sglang/kernels/aot/python/sgl_kernel/moe.py
+ 30. python/sglang/kernels/aot/python/sgl_kernel/quantization/__init__.py
+ 31. python/sglang/kernels/aot/python/sgl_kernel/quantization/quantization.py
+ 32. python/sglang/kernels/aot/python/sgl_kernel/sampling.py
+ 33. python/sglang/kernels/aot/setup.py
+ 34. python/sglang/kernels/aot/tests/test_int8_gemm.py
+ 35. python/sglang/kernels/jit/csrc/attention/fused_fp8_qkv_kv_cache.cuh
+ 36. python/sglang/kernels/jit/csrc/attention/kda_packed_decode.cuh
+ 37. python/sglang/kernels/jit/csrc/attention/kda_prefill.cu
+ 38. python/sglang/kernels/jit/csrc/attention/qsa_indexer.cuh
+ 39. python/sglang/kernels/jit/csrc/deep_select/vendor/cuda_kernels/v3/topk_select.cuh
+ 40. python/sglang/kernels/jit/csrc/deep_select/vendor/cuda_kernels/v3_cluster/topk_select.cuh
+ 41. python/sglang/kernels/jit/csrc/deep_select/vendor/cuda_kernels/v3_fp32/topk_select.cuh
+ 42. python/sglang/kernels/jit/csrc/deepseek_v32/indexer_k.cuh
+ 43. python/sglang/kernels/jit/csrc/deepseek_v4/c128.cuh
+ 44. python/sglang/kernels/jit/csrc/deepseek_v4/c128_online.cuh
+ 45. python/sglang/kernels/jit/csrc/deepseek_v4/c128_online_v2.cuh
+ 46. python/sglang/kernels/jit/csrc/deepseek_v4/c128_v2.cuh
+ 47. python/sglang/kernels/jit/csrc/deepseek_v4/c4.cuh
+ 48. python/sglang/kernels/jit/csrc/deepseek_v4/c4_v2.cuh
+ 49. python/sglang/kernels/jit/csrc/deepseek_v4/common.cuh
+ 50. python/sglang/kernels/jit/csrc/deepseek_v4/flashmla_sched_meta.cuh
+ 51. python/sglang/kernels/jit/csrc/deepseek_v4/fp4_indexer_rope.cuh
+ 52. python/sglang/kernels/jit/csrc/deepseek_v4/fused_norm_rope.cuh
+ 53. python/sglang/kernels/jit/csrc/deepseek_v4/fused_norm_rope_v2.cuh
+ 54. python/sglang/kernels/jit/csrc/deepseek_v4/fused_norm_rope_v2_maca.cuh
+ 55. python/sglang/kernels/jit/csrc/deepseek_v4/hash_topk.cuh
+ 56. python/sglang/kernels/jit/csrc/deepseek_v4/main_norm_rope.cuh
+ 57. python/sglang/kernels/jit/csrc/deepseek_v4/main_norm_rope_int8_v41_maca.cuh
+ 58. python/sglang/kernels/jit/csrc/deepseek_v4/mega_moe_pre_dispatch.cuh
+ 59. python/sglang/kernels/jit/csrc/deepseek_v4/online_c128_mtp.cuh
+ 60. python/sglang/kernels/jit/csrc/deepseek_v4/rope.cuh
+ 61. python/sglang/kernels/jit/csrc/deepseek_v4/silu_and_mul_masked_post_quant.cuh
+ 62. python/sglang/kernels/jit/csrc/deepseek_v4/store.cuh
+ 63. python/sglang/kernels/jit/csrc/deepseek_v4/store_int8_v41_maca.cuh
+ 64. python/sglang/kernels/jit/csrc/deepseek_v4/store_maca.cuh
+ 65. python/sglang/kernels/jit/csrc/deepseek_v4/topk.cuh
+ 66. python/sglang/kernels/jit/csrc/deepseek_v4/topk_bf16_small.cuh
+ 67. python/sglang/kernels/jit/csrc/deepseek_v4/topk_v1.cuh
+ 68. python/sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh
+ 69. python/sglang/kernels/jit/csrc/diffusion/qknorm_complex_rope.cuh
+ 70. python/sglang/kernels/jit/csrc/diffusion/qknorm_rope.cuh
+ 71. python/sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh
+ 72. python/sglang/kernels/jit/csrc/distributed/tp_qknorm.cuh
+ 73. python/sglang/kernels/jit/csrc/dsa/fused_store_index_cache.cuh
+ 74. python/sglang/kernels/jit/csrc/dsa/kpool_topk_transform.cuh
+ 75. python/sglang/kernels/jit/csrc/elementwise/activation.cuh
+ 76. python/sglang/kernels/jit/csrc/elementwise/add3.cuh
+ 77. python/sglang/kernels/jit/csrc/elementwise/concat_mla.cuh
+ 78. python/sglang/kernels/jit/csrc/elementwise/fast_topk.cuh
+ 79. python/sglang/kernels/jit/csrc/elementwise/fused_eh_norm.cuh
+ 80. python/sglang/kernels/jit/csrc/elementwise/fused_metadata_copy.cuh
+ 81. python/sglang/kernels/jit/csrc/elementwise/grouped_gemma_rmsnorm.cuh
+ 82. python/sglang/kernels/jit/csrc/elementwise/hc_combine.cuh
+ 83. python/sglang/kernels/jit/csrc/elementwise/kvcache.cuh
+ 84. python/sglang/kernels/jit/csrc/elementwise/qknorm.cuh
+ 85. python/sglang/kernels/jit/csrc/elementwise/rmsnorm.cuh
+ 86. python/sglang/kernels/jit/csrc/elementwise/rmsnorm_hf.cuh
+ 87. python/sglang/kernels/jit/csrc/elementwise/rope.cuh
+ 88. python/sglang/kernels/jit/csrc/elementwise/set_mla_kv_buffer.cuh
+ 89. python/sglang/kernels/jit/csrc/elementwise/set_mla_kv_concat_q.cuh
+ 90. python/sglang/kernels/jit/csrc/gemm/per_token_group_quant.cuh
+ 91. python/sglang/kernels/jit/csrc/kimi_k3/situ_and_mul.cuh
+ 92. python/sglang/kernels/jit/csrc/kv_canary/canary_plan_entries.cuh
+ 93. python/sglang/kernels/jit/csrc/kv_canary/canary_verify.cuh
+ 94. python/sglang/kernels/jit/csrc/kv_canary/canary_write.cuh
+ 95. python/sglang/kernels/jit/csrc/kvcacheio/hicache.cuh
+ 96. python/sglang/kernels/jit/csrc/kvcacheio/hisparse.cuh
+ 97. python/sglang/kernels/jit/csrc/kvcacheio/hisparse_spec.cuh
+ 98. python/sglang/kernels/jit/csrc/kvcacheio/relayout.cuh
+ 99. python/sglang/kernels/jit/csrc/kvcacheio/transfer_mamba.cuh
+100. python/sglang/kernels/jit/csrc/minimax/fused_gemma_qknorm_rope.cuh
+101. python/sglang/kernels/jit/csrc/minimax/fused_store_kv_index.cuh
+102. python/sglang/kernels/jit/csrc/minimax/minimax_decode_topk.cuh
+103. python/sglang/kernels/jit/csrc/minimax/per_token_quant_ue8m0.cuh
+104. python/sglang/kernels/jit/csrc/moe/align_single_token.cuh
+105. python/sglang/kernels/jit/csrc/moe/moe_fused_gate.cuh
+106. python/sglang/kernels/jit/csrc/moe/moe_topk_sigmoid.cuh
+107. python/sglang/kernels/jit/csrc/moe/route_quant_fused.cuh
+108. python/sglang/kernels/jit/csrc/moe/route_radix.cuh
+109. python/sglang/kernels/jit/csrc/moe/route_radix4_hip.cuh
+110. python/sglang/kernels/jit/csrc/moe/topk_sum.cuh
+111. python/sglang/kernels/jit/csrc/qprep_bf16_fp8_sm90/kernel.cuh
+112. python/sglang/kernels/jit/csrc/sparse_mla_q8kv8_prefill_sm90/kernel.cuh
+113. python/sglang/kernels/jit/csrc/speculative/sampling.cuh
+114. python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/fp4_utils.cuh
+115. python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/int8_v41.cuh
+116. python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/kv_layout.cuh
+117. python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/topk_impl.cuh
+118. python/sglang/kernels/jit/include/sgl_kernel/distributed/communicator.cuh
+119. python/sglang/kernels/jit/include/sgl_kernel/ptx/tma.cuh
+120. python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh
+121. python/sglang/kernels/jit/include/sgl_kernel/utils.cuh
+122. python/sglang/kernels/jit/utils/__init__.py
+123. python/sglang/kernels/jit/utils/arch.py
+124. python/sglang/kernels/jit/utils/common.py
+125. python/sglang/kernels/jit/utils/compile/toolchain.py
+126. python/sglang/kernels/jit/utils/deps.py
+127. python/sglang/kernels/kda_kernels/csrc/diffusion/norm_scale_shift.cuh
+128. python/sglang/kernels/kda_kernels/residual_gate_add_jit.py
+129. python/sglang/kernels/ops/activation/__init__.py
+130. python/sglang/kernels/ops/activation/_jit_situ_and_mul.py
+131. python/sglang/kernels/ops/attention/decode_attention.py
+132. python/sglang/kernels/ops/attention/dsa/dequant_k_cache.py
+133. python/sglang/kernels/ops/attention/dsa/index_buf_accessor.py
+134. python/sglang/kernels/ops/attention/dsa/kpool_topk_transform.py
+135. python/sglang/kernels/ops/attention/dsa/paged_mqa_logits.py
+136. python/sglang/kernels/ops/attention/dsa/quant_k_cache.py
+137. python/sglang/kernels/ops/attention/dsa/quant_k_cache_optimized.py
+138. python/sglang/kernels/ops/attention/dsa/tilelang_kernel.py
+139. python/sglang/kernels/ops/attention/dsa/triton_kernel.py
+140. python/sglang/kernels/ops/attention/dsv4/__init__.py
+141. python/sglang/kernels/ops/attention/dsv4/attn.py
+142. python/sglang/kernels/ops/attention/dsv4/candidate_blocks.py
+143. python/sglang/kernels/ops/attention/dsv4/compress.py
+144. python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py
+145. python/sglang/kernels/ops/attention/dsv4/elementwise.py
+146. python/sglang/kernels/ops/attention/dsv4/fp4_indexer_maca.py
+147. python/sglang/kernels/ops/attention/dsv4/index_buf_accessor.py
+148. python/sglang/kernels/ops/attention/dsv4/index_logits.py
+149. python/sglang/kernels/ops/attention/dsv4/kv_layout.py
+150. python/sglang/kernels/ops/attention/dsv4/online_c128_mtp.py
+151. python/sglang/kernels/ops/attention/dsv4/topk.py
+152. python/sglang/kernels/ops/attention/dsv4/torch_quant.py
+153. python/sglang/kernels/ops/attention/extend_attention.py
+154. python/sglang/kernels/ops/attention/fla/chunk_delta_h.py
+155. python/sglang/kernels/ops/attention/fla/chunk_intra.py
+156. python/sglang/kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py
+157. python/sglang/kernels/ops/attention/fla/kda.py
+158. python/sglang/kernels/ops/attention/fla/kda_opt_c500.py
+159. python/sglang/kernels/ops/attention/fla/kda_opt_config.py
+160. python/sglang/kernels/ops/attention/fla/utils.py
+161. python/sglang/kernels/ops/attention/flash_attention_v4.py
+162. python/sglang/kernels/ops/attention/flash_mla_sm120.py
+163. python/sglang/kernels/ops/attention/flash_mla_sm120_triton.py
+164. python/sglang/kernels/ops/attention/fused_qk_norm_rope_store.py
+165. python/sglang/kernels/ops/attention/minimax_decode_topk.py
+166. python/sglang/kernels/ops/attention/minimax_sparse/common/utils.py
+167. python/sglang/kernels/ops/attention/minimax_sparse/decode/flash_with_topk_idx.py
+168. python/sglang/kernels/ops/attention/minimax_sparse/decode/topk_sparse.py
+169. python/sglang/kernels/ops/attention/minimax_sparse/prefill/flash_with_topk_idx.py
+170. python/sglang/kernels/ops/attention/minimax_sparse/prefill/topk_sparse.py
+171. python/sglang/kernels/ops/attention/prefill_attention.py
+172. python/sglang/kernels/ops/diffusion/attention/vdn_delta_factors_jit.py
+173. python/sglang/kernels/ops/diffusion/common/platform.py
+174. python/sglang/kernels/ops/diffusion/modulate/scale_shift_triton.py
+175. python/sglang/kernels/ops/diffusion/norm/norm_triton.py
+176. python/sglang/kernels/ops/elementwise/elementwise.py
+177. python/sglang/kernels/ops/embeddings/engram_gate.py
+178. python/sglang/kernels/ops/embeddings/engram_gather.py
+179. python/sglang/kernels/ops/gemm/__init__.py
+180. python/sglang/kernels/ops/grammar/bitmask_ops.py
+181. python/sglang/kernels/ops/kvcache/hisparse.py
+182. python/sglang/kernels/ops/kvcache/kimi_k3_int8.py
+183. python/sglang/kernels/ops/kvcache/kv_indices.py
+184. python/sglang/kernels/ops/kvcache/mla_buffer.py
+185. python/sglang/kernels/ops/layernorm/mhc.py
+186. python/sglang/kernels/ops/layernorm/mhc_mega.py
+187. python/sglang/kernels/ops/layernorm/mhc_norm_maca.py
+188. python/sglang/kernels/ops/layernorm/mhc_vllm.py
+189. python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
+190. python/sglang/kernels/ops/memory/memcpy_triton.py
+191. python/sglang/kernels/ops/moe/__init__.py
+192. python/sglang/kernels/ops/moe/dsv4.py
+193. python/sglang/kernels/ops/moe/ep_moe_kernels.py
+194. python/sglang/kernels/ops/moe/fused_moe_triton_kernels.py
+195. python/sglang/kernels/ops/moe/moe_fused_gate.py
+196. python/sglang/kernels/ops/moe/trtllm_lora_temp/virtual_experts.py
+197. python/sglang/kernels/ops/moe/virtual_experts.py
+198. python/sglang/kernels/ops/quantization/__init__.py
+199. python/sglang/kernels/ops/quantization/fp8_kernel.py
+200. python/sglang/kernels/ops/quantization/int8_kernel.py
+201. python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
+202. python/sglang/kernels/ops/speculative/dspark/dspark_verify_window.py
+203. python/sglang/launch_server.py
+204. python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion/core/generator.py
+205. python/sglang/multimodal_gen/configs/sample/ltx_2.py
+206. python/sglang/multimodal_gen/configs/sample/minimax_h3.py
+207. python/sglang/multimodal_gen/configs/sample/sampling_params.py
+208. python/sglang/multimodal_gen/envs.py
+209. python/sglang/multimodal_gen/runtime/disaggregation/scheduler_mixin.py
+210. python/sglang/multimodal_gen/runtime/distributed/device_communicators/pynccl_wrapper.py
+211. python/sglang/multimodal_gen/runtime/distributed/group_coordinator.py
+212. python/sglang/multimodal_gen/runtime/distributed/ipc_cuda.py
+213. python/sglang/multimodal_gen/runtime/distributed/parallel_state.py
+214. python/sglang/multimodal_gen/runtime/entrypoints/cli/generate.py
+215. python/sglang/multimodal_gen/runtime/layers/activation.py
+216. python/sglang/multimodal_gen/runtime/layers/attention/backends/block_sparse_attn.py
+217. python/sglang/multimodal_gen/runtime/layers/attention/backends/sparse_linear_attn.py
+218. python/sglang/multimodal_gen/runtime/layers/layernorm.py
+219. python/sglang/multimodal_gen/runtime/layers/quantization/__init__.py
+220. python/sglang/multimodal_gen/runtime/layers/quantization/configs/kitchen_int8_config.py
+221. python/sglang/multimodal_gen/runtime/layers/usp.py
+222. python/sglang/multimodal_gen/runtime/layers/visual_embedding.py
+223. python/sglang/multimodal_gen/runtime/loader/rank_local_checkpoint.py
+224. python/sglang/multimodal_gen/runtime/managers/scheduler.py
+225. python/sglang/multimodal_gen/runtime/models/dits/flux.py
+226. python/sglang/multimodal_gen/runtime/models/dits/flux_2.py
+227. python/sglang/multimodal_gen/runtime/models/dits/glm_image.py
+228. python/sglang/multimodal_gen/runtime/models/dits/minimax_h3.py
+229. python/sglang/multimodal_gen/runtime/models/dits/wanvideo.py
+230. python/sglang/multimodal_gen/runtime/models/encoders/gemma_3.py
+231. python/sglang/multimodal_gen/runtime/models/encoders/mistral_3.py
+232. python/sglang/multimodal_gen/runtime/models/encoders/qwen2_5vl.py
+233. python/sglang/multimodal_gen/runtime/models/vaes/common.py
+234. python/sglang/multimodal_gen/runtime/models/vaes/ltx_2_vae.py
+235. python/sglang/multimodal_gen/runtime/models/vaes/wanvae.py
+236. python/sglang/multimodal_gen/runtime/pipelines_core/stages/denoising.py
+237. python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/ltx_2/decoding_av.py
+238. python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/ltx_2/denoising.py
+239. python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/ltx_2/denoising_av.py
+240. python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/reference_encoding.py
+241. python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/stages/comfyui_step.py
+242. python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/stages/denoising.py
+243. python/sglang/multimodal_gen/runtime/pipelines_core/stages/text_encoding.py
+244. python/sglang/multimodal_gen/runtime/platforms/__init__.py
+245. python/sglang/multimodal_gen/runtime/platforms/cuda.py
+246. python/sglang/multimodal_gen/runtime/platforms/interface.py
+247. python/sglang/multimodal_gen/test/unit/test_diffusion_import_isolation.py
+248. python/sglang/srt/arg_groups/attention_hook.py
+249. python/sglang/srt/arg_groups/choices.py
+250. python/sglang/srt/arg_groups/deepseek_v4_hook.py
+251. python/sglang/srt/arg_groups/field_order.py
+252. python/sglang/srt/arg_groups/fields/disagg.py
+253. python/sglang/srt/arg_groups/fields/exec_.py
+254. python/sglang/srt/arg_groups/fields/model.py
+255. python/sglang/srt/arg_groups/fields/parallel.py
+256. python/sglang/srt/arg_groups/hisparse_hook.py
+257. python/sglang/srt/arg_groups/model_hook.py
+258. python/sglang/srt/arg_groups/model_overrides/kimi_k3.py
+259. python/sglang/srt/arg_groups/overrides.py
+260. python/sglang/srt/arg_groups/pd_disaggregation_hook.py
+261. python/sglang/srt/arg_groups/speculative_hook.py
+262. python/sglang/srt/batch_overlap/single_batch_overlap.py
+263. python/sglang/srt/batch_overlap/two_batch_overlap.py
+264. python/sglang/srt/configs/__init__.py
+265. python/sglang/srt/configs/glm5_next.py
+266. python/sglang/srt/configs/hybrid_arch.py
+267. python/sglang/srt/configs/kimi_k25.py
+268. python/sglang/srt/configs/model_config.py
+269. python/sglang/srt/constrained/base_grammar_backend.py
+270. python/sglang/srt/constrained/outlines_backend.py
+271. python/sglang/srt/constrained/reasoner_grammar_backend.py
+272. python/sglang/srt/constrained/xgrammar_backend.py
+273. python/sglang/srt/disaggregation/base/conn.py
+274. python/sglang/srt/disaggregation/common/conn.py
+275. python/sglang/srt/disaggregation/decode.py
+276. python/sglang/srt/disaggregation/encoder/preprocessor.py
+277. python/sglang/srt/disaggregation/encoder/receiver.py
+278. python/sglang/srt/disaggregation/encoder/server.py
+279. python/sglang/srt/disaggregation/minilb.py
+280. python/sglang/srt/disaggregation/mooncake/conn.py
+281. python/sglang/srt/disaggregation/prefill.py
+282. python/sglang/srt/disaggregation/utils.py
+283. python/sglang/srt/distributed/communication_op.py
+284. python/sglang/srt/distributed/device_communicators/custom_all_reduce_utils.py
+285. python/sglang/srt/distributed/device_communicators/pynccl_wrapper.py
+286. python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py
+287. python/sglang/srt/distributed/parallel_state.py
+288. python/sglang/srt/entrypoints/engine.py
+289. python/sglang/srt/entrypoints/http_server.py
+290. python/sglang/srt/entrypoints/openai/protocol.py
+291. python/sglang/srt/entrypoints/openai/serving_chat.py
+292. python/sglang/srt/environ.py
+293. python/sglang/srt/eplb/eplb_manager.py
+294. python/sglang/srt/eplb/expert_distribution.py
+295. python/sglang/srt/function_call/glm47_moe_detector.py
+296. python/sglang/srt/function_call/glm4_moe_detector.py
+297. python/sglang/srt/function_call/inkling_detector.py
+298. python/sglang/srt/function_call/kimik3_detector.py
+299. python/sglang/srt/hardware_backend/mlx/model_runner_stub.py
+300. python/sglang/srt/layers/activation.py
+301. python/sglang/srt/layers/attention/attention_registry.py
+302. python/sglang/srt/layers/attention/base_attn_backend.py
+303. python/sglang/srt/layers/attention/deepseek_v4_backend.py
+304. python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
+305. python/sglang/srt/layers/attention/dsa/dsa_backend_kpool.py
+306. python/sglang/srt/layers/attention/dsa/dsa_backend_mtp_precompute.py
+307. python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+308. python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py
+309. python/sglang/srt/layers/attention/dsa/kpool_fp8_index.py
+310. python/sglang/srt/layers/attention/dsa/kpool_plan.py
+311. python/sglang/srt/layers/attention/dsa/utils.py
+312. python/sglang/srt/layers/attention/dsa_backend.py
+313. python/sglang/srt/layers/attention/dsv4/compressor_v2.py
+314. python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py
+315. python/sglang/srt/layers/attention/dsv4/indexer.py
+316. python/sglang/srt/layers/attention/dsv4/metadata.py
+317. python/sglang/srt/layers/attention/dsv4/sparse_prefill_utils.py
+318. python/sglang/srt/layers/attention/dsv4/v41_indexer/__init__.py
+319. python/sglang/srt/layers/attention/dsv4/v41_indexer/dense_blocks.py
+320. python/sglang/srt/layers/attention/dsv4/v41_indexer/full_topk.py
+321. python/sglang/srt/layers/attention/dsv4/v41_indexer/scoring.py
+322. python/sglang/srt/layers/attention/dsv4/v41_indexer/sparse_table.py
+323. python/sglang/srt/layers/attention/dsv4/v41_indexer/types.py
+324. python/sglang/srt/layers/attention/flashinfer_backend.py
+325. python/sglang/srt/layers/attention/flashinfer_mla_backend.py
+326. python/sglang/srt/layers/attention/flashmla_backend.py
+327. python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+328. python/sglang/srt/layers/attention/linear/gdn_backend.py
+329. python/sglang/srt/layers/attention/linear/kda_backend.py
+330. python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+331. python/sglang/srt/layers/attention/linear/kernels/kda_flashkda.py
+332. python/sglang/srt/layers/attention/linear/kernels/kda_triton.py
+333. python/sglang/srt/layers/attention/mamba/mamba2_metadata.py
+334. python/sglang/srt/layers/attention/minimax_sparse_backend.py
+335. python/sglang/srt/layers/attention/minimax_sparse_ops/minimax_sparse.py
+336. python/sglang/srt/layers/attention/minimax_sparse_ops/msa.py
+337. python/sglang/srt/layers/attention/minimax_sparse_ops/naive/topk_sparse.py
+338. python/sglang/srt/layers/attention/qsa/mqa.py
+339. python/sglang/srt/layers/attention/qsa/sparse_attn.py
+340. python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+341. python/sglang/srt/layers/attention/triton_backend.py
+342. python/sglang/srt/layers/attention/trtllm_mha_backend.py
+343. python/sglang/srt/layers/attention/vision.py
+344. python/sglang/srt/layers/attn_residual.py
+345. python/sglang/srt/layers/dcp/comm.py
+346. python/sglang/srt/layers/dcp/planner.py
+347. python/sglang/srt/layers/deep_gemm_wrapper/compile_utils.py
+348. python/sglang/srt/layers/deep_gemm_wrapper/configurer.py
+349. python/sglang/srt/layers/deep_gemm_wrapper/entrypoint.py
+350. python/sglang/srt/layers/dp_attention.py
+351. python/sglang/srt/layers/engram.py
+352. python/sglang/srt/layers/layer_boundary/adapters/context_parallel.py
+353. python/sglang/srt/layers/layer_boundary/construction.py
+354. python/sglang/srt/layers/layer_boundary/contracts.py
+355. python/sglang/srt/layers/layer_boundary/factories.py
+356. python/sglang/srt/layers/layer_boundary/residual/mhc.py
+357. python/sglang/srt/layers/layernorm.py
+358. python/sglang/srt/layers/linear.py
+359. python/sglang/srt/layers/logits_processor.py
+360. python/sglang/srt/layers/moe/ep_moe/layer.py
+361. python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+362. python/sglang/srt/layers/moe/moe_runner/deep_gemm.py
+363. python/sglang/srt/layers/moe/moe_runner/runner.py
+364. python/sglang/srt/layers/moe/moe_runner/triton.py
+365. python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
+366. python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe_triton_config.py
+367. python/sglang/srt/layers/moe/token_dispatcher/deepep.py
+368. python/sglang/srt/layers/moe/token_dispatcher/flashinfer_utils.py
+369. python/sglang/srt/layers/moe/token_dispatcher/standard.py
+370. python/sglang/srt/layers/moe/topk.py
+371. python/sglang/srt/layers/moe/utils.py
+372. python/sglang/srt/layers/quantization/__init__.py
+373. python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
+374. python/sglang/srt/layers/quantization/compressed_tensors/schemes/__init__.py
+375. python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_mxint4_moe.py
+376. python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a8_int8_moe.py
+377. python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a8_int8.py
+378. python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a8_int8_moe.py
+379. python/sglang/srt/layers/quantization/fp8.py
+380. python/sglang/srt/layers/quantization/fp8_utils.py
+381. python/sglang/srt/layers/quantization/modelopt_quant.py
+382. python/sglang/srt/layers/quantization/mxfp4.py
+383. python/sglang/srt/layers/quantization/mxfp4_flashinfer_trtllm_moe.py
+384. python/sglang/srt/layers/quantization/w8a8_int8.py
+385. python/sglang/srt/layers/radix_attention.py
+386. python/sglang/srt/layers/sampler.py
+387. python/sglang/srt/layers/vocab_parallel_embedding.py
+388. python/sglang/srt/lora/lora_manager.py
+389. python/sglang/srt/managers/data_parallel_controller.py
+390. python/sglang/srt/managers/hisparse_coordinator.py
+391. python/sglang/srt/managers/mm_utils.py
+392. python/sglang/srt/managers/overlap_utils.py
+393. python/sglang/srt/managers/schedule_batch.py
+394. python/sglang/srt/managers/schedule_policy.py
+395. python/sglang/srt/managers/scheduler.py
+396. python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+397. python/sglang/srt/managers/scheduler_components/dp_attn.py
+398. python/sglang/srt/managers/scheduler_components/pool_stats_observer.py
+399. python/sglang/srt/managers/scheduler_pp_mixin.py
+400. python/sglang/srt/managers/tp_worker.py
+401. python/sglang/srt/mem_cache/allocation.py
+402. python/sglang/srt/mem_cache/allocator/base.py
+403. python/sglang/srt/mem_cache/allocator/hisparse.py
+404. python/sglang/srt/mem_cache/common.py
+405. python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py
+406. python/sglang/srt/mem_cache/dsa_cache_layer_split.py
+407. python/sglang/srt/mem_cache/dsv41_request_window.py
+408. python/sglang/srt/mem_cache/hicache_storage.py
+409. python/sglang/srt/mem_cache/hisparse_memory_pool.py
+410. python/sglang/srt/mem_cache/hybrid_cache/host_pool_config.py
+411. python/sglang/srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py
+412. python/sglang/srt/mem_cache/index_key_cache.py
+413. python/sglang/srt/mem_cache/kv_cache_builder.py
+414. python/sglang/srt/mem_cache/kv_cache_configurator.py
+415. python/sglang/srt/mem_cache/kv_cache_dtype.py
+416. python/sglang/srt/mem_cache/memory_pool.py
+417. python/sglang/srt/mem_cache/pool_host/common.py
+418. python/sglang/srt/mem_cache/pool_host/dsa.py
+419. python/sglang/srt/mem_cache/pool_host/host_pool_decl.py
+420. python/sglang/srt/mem_cache/qsa_kv_pool.py
+421. python/sglang/srt/mem_cache/registry.py
+422. python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
+423. python/sglang/srt/mem_cache/swa_memory_pool.py
+424. python/sglang/srt/model_executor/cuda_graph_buffer_registry.py
+425. python/sglang/srt/model_executor/forward_batch_info.py
+426. python/sglang/srt/model_executor/input_buffers.py
+427. python/sglang/srt/model_executor/model_interfaces.py
+428. python/sglang/srt/model_executor/model_runner.py
+429. python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+430. python/sglang/srt/model_executor/model_runner_components/ngram_embedding_manager.py
+431. python/sglang/srt/model_executor/model_runner_components/weight_exporter.py
+432. python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+433. python/sglang/srt/model_executor/pool_configurator.py
+434. python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+435. python/sglang/srt/model_executor/runner/eager_runner.py
+436. python/sglang/srt/model_executor/runner/metadata_glue_graph.py
+437. python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+438. python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py
+439. python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py
+440. python/sglang/srt/model_loader/loader.py
+441. python/sglang/srt/models/deepseek_common/attention_backend_handler.py
+442. python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mha.py
+443. python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
+444. python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_fused_rope_rocm.py
+445. python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py
+446. python/sglang/srt/models/deepseek_common/online_rotation.py
+447. python/sglang/srt/models/deepseek_common/utils.py
+448. python/sglang/srt/models/deepseek_nextn.py
+449. python/sglang/srt/models/deepseek_v2.py
+450. python/sglang/srt/models/deepseek_v4.py
+451. python/sglang/srt/models/deepseek_v4_dspark.py
+452. python/sglang/srt/models/deepseek_v4_nextn.py
+453. python/sglang/srt/models/glm5_next.py
+454. python/sglang/srt/models/kimi_k25.py
+455. python/sglang/srt/models/kimi_k3.py
+456. python/sglang/srt/models/kimi_linear.py
+457. python/sglang/srt/models/mimo_v2.py
+458. python/sglang/srt/models/minimax_m2.py
+459. python/sglang/srt/models/minimax_m3.py
+460. python/sglang/srt/models/minimax_m3_vl.py
+461. python/sglang/srt/models/qwen3_5.py
+462. python/sglang/srt/models/qwen3_moe.py
+463. python/sglang/srt/models/registry.py
+464. python/sglang/srt/multimodal/processors/dots_note_omni_video_core/preprocess.py
+465. python/sglang/srt/multimodal/processors/glm4v.py
+466. python/sglang/srt/multimodal/processors/mimo_audio.py
+467. python/sglang/srt/multimodal/processors/mimo_v2.py
+468. python/sglang/srt/parser/reasoning_parser.py
+469. python/sglang/srt/runtime_context.py
+470. python/sglang/srt/server_args.py
+471. python/sglang/srt/speculative/dflash_info_v2.py
+472. python/sglang/srt/speculative/dspark_components/dspark_config.py
+473. python/sglang/srt/speculative/dspark_components/dspark_draft.py
+474. python/sglang/srt/speculative/dspark_components/dspark_verify.py
+475. python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+476. python/sglang/srt/speculative/eagle_disaggregation.py
+477. python/sglang/srt/speculative/eagle_draft_cuda_graph_runner.py
+478. python/sglang/srt/speculative/eagle_info.py
+479. python/sglang/srt/speculative/eagle_utils.py
+480. python/sglang/srt/speculative/eagle_worker_common.py
+481. python/sglang/srt/speculative/eagle_worker_v2.py
+482. python/sglang/srt/speculative/multi_layer_eagle_worker_v2.py
+483. python/sglang/srt/utils/common.py
+484. python/sglang/srt/utils/hf_transformers/common.py
+485. python/sglang/srt/utils/hf_transformers_patches.py
+486. python/sglang/srt/utils/numa_utils.py
+487. python/sglang/srt/utils/video_decoder.py
+488. python/sglang/srt/weight_cache/protocol.py
+489. python/sglang/version.py
+490. scripts/release/get_version_tag.py
+491. sgl-model-gateway/bindings/python/src/sglang_router/launch_router.py
+492. sgl-model-gateway/bindings/python/src/sglang_router/mini_lb.py
+493. sgl-model-gateway/bindings/python/src/sglang_router/router.py
+494. sgl-model-gateway/bindings/python/src/sglang_router/router_args.py
+495. test/manual/test_dsv41_ragged_prefill.py
+496. test/registered/attention/unittests/dsv4/test_deepseek_v4.py
+497. test/registered/e2e/models/test_deepseek_v41_pd_cp_dspark.py
+498. test/registered/kernels/ops/attention/test_dense_prefill_indexer.py
+499. test/registered/kernels/ops/attention/test_dsv41_prefill_sparse_indexer.py
+500. test/registered/kernels/ops/kvcache/test_set_mla_kv_buffer.py
+501. test/registered/spec/dspark/test_dspark_draft_path_default.py
+502. test/registered/unit/constrained/test_reasoner_grammar_backend.py
+503. test/registered/unit/distributed/test_parallel_state.py
+504. test/registered/unit/distributed/test_pp_comm_overlap.py
+505. test/registered/unit/entrypoints/openai/test_protocol.py
+506. test/registered/unit/function_call/test_function_call_parser.py
+507. test/registered/unit/layers/test_dsv4_nonpaged_indexer.py
+508. test/registered/unit/layers/test_mamba_prefill_track_metadata.py
+509. test/registered/unit/layers/test_radix_attention.py
+510. test/registered/unit/layers/test_radix_attention_padded_extend.py
+511. test/registered/unit/managers/scheduler_components/test_dp_attn.py
+512. test/registered/unit/mem_cache/test_dsv4_compressed_pools.py
+513. test/registered/unit/model_executor/test_pool_configurator.py
+514. test/registered/unit/server_args/test_server_args.py
+515. test/registered/unit/test_model_overrides.py
+
+
+The following files are newly added by MetaX Integrated Circuits (Shanghai) Co., Ltd. in 2026. All rights reserved.
+
+  1. python/sglang/kernels/aot/python/sgl_kernel/platform.py
+  2. python/sglang/kernels/aot/tests/test_pytorch_extension_compat.py
+  3. python/sglang/kernels/metax_sol_attn/build_hook.py
+  4. python/sglang/kernels/metax_sol_attn/csrc/anchor_proxy/butterfly_math.h
+  5. python/sglang/kernels/metax_sol_attn/csrc/select_proxy/butterfly_math.h
+  6. python/sglang/kernels/metax_sol_attn/csrc/selected_exact/butterfly_math.h
+  7. python/sglang/kernels/ops/activation/silu_lut.py
+  8. python/sglang/kernels/ops/attention/dsa/kv_cache_layout.py
+  9. python/sglang/kernels/ops/attention/dsa/triton_flashmla_kv.py
+ 10. python/sglang/kernels/ops/attention/dsv4/low_ratio_state.py
+ 11. python/sglang/multimodal_gen/runtime/layers/attention/backends/ab_attn.py
+ 12. python/sglang/multimodal_gen/runtime/layers/attention/backends/metax_sol_attn.py
+ 13. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/__init__.py
+ 14. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/adaptive_proxy.py
+ 15. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/anchor_evaluate.py
+ 16. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/attention.py
+ 17. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/balance_stats.py
+ 18. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/centroids.py
+ 19. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/dual_quality.py
+ 20. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/fused_final.py
+ 21. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/fused_layout.py
+ 22. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/fused_stats.py
+ 23. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/mlp.py
+ 24. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/norm_pack.py
+ 25. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/outlier_stats.py
+ 26. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/pilot.py
+ 27. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/quant_i8.py
+ 28. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/quantization/__init__.py
+ 29. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/quantize.py
+ 30. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/routing.py
+ 31. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/sampled_probe.py
+ 32. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/service.py
+ 33. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/settings.py
+ 34. python/sglang/multimodal_gen/runtime/layers/attention/metax_sol/tail_exact.py
+ 35. python/sglang/multimodal_gen/runtime/layers/quantization/minimax_h3_convrot.py
+ 36. python/sglang/multimodal_gen/test/unit/test_cli_generate_shutdown.py
+ 37. python/sglang/multimodal_gen/test/unit/test_diffusion_embedded_guidance.py
+ 38. python/sglang/multimodal_gen/test/unit/test_glm_image_attention_aliasing.py
+ 39. python/sglang/multimodal_gen/test/unit/test_ltx2_patch.py
+ 40. python/sglang/multimodal_gen/test/unit/test_rank_local_mixed_row_checkpoint.py
+ 41. python/sglang/multimodal_gen/test/unit/test_wan_vae_maca_layout.py
+ 42. python/sglang/srt/eplb/mock_balance_tensor.py
+ 43. python/sglang/srt/layers/attention/dsv4/index_cache_kind.py
+ 44. python/sglang/srt/layers/attention/qsa/qwen_sparse_attn_adapter.py
+ 45. python/sglang/srt/layers/quantization/minimax_m3_mxfp4.py
+ 46. test/manual/test_maca_merge_contracts.py
+ 47. test/registered/kernels/test_minimax_msa.py
+ 48. test/registered/unit/disaggregation/test_dsv41_dspark_pd.py
+ 49. test/registered/unit/disaggregation/test_pd_eagle_retraction.py
+ 50. test/registered/unit/disaggregation/test_pd_eagle_retraction_contract.py
+ 51. test/registered/unit/kernels/test_aot_backend.py
+ 52. test/registered/unit/kernels/test_jit_flashinfer_dependencies.py
+ 53. test/registered/unit/layers/attention/test_deepseek_v4_idle.py
+ 54. test/registered/unit/layers/test_minimax_msa_adapter.py
+ 55. test/registered/unit/layers/test_minimax_sparse_backend_metadata.py
+ 56. test/registered/unit/layers/test_minimax_sparse_backend_verify.py
+ 57. test/registered/unit/model_executor/test_cp_model_interfaces.py
+ 58. test/registered/unit/models/test_minimax_m3_rtn_contract.py
+ 59. test/registered/unit/server_args/test_deepseek_v41_text_only_pd.py

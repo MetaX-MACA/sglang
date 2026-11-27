@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Dependency-free MiniMax RTN dispatch and checkpoint ABI tests."""
 
 import ast

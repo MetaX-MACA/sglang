@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """
 AB-Attention (anchor-based attention, arXiv 2610.39663) backend — MCUTLASS fwd.
 

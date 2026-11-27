@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Dependency-free tests for PD retraction failure and cleanup contracts."""
 
 from __future__ import annotations

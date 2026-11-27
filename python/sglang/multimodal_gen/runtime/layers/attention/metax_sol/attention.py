@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """K8 / response16 SOL attention with configurable local protection SOL attention for MiniMax-H3."""
 from functools import lru_cache
 import importlib.util
