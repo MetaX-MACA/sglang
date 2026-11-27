@@ -296,7 +296,8 @@ class EagerRunner(BaseRunner):
             return model_runner.decode_attn_backend, forward_context(
                 ForwardContext(attn_backend=model_runner.decode_attn_backend)
             )
-        return model_runner.attn_backend, contextlib.nullcontext()
+        # A speculative draft forward publishes its per-step backend here.
+        return get_attn_backend(), contextlib.nullcontext()
 
     def _execute_decode(
         self,
@@ -400,8 +401,9 @@ class EagerRunner(BaseRunner):
                 # Prepare model-specific attention metadata before planning,
                 # e.g. Moss-VL's prefill cross-attention custom mask.
                 model_runner.model.prepare_forward_batch(forward_batch)
-            model_runner.attn_backend.init_forward_metadata(forward_batch)
-            model_runner.attn_backend.prepare_prefill_shared_read_snapshot(
+            attn_backend = get_attn_backend()
+            attn_backend.init_forward_metadata(forward_batch)
+            attn_backend.prepare_prefill_shared_read_snapshot(
                 forward_batch,
                 num_qo_tokens=len(forward_batch.input_ids),
             )

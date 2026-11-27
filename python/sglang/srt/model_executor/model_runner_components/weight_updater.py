@@ -67,6 +67,15 @@ def _unsupported_derived_weight_cache_error(
             if reason is not None:
                 return reason
     from sglang.kernels.ops.gemm.bf16_fp32 import hpc_bf16xfp32_gemm_enabled
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.get():
+        return (
+            "Online weight updates are not supported with "
+            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES: the KDA projections are quantized at load."
+        )
+
+    from sglang.kernels.ops.attention.dsv4.gemm import hpc_bf16xfp32_gemm_enabled
 
     if hpc_bf16xfp32_gemm_enabled():
         return (

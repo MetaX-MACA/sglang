@@ -123,18 +123,21 @@ def _get_flashinfer_gdn_kernels():
                 gated_delta_rule_decode_pretranspose,
                 gated_delta_rule_mtp,
             )
-            # from flashinfer.gdn_kernels.gdn_decode_bf16_state import (
-            #     gated_delta_rule_mtp as gated_delta_rule_mtp_bf16,
-            # )
+            # The MACA wheel exposes the FP32-state MTP API in gdn_decode.
+            # Its NVIDIA-only BF16-state module is not packaged.
+            gated_delta_rule_mtp_bf16 = None
+            if not is_maca():
+                from flashinfer.gdn_kernels.gdn_decode_bf16_state import (
+                    gated_delta_rule_mtp as gated_delta_rule_mtp_bf16,
+                )
             from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
             _flashinfer_chunk_gated_delta_rule = chunk_gated_delta_rule
             _flashinfer_gated_delta_rule_mtp = gated_delta_rule_mtp
-            # _flashinfer_gated_delta_rule_mtp_bf16 = gated_delta_rule_mtp_bf16
-            _flashinfer_gated_delta_rule_mtp_bf16 = None
+            _flashinfer_gated_delta_rule_mtp_bf16 = gated_delta_rule_mtp_bf16
             _flashinfer_gated_delta_rule_decode = gated_delta_rule_decode_pretranspose
             _flashinfer_gdn_available = (
-                (is_cuda() and torch.cuda.get_device_capability()[0] >= 9) or (is_maca())
+                (is_cuda() and torch.cuda.get_device_capability()[0] >= 9) or is_maca()
             )
             if _flashinfer_gdn_available:
                 logger.info("FlashInfer GDN kernels loaded successfully")
@@ -195,7 +198,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # The SM120 chunked-prefill kernel only accepts float32 initial
         # states; SM100 accepts the state-pool dtype directly.
         self._prefill_needs_fp32_state = sm_major >= 12
-        self.supports_target_verify = sm_major in (9, 10)
+        self.supports_target_verify = sm_major in (9, 10) or is_maca()
         self._aligned_input_buffers: dict[tuple, torch.Tensor] = {}
         self._aligned_parameter_cache: dict[
             tuple, tuple[torch.Tensor, torch.Tensor]

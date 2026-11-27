@@ -374,6 +374,17 @@ class OpenAIServingChat(OpenAIServingBase):
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
         )
+        # GLM-5.3 keeps the GLM-4.x prompt/tool-call format but replaces the
+        # ``enable_thinking`` toggle with an always-on "Reasoning Effort:" header
+        # (depth controlled by ``reasoning_effort`` low/high/max). The template
+        # ignores ``enable_thinking``, so sending ``enable_thinking=false`` (or
+        # ``reasoning_effort=none``, which 245257 normalises into it) must not be
+        # treated as "thinking off" -- that either leaks the scratchpad or, with
+        # tools, makes the glm47 grammar mask `` response`` and run away to
+        # max_tokens (sglang issue #48336). We detect the template fingerprint
+        # (same predicate as vllm PR #56994) and map the disable to a shallow
+        # "low" reasoning effort instead.
+        self._is_glm53 = self._glm53_always_thinks()
 
     def _probe_prompt_text_round_trip(self) -> bool:
         """Does rendering the chat template to text and re-encoding lose anything?
@@ -406,6 +417,28 @@ class OpenAIServingChat(OpenAIServingBase):
             # A template that needs kwargs this probe does not supply tells us
             # nothing; keep the long-standing text path.
             return False
+
+    def _glm53_always_thinks(self) -> bool:
+        """True when the tokenizer's chat template is the GLM-5.3 family.
+
+        Signature ported from vllm #56994: ``[gMASK]<sop>`` + "Reasoning
+        Effort:" header, no ``enable_thinking`` switch, GLM tool-call tags.
+        """
+        try:
+            chat_template = getattr(
+                self.tokenizer_manager.tokenizer, "chat_template", None
+            )
+        except Exception:
+            return False
+        return (
+            isinstance(chat_template, str)
+            and "[gMASK]<sop>" in chat_template
+            and "Reasoning Effort:" in chat_template
+            and "enable_thinking" not in chat_template
+            and "<tool_call>" in chat_template
+            and "<arg_key>" in chat_template
+            and "<arg_value>" in chat_template
+        )
 
     def _handle_last_assistant_message(
         self,
@@ -907,25 +940,35 @@ class OpenAIServingChat(OpenAIServingBase):
                 finish_reason_type,
             )
             if reasoning_text:
-                usage = None
-                if continuous_usage_stats:
-                    usage = UsageProcessor.calculate_token_usage(
-                        prompt_tokens=prompt_tokens.get(index, 0),
-                        reasoning_tokens=reasoning_tokens.get(index, 0),
-                        completion_tokens=completion_tokens.get(index, 0),
-                        cached_tokens=self._continuous_usage_cached_details(content),
-                    ).model_dump()
+                # GLM-5.3 shim: when the request disabled thinking (mapped to
+                # "low"), fold the scratchpad into the following content chunk
+                # instead of streaming it as `reasoning_content` -- mirrored the
+                # non-streaming path in OpenAIServingChat._handle_single_loop.
+                if getattr(request, "glm53_reasoning_disabled", False):
+                    delta = reasoning_text + (delta or "")
+                    reasoning_text = None
+                if reasoning_text:
+                    usage = None
+                    if continuous_usage_stats:
+                        usage = UsageProcessor.calculate_token_usage(
+                            prompt_tokens=prompt_tokens.get(index, 0),
+                            reasoning_tokens=reasoning_tokens.get(index, 0),
+                            completion_tokens=completion_tokens.get(index, 0),
+                            cached_tokens=self._continuous_usage_cached_details(
+                                content
+                            ),
+                        ).model_dump()
 
-                yield build_sse_content(
-                    chunk_id=content["meta_info"]["id"],
-                    created=int(time.time()),
-                    model=request.model,
-                    index=index,
-                    reasoning_content=reasoning_text,
-                    logprobs=remaining_logprobs,
-                    usage=usage,
-                )
-                remaining_logprobs = None
+                    yield build_sse_content(
+                        chunk_id=content["meta_info"]["id"],
+                        created=int(time.time()),
+                        model=request.model,
+                        index=index,
+                        reasoning_content=reasoning_text,
+                        logprobs=remaining_logprobs,
+                        usage=usage,
+                    )
+                    remaining_logprobs = None
 
         # Handle tool calls
         if self._tool_call_parsing_active(request):
@@ -1654,6 +1697,23 @@ class OpenAIServingChat(OpenAIServingBase):
             extra_template_kwargs = {}
             if request.reasoning_effort is not None:
                 extra_template_kwargs["reasoning_effort"] = request.reasoning_effort
+
+            # GLM-5.3: the template has no thinking switch, so an
+            # ``enable_thinking=false`` (or ``reasoning_effort=none`` normalised
+            # into it) must map to a shallow "low" reasoning effort rather than
+            # "thinking off" -- the latter either leaks the scratchpad into
+            # ``content`` or, with tools, makes the glm47 grammar mask
+            # `` response`` and run away to max_tokens (#48336). Mark the
+            # request so the response path stops emitting ``reasoning_content``.
+            if (
+                self._is_glm53
+                and (request.chat_template_kwargs or {})
+                .get("enable_thinking", True)
+                is False
+            ):
+                extra_template_kwargs["reasoning_effort"] = "low"
+                request.glm53_reasoning_disabled = True
+
             if request.chat_template_kwargs:
                 extra_template_kwargs.update(request.chat_template_kwargs)
 
@@ -2397,6 +2457,16 @@ class OpenAIServingChat(OpenAIServingBase):
             reasoning_text, tool_calls = self._get_parsed_response_fields(
                 reasoning_text, tool_calls
             )
+
+            # GLM-5.3 shim: when the request asked to disable thinking (mapped
+            # to "low"), fold the shallow scratchpad back into normal content
+            # so the API reports no `reasoning_content` (see __init__).
+            if (
+                getattr(request, "glm53_reasoning_disabled", False)
+                and reasoning_text
+            ):
+                text = reasoning_text + (text or "")
+                reasoning_text = None
 
             choice_data = ChatCompletionResponseChoice(
                 index=idx,

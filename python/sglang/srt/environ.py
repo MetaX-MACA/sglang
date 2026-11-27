@@ -736,6 +736,9 @@ class Envs:
     # ===================================================================
     MX_ENABLE_FUSE_RMSNORM_QUANT = EnvBool(False)
     MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL = EnvBool(False)
+    MX_ENABLE_GLM5_NEXT_MEGA_MHC = EnvBool(False)
+    MX_ENABLE_GLM5_NEXT_MEGA_MHC_ATTN_INPUT = EnvBool(False)
+    MX_ENABLE_GLM5_NEXT_TILELANG_MHC_RMSNORM = EnvBool(False)
     MX_ENABLE_FUSE_SILUMUL_QUANT = EnvBool(False)
     MX_DEEPEP_DISPATCH_PACK_ALIGN_SIZE = EnvInt(256)
     MX_ENABLE_WARMUP_OUTPUT = EnvBool(False)
@@ -752,6 +755,7 @@ class Envs:
     MX_ENABLE_FLASH_MLA_METADATA_CACHE = EnvBool(False)
     MX_ENABLE_DSA_INDEXER_GEMM_BF16 = EnvBool(False)
     MX_USE_INDEXER_LOGITS_OPT = EnvBool(True)
+    MX_ENABLE_KDA_PROJECTION_FUSION = EnvBool(False)
     MX_ENABLE_KDA_CPU_TOKENS = EnvBool(False)
     # GLM5.3 KDA (MACA): use mcoplib fused_sigmoid_gating_delta_rule_update
     # (recurrent/verify) and chunk_gated_delta_rule_fwd_h (chunk-H) kernels.
@@ -1116,6 +1120,11 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
+    # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
+    # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
+    # per-token activations). Any of o_proj and the fused input projection qkv_proj,
+    # f_a_proj, g_a_proj (together; b_proj rides along).
+    SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(tuple())
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
     # since the block-scale MoE kernel lacks SwiGLU-OAI
