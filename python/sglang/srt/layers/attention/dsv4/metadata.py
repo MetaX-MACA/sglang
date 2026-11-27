@@ -206,6 +206,8 @@ class PagedIndexerMetadata:
     )
 
     def __post_init__(self):
+        # Not a dataclass field: graph copies retain destination plan addresses.
+        self._dcp_indexer_plan = None
         torch_fp8_logits = (
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
             and get_dsv4_index_cache_type() != "bf16"
@@ -304,6 +306,22 @@ class PagedIndexerMetadata:
             f"compress_ratio {self.compress_ratio} must divide page_size {self.page_size}"
         )
 
+    def get_dcp_indexer_plan(self, group):
+        from sglang.srt.layers.attention.dsv4.dcp_indexer import (
+            DcpQueryIndexerPlan,
+        )
+
+        plan_type = DcpQueryIndexerPlan
+        if self._dcp_indexer_plan is None:
+            self._dcp_indexer_plan = plan_type(
+                self.page_table, self.compressed_seq_lens,
+                self.compressed_page_size, group.world_size, group.rank_in_group
+            )
+        plan = self._dcp_indexer_plan
+        assert isinstance(plan, plan_type), "DCP indexer mode cannot change after graph capture"
+        assert (plan.world, plan.rank) == (group.world_size, group.rank_in_group)
+        return plan
+
     def _mqa_logits_budget(self, *, num_rows: int) -> Optional[int]:
         """Free-memory budget for this forward's logits; None disables chunking.
 
@@ -392,6 +410,8 @@ class PagedIndexerMetadata:
             assign_fields=assign_fields,
         )
         self.nonpaged_plan = None
+        if self._dcp_indexer_plan is not None:
+            self._dcp_indexer_plan.refresh(self.page_table, self.compressed_seq_lens)
 
 
 def maybe_copy_inplace(dst, *, src) -> None:

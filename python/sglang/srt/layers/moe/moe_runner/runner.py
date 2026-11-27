@@ -82,7 +82,9 @@ class MoeRunner:
                 "--moe-runner-backend hpc_ops for this model."
             )
 
-        if get_moe_a2a_backend().is_deepep_v2() and not runner_backend.is_deep_gemm():
+        if get_moe_a2a_backend().is_deepep_v2() and not (
+            runner_backend.is_deep_gemm() or runner_backend.is_mxfp4_w4a8()
+        ):
             raise ValueError(
                 "--moe-a2a-backend deepep_v2 requires the deep_gemm MoE runner, "
                 f"but this MoE layer's quantization method selected the "
@@ -161,13 +163,20 @@ class MoeRunner:
             # Import here (not at module top, to avoid a circular import) to
             # register the hpc_ops fused func before the pool lookup.
             from sglang.srt.layers.moe.moe_runner import hpc_ops  # noqa: F401
+        elif runner_backend.is_mxfp4_w4a8():
+            # Uses the fused FusedMoeGEMM path when a2a_backend == "none", and
+            # falls back to DeepGemmRunnerCore (MaskedGroupedGEMM FP4xFP8) for
+            # A2A backends such as DeepEP low-latency.
+            self.runner_core = DeepGemmRunnerCore(config)
         else:
             raise NotImplementedError(f"Unsupported runner backend: {runner_backend}")
 
         # Skip fused func if LoRA is enabled (LoRA requires non-fused path)
         if not lora_enabled:
             a2a_backend_name = get_moe_a2a_backend().value
-            runner_backend_name = runner_backend.value
+            runner_backend_name = (
+                "triton" if runner_backend.is_mxfp4_w4a8() else runner_backend.value
+            )
 
             # TODO(cwan): add a server argument to disable fused func
             self.fused_func = FusedOpPool.get_fused_func(

@@ -4777,19 +4777,18 @@ def parse_module_path(module_path, function_name, create_dummy):
     return final_module, None
 
 
-@lru_cache(maxsize=1)
 def mxfp8_block_convert_required():
     """Whether MXFP8 weights must be converted to block-fp8 [128,128] at load.
 
     gfx942 (CDNA3) has no hardware MX-scaled matmul: ``tl.dot_scaled`` fails to
     lower and the gfx950 ``mfma_scale`` intrinsics are unavailable. So MXFP8
     checkpoints there are converted to block-fp8 [128,128] at load and run
-    through the native block-fp8 kernels. gfx95 keeps its native MX path (this
-    returns False there).
+    through the native block-fp8 kernels. The explicit conversion flag also
+    enables this path on platforms such as MACA.
     """
-    if not torch.version.hip:
-        return False
-    return is_gfx942_supported() and not is_gfx95_supported()
+    return envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT.get() or (
+        is_gfx942_supported() and not is_gfx95_supported()
+    )
 
 
 # LoRA-related constants and utilities

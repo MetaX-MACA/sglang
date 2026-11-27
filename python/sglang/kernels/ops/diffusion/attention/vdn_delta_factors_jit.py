@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.utils import is_maca
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -74,10 +75,11 @@ def vdn_delta_factors(
 def can_use_vdn_delta_factors(
     device: torch.device, dtype: torch.dtype, head_dim: int
 ) -> bool:
-    """The register inverse is specialized to FP32, 128-wide heads on SM80+."""
+    """The register inverse uses NVIDIA PTX; CUDA compatibility alone is insufficient."""
     return (
         device.type == "cuda"
         and not torch.version.hip
+        and not is_maca()
         and dtype is torch.float32
         and head_dim == HEAD_DIM
         and torch.cuda.get_device_capability(device)[0] >= 8

@@ -2630,7 +2630,7 @@ def _maca_fast_decode_plan(
                 if page_size == 1
                 else last_page_len.cpu()
             )
-            self._plan_info = self._cached_module.plan(
+            plan_args = [
                 *workspace,
                 _get_range_buf(batch_size + 1, "cpu"),
                 indptr_host,
@@ -2644,7 +2644,14 @@ def _maca_fast_decode_plan(
                 head_dim,
                 head_dim,
                 False,
-            )
+            ]
+            # Legacy MACA wrappers have no backend selector and use the 15-arg ABI.
+            if getattr(self, "_backend", None) == "fa2":
+                # Preserve the captured window and the default MACA split policy.
+                plan_args.extend(
+                    [self._window_left, -1, False, 0, 0]
+                )  # num_colocated_ctas=0, uniform_q_len=0 for single-token decode
+            self._plan_info = self._cached_module.plan(*plan_args)
         else:
             self._plan_info = self._cached_module.plan(
                 *workspace,

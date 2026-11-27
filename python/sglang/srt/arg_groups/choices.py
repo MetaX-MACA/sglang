@@ -135,6 +135,7 @@ SAMPLING_BACKEND_CHOICES = set(BUILT_IN_SAMPLING_BACKENDS)
 
 MOE_RUNNER_BACKEND_CHOICES = [
     "auto",
+    "mxfp4_w4a8",
     "deep_gemm",
     "triton",
     "triton_kernel",

@@ -210,6 +210,11 @@ def _should_use_masked_standard_layout(
     quant_info: DeepGemmMoeQuantInfo,
     hidden_states: torch.Tensor,
 ) -> bool:
+    if quant_info.use_fp4_w4a8:
+        # MACA's MXFP4 masked kernels (BF16xFP4 W4A16 and FP8xFP4 W4A8) require
+        # masked inputs; the contiguous DeepGEMM API only supports FP8 weights.
+        return True
+
     # Preserve the Oakhaven WideEP escape hatch while adopting upstream's
     # memory-budget-based auto policy. CUDA graph capture remains masked.
     if (
@@ -328,6 +333,11 @@ class DeepGemmMoeQuantInfo(MoeQuantInfo):
     use_int4_w4a8: bool = False
     use_int8_w8a8: bool = False
     use_mxfp8: bool = False
+    use_fp4_w4a8: bool = False
+    w13_scale_b: Optional[torch.Tensor] = None
+    w13_scale_t: Optional[torch.Tensor] = None
+    w2_scale_b: Optional[torch.Tensor] = None
+    w2_scale_t: Optional[torch.Tensor] = None
 
     def __post_init__(self):
         if self.use_mxfp8:
@@ -419,6 +429,14 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                         "Use DeepEP with --deepep-mode low_latency."
                     )
                 hidden_states = self._run_masked_int8_int4_gemm(
+                    runner_input, quant_info, running_state
+                )
+            elif getattr(quant_info, "use_fp4_w4a8", False):
+                if not runner_input.use_masked_gemm:
+                    raise NotImplementedError(
+                        "DeepGEMM MXFP4 W4A8 currently requires a masked expert layout."
+                    )
+                hidden_states = self._run_masked_fp4_fp8_gemm(
                     runner_input, quant_info, running_state
                 )
             elif not runner_input.use_masked_gemm:
@@ -635,6 +653,9 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 )
 
             down_gemm_overlap_args.start_event.record()
+            num_blocks = envs.MX_MASKED_INT8_INT4_GEMM_NUM_BLOCKS.get()
+            if num_blocks <= 0:
+                num_blocks = down_gemm_overlap_args.num_sms
             gemm(
                 [max_tokens, output_width, w2_weight.shape[-1] * 2],
                 down_input_packed.view(torch.int8),
@@ -645,7 +666,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 scale_b=w2_scale,
                 signal=down_gemm_overlap_args.signal,
                 single_batch_overlap=True,
-                num_blocks=down_gemm_overlap_args.num_sms,
+                num_blocks=num_blocks,
             )
 
             block_m = 128
@@ -1242,6 +1263,88 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         deep_gemm_wrapper.grouped_gemm_nt_fp4bf16_masked(
             (down_input, down_input_scale),
             (w2_weight, w2_scale),
+            down_output,
+            masked_m,
+            expected_m,
+        )
+
+        return down_output
+
+    def _run_masked_fp4_fp8_gemm(
+        self,
+        runner_input: DeepGemmRunnerInput,
+        quant_info: DeepGemmMoeQuantInfo,
+        running_state: dict,
+    ) -> torch.Tensor:
+        from sglang.srt.layers import deep_gemm_wrapper
+
+        hidden_states = runner_input.hidden_states
+        hidden_states_scale = runner_input.hidden_states_scale
+        masked_m = runner_input.masked_m
+        expected_m = runner_input.expected_m
+
+        w13_weight = quant_info.w13_weight
+        w2_weight = quant_info.w2_weight
+        w13_scale_b = quant_info.w13_scale_b
+        w13_scale_t = quant_info.w13_scale_t
+        w2_scale_b = quant_info.w2_scale_b
+        w2_scale_t = quant_info.w2_scale_t
+
+        hidden_states_device = running_state["hidden_states_device"]
+        scale_block_size = 128
+
+        # GroupGemm-0
+        num_groups, m, _ = hidden_states.shape
+        n = w13_weight.size(1)
+        gateup_output = torch.empty(
+            (num_groups, m, n), device=hidden_states_device, dtype=torch.bfloat16
+        )
+
+        deep_gemm_wrapper.grouped_gemm_nt_fp4fp8_masked(
+            (hidden_states, hidden_states_scale),
+            (w13_weight, w13_scale_b, w13_scale_t),
+            gateup_output,
+            masked_m,
+            expected_m,
+        )
+        dispose_tensor(hidden_states)
+        dispose_tensor(hidden_states_scale)
+
+        # Act
+        if self.config.activation == "situ":
+            down_input, down_input_scale = _varlen_deep_gemm_situ_mul_quant(
+                gateup_output,
+                masked_m,
+                group_size=scale_block_size,
+                topk=self.config.top_k,
+                beta=self.config.gemm1_alpha,
+                linear_beta=self.config.gemm1_clamp_limit,
+            )
+        else:
+            down_input, down_input_scale = _varlen_deep_gemm_silu_mul_quant(
+                gateup_output,
+                masked_m,
+                group_size=scale_block_size,
+                topk=self.config.top_k,
+                swiglu_limit=self.swiglu_limit,
+                swizzle=self.use_swizzle,
+                gemm1_alpha=self.config.gemm1_alpha,
+                gemm1_clamp_limit=self.config.gemm1_clamp_limit,
+            )
+        del gateup_output
+
+        # GroupGemm-1
+        n = w2_weight.shape[1]
+        with use_symmetric_memory(
+            get_tp_group(), disabled=not is_allocation_symmetric()
+        ):
+            down_output = torch.empty(
+                (num_groups, m, n), device=hidden_states_device, dtype=torch.bfloat16
+            )
+
+        deep_gemm_wrapper.grouped_gemm_nt_fp4fp8_masked(
+            (down_input, down_input_scale),
+            (w2_weight, w2_scale_b, w2_scale_t),
             down_output,
             masked_m,
             expected_m,

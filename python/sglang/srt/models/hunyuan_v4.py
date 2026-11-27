@@ -745,6 +745,8 @@ class HYV4ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         super().__init__()
         self.config = config
         self.quant_config = quant_config
+        # Required by the shared MLA loader; full INT8 dequantization is disabled.
+        self.enable_dequant_bf16 = False
         self.pp_group = get_parallel().pp_group
         self.model = HYV4Model(config, quant_config, f"{prefix}.model")
         self.num_fused_shared_experts = max(

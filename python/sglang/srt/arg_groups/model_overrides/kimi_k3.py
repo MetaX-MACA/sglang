@@ -13,6 +13,7 @@ from sglang.srt.arg_groups.model_override_base import (
     is_attention_backend_not_set,
     resolving_view,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -54,17 +55,36 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     if cfg.kv_cache_dtype == "int8":
         if cfg.dcp_size > 1:
-            raise ValueError("Kimi-K3 INT8 KV cache does not support DCP.")
-        if attention_backends_of(cfg) == (None, None):
-            logger.info("Kimi-K3 INT8 KV cache selects the Triton attention backend.")
-            return {
-                "prefill_attention_backend": "triton",
-                "decode_attention_backend": "triton",
+            if not get_platform().is_maca or attention_backends_of(cfg) not in (
+                (None, None),
+                ("flashinfer", "flashmla"),
+                ("flashmla", "flashmla"),
+            ):
+                raise ValueError(
+                    "Kimi-K3 INT8 DCP requires MACA and FlashMLA decode."
+                )
+            if cfg.speculative_algorithm not in (None, "DSPARK"):
+                raise ValueError("Kimi-K3 INT8 DCP only supports DSPARK speculation.")
+        elif attention_backends_of(cfg) == (None, None):
+            backend = "flashmla" if get_platform().is_maca else "triton"
+            logger.info("Kimi-K3 INT8 KV cache selects the %s attention backend.", backend)
+            overrides = {
+                "prefill_attention_backend": backend,
+                "decode_attention_backend": backend,
             }
+            if backend == "flashmla":
+                overrides["flashinfer_mla_disable_ragged"] = True
+            return overrides
 
-        if attention_backends_of(cfg) == ("flashinfer", "flashmla"):
+        if cfg.dcp_size == 1 and attention_backends_of(cfg) in (
+            ("flashinfer", "flashmla"),
+            ("flashmla", "flashmla"),
+        ):
             return {"flashinfer_mla_disable_ragged": True}
-
+    if cfg.enable_prefill_cp:
+        raise ValueError(
+            "Kimi-K3 does not support --enable-prefill-cp yet (Kimi-K3.1 does)."
+        )
     if cfg.dcp_size > 1:
         overrides = {}
         if cfg.enable_symm_mem:
@@ -89,14 +109,24 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
                 )
 
             # DSPARK target-verify + draft-extend must run on the decode
-            # (cutedsl_mla) backend, whose _run_decode_kernel implements the DCP
-            # signature (causal_seqs / cp_world / cp_rank). The default
+            # backend: cutedsl_mla implements causal_seqs / cp_world / cp_rank;
+            # INT8 FlashMLA flattens static verify into causal single-Q rows.
+            # The default
             # "prefill" routes verify to trtllm_mla, whose base _run_decode_kernel
             # lacks that DCP path (TypeError: unexpected kwarg 'causal_seqs').
             overrides["speculative_attention_mode"] = "decode"
 
         prefill_backend, decode_backend = attention_backends_of(cfg)
-        if decode_backend == "cutedsl_mla" or decode_backend is None:
+
+        if cfg.kv_cache_dtype == "int8":
+            overrides.update(
+                prefill_attention_backend=prefill_backend or "flashmla",
+                decode_attention_backend="flashmla",
+                flashinfer_mla_disable_ragged=True,
+            )
+        elif decode_backend == "cutedsl_mla" or (
+            decode_backend is None and not get_platform().is_maca
+        ):
             _require_kimi_k3_cutedsl_dcp_support()
             logger.info(
                 "Kimi-K3 DCP keeps decode attention backend 'cutedsl_mla' "
@@ -135,9 +165,29 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
                 prefill_attention_backend=prefill_ab,
                 decode_attention_backend="aiter",
             )
+        elif (
+            decode_backend == "flashinfer" or decode_backend is None
+        ) and get_platform().is_maca:
+            if cfg.speculative_algorithm == "DSPARK":
+                raise ValueError(
+                    "Kimi-K3 DCP + DSPARK is not supported with the MetaX "
+                    "FlashInfer MLA backend."
+                )
+            logger.info(
+                "Kimi-K3 DCP on MetaX uses FlashInfer MLA for prefill and "
+                "decode (prefill=%r, decode=%r).",
+                prefill_backend,
+                decode_backend,
+            )
+            overrides.update(
+                prefill_attention_backend="flashinfer",
+                decode_attention_backend="flashinfer",
+            )
         else:
             raise AssertionError(
-                f"Decode attention backend for Kimi-K3 DCP must be 'cutedsl_mla', 'tokenspeed_mla' or 'aiter', got {decode_backend!r}."
+                "Decode attention backend for Kimi-K3 DCP must be "
+                "'cutedsl_mla', 'tokenspeed_mla', 'aiter', or 'flashinfer' on MetaX; "
+                f"got {decode_backend!r}."
             )
 
         if cfg.dcp_replicate_q_proj is None and cfg.dcp_comm_backend in (
@@ -201,13 +251,44 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
 @_register_for("KimiK31ForConditionalGeneration")
 def _kimi_k31_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
-    if cfg.dcp_size > 1:
-        raise ValueError(
-            f"Kimi-K3.1 does not support --dcp-size > 1 yet (got {cfg.dcp_size})."
-        )
     if cfg.enable_unified_memory:
         raise ValueError("Kimi-K3.1 does not support --enable-unified-memory yet.")
-    return {}
+    overrides = {}
+    if cfg.dcp_size > 1:
+        platform = get_platform()
+        if not platform.is_cuda or platform.is_hip or platform.is_musa:
+            raise ValueError(
+                "Kimi-K3.1 token-sharded DCP requires CUDA/MACA FP8 index-K "
+                "and FlashMLA; this backend is not implemented on this platform."
+            )
+        if (
+            cfg.speculative_algorithm is not None
+            or cfg.disaggregation_mode != "null"
+            or cfg.enable_hierarchical_cache
+            or cfg.enable_hisparse
+            or cfg.enable_prefill_cp
+        ):
+            raise ValueError(
+                "Kimi-K3.1 DCP does not support speculative decoding, PD "
+                "disaggregation, HiCache, HiSparse or prefill CP yet."
+            )
+        if (
+            cfg.dsa_topk_backend != "sgl-kernel"
+            or not envs.SGLANG_OPT_USE_TOPK_V2.get()
+            or not envs.SGLANG_DSA_FUSE_TOPK.get()
+        ):
+            raise ValueError(
+                "Kimi-K3.1 DCP needs the fused sgl-kernel v2 DSA top-k "
+                "(--dsa-topk-backend sgl-kernel, SGLANG_OPT_USE_TOPK_V2 and "
+                "SGLANG_DSA_FUSE_TOPK on)."
+            )
+        if cfg.dcp_replicate_q_proj is None and cfg.dcp_comm_backend in (
+            "a2a",
+            "fi_a2a",
+        ):
+            logger.info("Kimi-K3.1 DCP enables replicated Q projection by default.")
+            overrides["dcp_replicate_q_proj"] = True
+    return overrides
 
 
 @_register_for("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")

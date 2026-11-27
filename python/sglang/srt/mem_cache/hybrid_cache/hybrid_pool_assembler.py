@@ -901,13 +901,15 @@ def build_deepseek_v4_hicache_stack(
 
     is_unified_kv = getattr(kvcache, "_unified_kv", False)
     has_paged_swa = not is_unified_kv and kvcache.swa_kv_pool is not None
+    dcp_page_shards = getattr(kvcache, "dsv4_dcp_page_shards", 1)
     mtp_swa_device_buffers = []
+    draft_swa_device_buffers = []
     if not has_paged_swa:
         # Unified KV and encoder replay rebuild SWA state; keep it out of host cache.
         swa_layer_mapping = {}
     else:
         _require_single_row_dsv4_swa_pages(
-            logical_page_size=kvcache.swa_page_size,
+            logical_page_size=kvcache.swa_page_size // dcp_page_shards,
             physical_page_size=kvcache.swa_kv_pool.page_size,
             consumer="DeepSeek-V4 HiCache",
         )
@@ -925,6 +927,11 @@ def build_deepseek_v4_hicache_stack(
             for pool in params.mtp_draft_device_pools
             for buffer in pool.swa_kv_pool.kv_buffer
         ]
+        if dcp_page_shards > 1:
+            # Target pages are sharded; draft SWA remains replicated. A paged
+            # host pool has one byte stride, so these layouts cannot be packed.
+            draft_swa_device_buffers = mtp_swa_device_buffers
+            mtp_swa_device_buffers = []
         swa_layer_mapping = with_packed_draft_layer_mapping(
             swa_layer_mapping,
             transfer_layer_start=transfer_layer_id_max,
@@ -973,7 +980,8 @@ def build_deepseek_v4_hicache_stack(
             slot_page_size=kvcache.swa_page_size,
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
-            page_aligned_only=_dsv4_page_aligned_only(kvcache.swa_kv_pool),
+            page_aligned_only=dcp_page_shards > 1
+            or _dsv4_page_aligned_only(kvcache.swa_kv_pool),
         )
         swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
         entries.append(
@@ -992,6 +1000,39 @@ def build_deepseek_v4_hicache_stack(
             )
         )
 
+        if draft_swa_device_buffers:
+            draft_swa_pools = [p.swa_kv_pool for p in params.mtp_draft_device_pools]
+            draft_swa_pool = draft_swa_pools[0]
+            assert all(
+                p.page_size == kvcache.swa_page_size
+                and p.bytes_per_page_padded == draft_swa_pool.bytes_per_page_padded
+                for p in draft_swa_pools
+            ), "DSV4 draft SWA host pages require matching unsharded layouts"
+            draft_host_pool = DeepSeekV4PagedHostPool(
+                pool_name=str(PoolName.DRAFT_SWA),
+                device_buffers=draft_swa_device_buffers,
+                item_bytes=draft_swa_pool.bytes_per_page_padded,
+                num_host_pages=swa_num_host_pages,
+                slot_page_size=kvcache.swa_page_size,
+                layout=get_memory().hicache_mem_layout,
+                allocator_type=_get_allocator_type(),
+                page_aligned_only=True,
+            )
+            entries.append(
+                build_pool_entry(
+                    name=PoolName.DRAFT_SWA,
+                    host_pool=draft_host_pool,
+                    device_pool=draft_swa_pool,
+                    layer_mapping={
+                        transfer_layer_id_max + i: i
+                        for i in range(len(draft_swa_device_buffers))
+                    },
+                    transfer_layer_id_max=transfer_layer_id_max
+                    + len(draft_swa_device_buffers),
+                    packed_draft_device_pools=tuple(draft_swa_device_buffers),
+                )
+            )
+
     if c4_layer_mapping:
         c4_device_buffers, c4_item_bytes = _dsv4_compressed_region_buffers(kvcache, 4)
         # C4 is KV-derived, so its HiCache indices stay in the FULL logical
@@ -1005,7 +1046,8 @@ def build_deepseek_v4_hicache_stack(
             slot_page_size=page_size,
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
-            page_aligned_only=is_unified_kv
+            page_aligned_only=dcp_page_shards > 1
+            or is_unified_kv
             or _dsv4_page_aligned_only(kvcache.c4_kv_pool),
         )
         entries.append(
@@ -1112,7 +1154,8 @@ def build_deepseek_v4_hicache_stack(
             slot_page_size=c128_slot_page_size,
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
-            page_aligned_only=is_unified_kv
+            page_aligned_only=dcp_page_shards > 1
+            or is_unified_kv
             or _dsv4_page_aligned_only(kvcache.c128_kv_pool),
         )
         # C128 state pool is intentionally not registered with hicache.
@@ -1817,6 +1860,7 @@ class _DeepSeekV4Strategy(StackStrategy):
         # The *_ROPE entries only resolve under unified fp8 kv; entry_map filters
         # them out everywhere else.
         _sidecar_srcs = [
+            (PoolName.DRAFT_SWA, PoolName.SWA),
             (PoolName.DEEPSEEK_V4_C1, PoolName.KV),
             (PoolName.DEEPSEEK_V4_C1_INDEXER, PoolName.KV),
             (PoolName.DEEPSEEK_V4_C1_INDEXER_SCALE, PoolName.KV),

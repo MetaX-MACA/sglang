@@ -10,6 +10,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.overrides import (
     _deepseek_v4_kv_cache_dtype,
+    _deepseek_v4_kv_cache_layout,
     _deepseek_v4_index_cache_dtype,
     declare_resolution,
     model_config_of,
@@ -19,13 +20,66 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.runtime_context import (
+    attn_dp_enabled_of,
+    derive_attn_tp_size,
+    get_platform,
+)
 from sglang.srt.utils.common import is_gfx95_supported, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_maca_dsv4_dcp(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    attn_tp_size = derive_attn_tp_size(
+        tp_size=cfg.tp_size,
+        attn_cp_size=cfg.attn_cp_size,
+        attn_dp_size=cfg.attn_dp_size,
+    )
+    if attn_tp_size % cfg.dcp_size != 0:
+        raise ValueError(
+            "--dcp-size must divide attention TP size "
+            f"({attn_tp_size}) for MetaX DeepSeek V4."
+        )
+    hf_config = model_config_of(server_args).hf_config
+    # Fake decode benchmarks allocate synthetic KV locally and never transfer
+    # prefill KV, so they do not require a PD transfer layout for MetaX DCP.
+    fake_decode = (
+        cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_transfer_backend == "fake"
+    )
+    if (
+        hf_config.model_type != "deepseek_v4"
+        or cfg.attn_cp_size != 1
+        or cfg.enable_prefill_cp
+        or cfg.kv_cache_dtype not in ("bf16", "bfloat16", "int8")
+        or cfg.enable_hisparse
+        or cfg.speculative_algorithm not in (None, "DSPARK")
+        or (cfg.disaggregation_mode != "null" and not fake_decode)
+        or cfg.enable_two_batch_overlap
+        or cfg.dsv4_attn_backend == "trtllm"
+    ):
+        raise ValueError(
+            "MetaX DeepSeek V4 DCP requires BF16 or INT8 KV with colocated "
+            "serving or synthetic decode (--disaggregation-mode decode "
+            "--disaggregation-transfer-backend fake), without attention CP, "
+            "HiSparse, unsupported speculation, "
+            "two-batch overlap or TRTLLM."
+        )
+    graph = cfg.cuda_graph_config
+    if graph is not None and (
+        graph.prefill.backend != Backend.DISABLED
+        or graph.decode.backend not in (Backend.DISABLED, Backend.FULL)
+    ):
+        raise ValueError(
+            "MetaX DeepSeek V4 DCP requires eager prefill and supports "
+            "eager or full CUDA graph decode."
+        )
+
 
 
 def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None:
@@ -49,9 +103,12 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
     # its legacy slot.
 
     run_post_process_pass(server_args, _deepseek_v4_kv_cache_dtype)
+    run_post_process_pass(server_args, _deepseek_v4_kv_cache_layout)
     run_post_process_pass(server_args, _deepseek_v4_index_cache_dtype)
 
     if get_platform().is_maca:
+        if cfg.dcp_size > 1:
+            _validate_maca_dsv4_dcp(server_args)
         hf_config = model_config_of(server_args).hf_config
         quant_config = getattr(hf_config, "quantization_config", None)
         if quant_config and quant_config.get("quant_method") == "fp8":

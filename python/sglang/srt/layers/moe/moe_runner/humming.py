@@ -169,6 +169,27 @@ class HummingRunnerCore(MoeRunnerCore):
             "use_f16_accum": envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
             "gemm_type": humming_gemm_type.value,
         }
+        if envs.SGLANG_HUMMING_MACA_EXPERIMENTAL.get():
+            from sglang.srt.layers.quantization.humming.maca import get_maca_tuning_configs
+
+            if compute_config['use_f16_accum']:
+                raise ValueError('MACA Humming W4A8 requires FP32 accumulation')
+            w13_tuning_config = get_maca_tuning_configs()
+            w2_tuning_config = get_maca_tuning_configs()
+        else:
+            w13_tuning_config, w2_tuning_config = self._get_default_tuning_configs(humming_gemm_type)
+        self.humming_gemm_configs[humming_gemm_type.value] = {
+            "compute_config": compute_config,
+            "w13_tuning_config": w13_tuning_config,
+            "w2_tuning_config": w2_tuning_config,
+            "compute_config_str": json.dumps(compute_config),
+            "w13_tuning_config_str": json.dumps(w13_tuning_config),
+            "w2_tuning_config_str": json.dumps(w2_tuning_config),
+        }
+
+        return self.humming_gemm_configs[humming_gemm_type.value]
+
+    def _get_default_tuning_configs(self, humming_gemm_type):
         w13_tuning_config = HummingMethod.get_default_tuning_configs(
             layer=self.layer,
             use_f16_accum=envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
@@ -181,16 +202,7 @@ class HummingRunnerCore(MoeRunnerCore):
             gemm_type=humming_gemm_type,
             sublayer_name="w2",
         )
-        self.humming_gemm_configs[humming_gemm_type.value] = {
-            "compute_config": compute_config,
-            "w13_tuning_config": w13_tuning_config,
-            "w2_tuning_config": w2_tuning_config,
-            "compute_config_str": json.dumps(compute_config),
-            "w13_tuning_config_str": json.dumps(w13_tuning_config),
-            "w2_tuning_config_str": json.dumps(w2_tuning_config),
-        }
-
-        return self.humming_gemm_configs[humming_gemm_type.value]
+        return w13_tuning_config, w2_tuning_config
 
     def estimate_local_valid_shape_m(
         self,

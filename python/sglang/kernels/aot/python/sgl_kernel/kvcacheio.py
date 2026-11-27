@@ -3,6 +3,18 @@ from typing import List, Optional
 
 import torch
 
+from sgl_kernel.platform import is_maca, use_mcoplib
+
+# Only HiCache kernels use the local implementation. Other operators remain
+# in mcoplib; missing local binaries must fail instead of silently falling back.
+# setup.py generates local bindings from direct _hicache_ops.<name>(...) calls
+# in this file. New local APIs must use this form and have a matching C++
+# implementation compiled into _hicache_ops. Rebuild after adding an API.
+if is_maca() and use_mcoplib(True):
+    from sgl_kernel import _hicache_ops
+else:
+    _hicache_ops = torch.ops.sgl_kernel
+
 
 def is_hip() -> bool:
     return torch.version.hip is not None
@@ -13,7 +25,7 @@ _is_hip = is_hip()
 
 def get_device_accessible_ptr(tensor: torch.Tensor, device_index: int) -> int:
     """Return the address a kernel on ``device_index`` must use for ``tensor``."""
-    return torch.ops.sgl_kernel.get_device_accessible_ptr.default(tensor, device_index)
+    return _hicache_ops.get_device_accessible_ptr(tensor, device_index)
 
 
 def _default_mla_block_quota() -> int:
@@ -44,7 +56,7 @@ def transfer_kv_per_layer(
     block_quota: int = 2,
     num_warps_per_block: int = 16 if _is_hip else 32,
 ):
-    torch.ops.sgl_kernel.transfer_kv_per_layer.default(
+    _hicache_ops.transfer_kv_per_layer(
         src_k,
         dst_k,
         src_v,
@@ -70,7 +82,7 @@ def transfer_kv_per_layer_pf_lf(
     block_quota: int = 2,
     num_warps_per_block: int = 16 if _is_hip else 32,
 ):
-    torch.ops.sgl_kernel.transfer_kv_per_layer_pf_lf.default(
+    _hicache_ops.transfer_kv_per_layer_pf_lf(
         src_k,
         dst_k,
         src_v,
@@ -100,7 +112,7 @@ def transfer_kv_per_layer_ph_lf(
     block_quota: int = 2,
     num_warps_per_block: int = 16 if _is_hip else 32,
 ):
-    torch.ops.sgl_kernel.transfer_kv_per_layer_ph_lf.default(
+    _hicache_ops.transfer_kv_per_layer_ph_lf(
         src_k,
         dst_k,
         src_v,
@@ -129,7 +141,7 @@ def transfer_kv_all_layer(
     block_quota: int = 2,
     num_warps_per_block: int = 16 if _is_hip else 32,
 ):
-    torch.ops.sgl_kernel.transfer_kv_all_layer.default(
+    _hicache_ops.transfer_kv_all_layer(
         src_k_layers,
         dst_k_layers,
         src_v_layers,
@@ -156,7 +168,7 @@ def transfer_kv_all_layer_lf_pf(
     block_quota: int = 2,
     num_warps_per_block: int = 16 if _is_hip else 32,
 ):
-    torch.ops.sgl_kernel.transfer_kv_all_layer_lf_pf.default(
+    _hicache_ops.transfer_kv_all_layer_lf_pf(
         src_k_layers,
         dst_k,
         src_v_layers,
@@ -186,7 +198,7 @@ def transfer_kv_all_layer_lf_ph(
     block_quota: int = 2,
     num_warps_per_block: int = 16 if _is_hip else 32,
 ):
-    torch.ops.sgl_kernel.transfer_kv_all_layer_lf_ph.default(
+    _hicache_ops.transfer_kv_all_layer_lf_ph(
         src_k_layers,
         dst_k,
         src_v_layers,
@@ -264,7 +276,7 @@ def transfer_kv_per_layer_mla(
 ):
     if block_quota is None:
         block_quota = _default_mla_block_quota()
-    torch.ops.sgl_kernel.transfer_kv_per_layer_mla.default(
+    _hicache_ops.transfer_kv_per_layer_mla(
         src,
         dst,
         src_indices,
@@ -288,7 +300,7 @@ def transfer_kv_per_layer_mla_pf_lf(
 ):
     if block_quota is None:
         block_quota = _default_mla_block_quota()
-    torch.ops.sgl_kernel.transfer_kv_per_layer_mla_pf_lf.default(
+    _hicache_ops.transfer_kv_per_layer_mla_pf_lf(
         src,
         dst,
         src_indices,
@@ -311,7 +323,7 @@ def transfer_kv_all_layer_mla(
     block_quota: int = 2,
     num_warps_per_block: int = 16 if _is_hip else 32,
 ):
-    torch.ops.sgl_kernel.transfer_kv_all_layer_mla.default(
+    _hicache_ops.transfer_kv_all_layer_mla(
         src_layers,
         dst_layers,
         src_indices,
@@ -334,7 +346,7 @@ def transfer_kv_all_layer_mla_lf_pf(
     block_quota: int = 2,
     num_warps_per_block: int = 16 if _is_hip else 32,
 ):
-    torch.ops.sgl_kernel.transfer_kv_all_layer_mla_lf_pf.default(
+    _hicache_ops.transfer_kv_all_layer_mla_lf_pf(
         src_layers,
         dst,
         src_indices,

@@ -1064,9 +1064,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
 
         physical_num_tokens = mixed_qkv.shape[0]
-        logical_num_tokens = self.forward_metadata.logical_num_tokens
-        if logical_num_tokens is None:
-            logical_num_tokens = int(query_start_loc[-1])
+        logical_num_tokens = int(query_start_loc[-1])
         if logical_num_tokens < physical_num_tokens:
             mixed_qkv = mixed_qkv[:logical_num_tokens]
             a = a[:, :logical_num_tokens]

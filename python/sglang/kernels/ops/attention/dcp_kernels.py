@@ -25,6 +25,102 @@ from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
+
+
+# ---------------------------------------------------------------------------
+# Sparse-index localization: stable-pack one DCP rank's indices and lengths.
+# ---------------------------------------------------------------------------
+@triton.jit
+def compact_dcp_sparse_indices_kernel(
+    indices_ptr,
+    lengths_ptr,
+    output_ptr,
+    output_lengths_ptr,
+    indices_row_stride: tl.constexpr,
+    output_row_stride: tl.constexpr,
+    DCP_SIZE: tl.constexpr,
+    DCP_RANK: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+):
+    """Localize and stable-pack one sparse-index row per Triton program."""
+    row = tl.program_id(0)
+    offsets = tl.arange(0, BLOCK_TOPK)
+    raw_length = tl.load(lengths_ptr + row).to(tl.int32)
+    valid_length = tl.minimum(tl.maximum(raw_length, 0), TOPK)
+    in_prefix = offsets < valid_length
+    slots = tl.load(
+        indices_ptr + row * indices_row_stride + offsets,
+        mask=offsets < TOPK,
+        other=-1,
+    )
+    owned = in_prefix & (slots >= 0) & (slots % DCP_SIZE == DCP_RANK)
+    packed_offsets = tl.cumsum(owned.to(tl.int32), axis=0) - 1
+    count = tl.sum(owned.to(tl.int32), axis=0)
+
+    tl.store(
+        output_ptr + row * output_row_stride + packed_offsets,
+        slots // DCP_SIZE,
+        mask=owned,
+    )
+    tail_offsets = count + offsets
+    tl.store(
+        output_ptr + row * output_row_stride + tail_offsets,
+        -1,
+        mask=tail_offsets < TOPK,
+    )
+    tl.store(output_lengths_ptr + row, count)
+
+
+def compact_dcp_sparse_indices(
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    dcp_size: int,
+    dcp_rank: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return this DCP rank's packed local indices and exact valid lengths.
+
+    Only the active prefix selected by lengths is eligible. This matters for
+    reused CUDA-graph buffers, whose inactive suffix can still contain stale,
+    non-negative indices. Valid entries keep their original order; all remaining
+    output slots are filled with -1. A rank outside dcp_size naturally receives
+    empty rows, which is used when a compressed pool has fewer shards than the
+    enclosing DCP group.
+    """
+    assert indices.ndim == 2
+    assert indices.dtype == torch.int32
+    assert indices.stride(1) == 1
+    assert lengths.dtype == torch.int32
+    assert lengths.is_contiguous()
+    assert lengths.numel() == indices.shape[0]
+    assert lengths.device == indices.device
+    assert dcp_size >= 1
+    assert dcp_rank >= 0
+
+    num_rows, topk = indices.shape
+    output = torch.empty(indices.shape, dtype=indices.dtype, device=indices.device)
+    output_lengths = torch.empty_like(lengths)
+    if num_rows == 0 or topk == 0:
+        output.fill_(-1)
+        output_lengths.zero_()
+        return output, output_lengths
+
+    block_topk = triton.next_power_of_2(topk)
+    compact_dcp_sparse_indices_kernel[(num_rows,)](
+        indices,
+        lengths,
+        output,
+        output_lengths,
+        indices.stride(0),
+        output.stride(0),
+        DCP_SIZE=dcp_size,
+        DCP_RANK=dcp_rank,
+        TOPK=topk,
+        BLOCK_TOPK=block_topk,
+        num_warps=8 if block_topk >= 2048 else 4,
+    )
+    return output, output_lengths
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +632,7 @@ def _dcp_lse_combine_kernel(
     recv_lse_ptr,
     out_ptr,
     out_lse_ptr,
+    sink_ptr,
     recv_output_stride_N,
     recv_output_stride_B,
     recv_output_stride_H,
@@ -546,10 +643,14 @@ def _dcp_lse_combine_kernel(
     out_stride_B,
     out_stride_H,
     out_stride_D,
+    out_lse_stride_B,
+    out_lse_stride_H,
     N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     IS_BASE_E: tl.constexpr,
     RETURN_LSE: tl.constexpr,
+    WITH_SINK: tl.constexpr,
+    PEER_OFFSETS: tl.constexpr = False,
 ):
     """Combine N partial attention outputs weighted by their LSE values.
 
@@ -572,7 +673,8 @@ def _dcp_lse_combine_kernel(
         (lse_max != lse_max) | (lse_max == float("inf")), -float("inf"), lse_max
     )
     for i in tl.static_range(1, N):
-        lse_i = tl.load(recv_lse_ptr + lse_base + i * recv_lse_stride_N).to(tl.float32)
+        lse_offset = recv_lse_stride_N[i] if PEER_OFFSETS else i * recv_lse_stride_N
+        lse_i = tl.load(recv_lse_ptr + lse_base + lse_offset).to(tl.float32)
         lse_i = tl.where(
             (lse_i != lse_i) | (lse_i == float("inf")), -float("inf"), lse_i
         )
@@ -585,7 +687,8 @@ def _dcp_lse_combine_kernel(
     acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
 
     for i in tl.static_range(N):
-        lse_i = tl.load(recv_lse_ptr + lse_base + i * recv_lse_stride_N).to(tl.float32)
+        lse_offset = recv_lse_stride_N[i] if PEER_OFFSETS else i * recv_lse_stride_N
+        lse_i = tl.load(recv_lse_ptr + lse_base + lse_offset).to(tl.float32)
         lse_i = tl.where(
             (lse_i != lse_i) | (lse_i == float("inf")), -float("inf"), lse_i
         )
@@ -597,12 +700,18 @@ def _dcp_lse_combine_kernel(
         weight_sum += w
 
         o_offsets = (
-            i * recv_output_stride_N
+            (recv_output_stride_N[i] if PEER_OFFSETS else i * recv_output_stride_N)
             + batch_idx * recv_output_stride_B
             + head_idx * recv_output_stride_H
             + d_offsets * recv_output_stride_D
         )
         partial_out = tl.load(recv_output_ptr + o_offsets).to(tl.float32)
+        if WITH_SINK:
+            partial_out = tl.where(
+                (partial_out == partial_out) & (tl.abs(partial_out) != float("inf")),
+                partial_out,
+                0.0,
+            )
         acc += partial_out * w
 
     acc = acc / tl.maximum(weight_sum, 1.0)
@@ -610,6 +719,12 @@ def _dcp_lse_combine_kernel(
     out_offsets = (
         batch_idx * out_stride_B + head_idx * out_stride_H + d_offsets * out_stride_D
     )
+    if WITH_SINK:
+        lse = tl.log(weight_sum) + lse_max
+        sink = tl.load(sink_ptr + head_idx).to(tl.float32)
+        # Match the FP32 logaddexp and scaling order before the final BF16 store.
+        norm = tl.maximum(lse, sink) + libdevice.log1p(tl.exp(-tl.abs(lse - sink)))
+        acc *= tl.where(weight_sum > 0, tl.exp(lse - norm), 0.0)
     tl.store(out_ptr + out_offsets, acc.to(out_ptr.dtype.element_ty))
 
     if RETURN_LSE:
@@ -617,7 +732,7 @@ def _dcp_lse_combine_kernel(
             global_lse = tl.log(weight_sum) + lse_max
         else:
             global_lse = tl.log2(weight_sum) + lse_max
-        out_lse_offset = batch_idx * recv_lse_stride_B + head_idx * recv_lse_stride_H
+        out_lse_offset = batch_idx * out_lse_stride_B + head_idx * out_lse_stride_H
         tl.store(out_lse_ptr + out_lse_offset, global_lse)
 
 
@@ -626,6 +741,10 @@ def dcp_lse_combine_triton(
     recv_lse: torch.Tensor,
     is_lse_base_on_e: bool = True,
     return_lse: bool = False,
+    output_dtype: Optional[torch.dtype] = None,
+    attention_sink: Optional[torch.Tensor] = None,
+    *,
+    peer_rank_offsets: Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Launch the Triton LSE-combine kernel.
 
@@ -639,36 +758,54 @@ def dcp_lse_combine_triton(
     Returns:
         (combined_output [B, H_local, D], combined_lse [B, H_local] or None)
     """
-    N, B, H_local, D = recv_output.shape
+    # Mapped buffers supply one offset per owner relative to rank zero.
+    if peer_rank_offsets is None:
+        N, B, H_local, D = recv_output.shape
+        rank_strides = recv_output.stride(0), recv_lse.stride(0)
+    else:
+        B, H_local, D = recv_output.shape
+        N = len(peer_rank_offsets[0])
+        rank_strides = peer_rank_offsets
     out = torch.empty(
-        (B, H_local, D), device=recv_output.device, dtype=recv_output.dtype
+        (B, H_local, D),
+        device=recv_output.device,
+        dtype=output_dtype or recv_output.dtype,
     )
     out_lse = (
         torch.empty((B, H_local), device=recv_lse.device, dtype=recv_lse.dtype)
         if return_lse
-        else recv_lse.new_empty(0)
+        else (recv_lse.new_empty(0) if peer_rank_offsets is None else out)
     )
 
+    if attention_sink is not None:
+        assert (
+            is_lse_base_on_e
+            and attention_sink.shape == (H_local,)
+            and attention_sink.stride(0) == 1
+        )
     grid = (B, H_local)
     _dcp_lse_combine_kernel[grid](
         recv_output,
         recv_lse,
         out,
         out_lse,
-        recv_output.stride(0),
-        recv_output.stride(1),
-        recv_output.stride(2),
-        recv_output.stride(3),
-        recv_lse.stride(0),
-        recv_lse.stride(1),
-        recv_lse.stride(2),
+        out if attention_sink is None else attention_sink,
+        rank_strides[0],
+        *recv_output.stride()[-3:],
+        rank_strides[1],
+        *recv_lse.stride()[-2:],
         out.stride(0),
         out.stride(1),
         out.stride(2),
+        out_lse.stride(0) if return_lse else 0,
+        out_lse.stride(1) if return_lse else 0,
         N=N,
         HEAD_DIM=D,
         IS_BASE_E=is_lse_base_on_e,
         RETURN_LSE=return_lse,
+        WITH_SINK=attention_sink is not None,
+        PEER_OFFSETS=peer_rank_offsets is not None,
+        **({"num_warps": 2} if peer_rank_offsets is not None else {}),
     )
     return out, (out_lse if return_lse else None)
 
@@ -714,3 +851,18 @@ def _lse_weighted_combine_cpu(
 
     combined = (partial_outputs * weights.unsqueeze(-1)).sum(dim=0)
     return combined
+
+
+@triton.jit
+def dsv4_unpack_projected_rows(
+    peers, out, rows_per_rank: tl.constexpr, rank: tl.constexpr,
+    world: tl.constexpr, groups: tl.constexpr, block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offsets = tl.program_id(1) * block + tl.arange(0, block)
+    local_width = groups // world * block
+    source = (row % rows_per_rank) * groups * block + rank * local_width + offsets
+    for owner in tl.static_range(world):
+        if row // rows_per_rank == owner:
+            values = tl.load(peers[owner] + source)
+            tl.store(out + row * local_width + offsets, values)

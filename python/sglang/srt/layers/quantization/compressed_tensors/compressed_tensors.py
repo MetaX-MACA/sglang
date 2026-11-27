@@ -142,6 +142,27 @@ class CompressedTensorsConfig(QuantizationConfig):
         self.linear_fp8_config = linear_fp8_config
 
     @property
+    def supports_kimi_k3_quantized_latent_projections(self) -> bool:
+        # K3's latent projections otherwise use unquantized linear layers,
+        # which would copy INT8 checkpoint values without their channel scales.
+        linear_scheme = self.target_scheme_map.get("Linear")
+        return linear_scheme is not None and self._is_dynamic_token_int8_w8a8(
+            linear_scheme.get("weights"), linear_scheme.get("input_activations")
+        )
+
+    @property
+    def supports_kimi_k3_attn_tp_sharded_latent_projections(self) -> bool:
+        # Opt in symmetric per-channel W8A8 only; other formats retain the
+        # replicated path until their packing/alignment has been validated.
+        if not self.supports_kimi_k3_quantized_latent_projections:
+            return False
+        linear_scheme = self.target_scheme_map["Linear"]
+        return (
+            linear_scheme["weights"].strategy == QuantizationStrategy.CHANNEL
+            and linear_scheme["input_activations"].symmetric
+        )
+
+    @property
     def kv_cache_quant_algo(self) -> Optional[str]:
         """Duck-typed by configure_kv_cache_dtype to resolve --kv-cache-dtype
         auto: loaded scales need the fp8 pool they calibrate, never bf16."""
@@ -255,6 +276,35 @@ class CompressedTensorsConfig(QuantizationConfig):
                 )
             return CompressedTensorsFusedMoEMethod(self)
         return None
+
+    def can_fuse_shared_expert(self) -> bool:
+        """Return whether shared-expert MLPs match routed-expert quantization."""
+        self._add_fused_moe_to_target_scheme_map()
+        linear_scheme = self.target_scheme_map.get("Linear")
+        moe_scheme = self.target_scheme_map.get("FusedMoE")
+        if linear_scheme is None or moe_scheme is None:
+            return linear_scheme is moe_scheme
+
+        def scheme_signature(scheme: Dict[str, Any]) -> Tuple[Any, Any, Any]:
+            def quant_signature(quant_args) -> Optional[Tuple[Any, ...]]:
+                if quant_args is None:
+                    return None
+                return (
+                    quant_args.type,
+                    quant_args.num_bits,
+                    str(quant_args.strategy),
+                    quant_args.dynamic,
+                    quant_args.symmetric,
+                    quant_args.group_size,
+                )
+
+            return (
+                scheme.get("format"),
+                quant_signature(scheme.get("weights")),
+                quant_signature(scheme.get("input_activations")),
+            )
+
+        return scheme_signature(linear_scheme) == scheme_signature(moe_scheme)
 
     def _add_fused_moe_to_target_scheme_map(self):
         """

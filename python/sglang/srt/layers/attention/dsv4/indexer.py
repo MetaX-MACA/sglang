@@ -581,7 +581,11 @@ class C4IndexerBackendMixin:
         # indexer cache layout. Explicitly reject HIP, NPU, and other devices.
         if not is_cuda() or is_hip():
             return False
-        if is_maca() and get_dsv4_index_cache_type() != "fp8":
+        if is_maca() and (
+            get_dsv4_index_cache_type() != "fp8"
+            # The MACA DeepGEMM API lacks the bounded max_seqlen_k argument.
+            or get_parallel().attn_dcp_size > 1
+        ):
             return False
         # The gather plan is built from eager, child-local ForwardBatch metadata.
         # Rewritten, TBO-split, and graph-backed batches must use the paged path.
@@ -944,14 +948,17 @@ class C4IndexerBackendMixin:
             rows: slice,
             logits: torch.Tensor,
             topk_plan: Optional[torch.Tensor] = None,
+            row_output: Optional[torch.Tensor] = None,
         ) -> None:
+            if row_output is None:
+                row_output = c4_sparse_page_indices[rows]
             row_raw_indices = raw_indices[rows] if raw_indices is not None else None
             if self.dsa_topk_backend.is_torch():
                 topk_transform_pytorch_vectorized(
                     logits,
                     c4_seq_lens[rows],
                     page_table[rows],
-                    c4_sparse_page_indices[rows],
+                    row_output,
                     indexer_metadata.compressed_page_size,
                     row_raw_indices,
                 )
@@ -960,7 +967,7 @@ class C4IndexerBackendMixin:
                     logits,
                     c4_seq_lens[rows],
                     page_table[rows],
-                    c4_sparse_page_indices[rows],
+                    row_output,
                     indexer_metadata.compressed_page_size,
                     row_raw_indices,
                 )
@@ -977,7 +984,7 @@ class C4IndexerBackendMixin:
                     logits,
                     c4_seq_lens[rows],
                     page_table[rows],
-                    c4_sparse_page_indices[rows],
+                    row_output,
                     indexer_metadata.compressed_page_size,
                     topk_plan,
                     row_raw_indices,
@@ -987,7 +994,7 @@ class C4IndexerBackendMixin:
                     logits,
                     c4_seq_lens[rows],
                     page_table[rows],
-                    c4_sparse_page_indices[rows],
+                    row_output,
                     indexer_metadata.compressed_page_size,
                     row_raw_indices,
                 )
@@ -1097,7 +1104,205 @@ class C4IndexerBackendMixin:
                 run_topk_transform(rows, logits, topk_plan)
 
             deep_gemm_metadata = indexer_metadata.deep_gemm_metadata
-            if isinstance(deep_gemm_metadata, list):
+            dcp_size = get_parallel().attn_dcp_size
+            dcp_indexer_enabled = is_maca() and envs.MX_DSV4_DCP_INDEXER.get()
+            use_dcp_indexer = (
+                dcp_indexer_enabled
+                and get_parallel().attn_dcp_size > 1
+                and (
+                    forward_batch.forward_mode.is_decode()
+                    or (
+                        getattr(token_to_kv_pool, "local_hot_kv", False)
+                        and not getattr(token_to_kv_pool, "dcp_peer_access", False)
+                        and not self.is_dspark_draft
+                        and forward_batch.forward_mode.is_target_verify()
+                        and c4_seq_lens is indexer_metadata.compressed_seq_lens
+                        and page_table is indexer_metadata.page_table
+                    )
+                )
+                and not use_fp4_indexer
+                and not (_use_tilelang or _use_aiter or _use_torch_fn)
+                and hisparse_coordinator is None
+                and not isinstance(deep_gemm_metadata, list)
+                and query_rows == indexer_metadata.compressed_seq_lens.numel()
+                and page_table.shape == indexer_metadata.page_table.shape
+                and indexer_metadata.row_chunk == 0
+                and query_rows > 0
+                and query_rows % dcp_size == 0
+            )
+            peer = getattr(self, "_history_peer", None)
+            if (
+                peer is not None
+                and dcp_indexer_enabled
+                and not use_fp4_indexer
+                and not (_use_tilelang or _use_aiter or _use_torch_fn)
+                and not self.is_dspark_draft
+                and 0 < query_rows <= peer.rows
+                and (
+                    forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify()
+                )
+                and get_dsv4_index_cache_type() == "int8"
+                and not isinstance(deep_gemm_metadata, list)
+                and self.dsa_topk_backend.is_sgl_kernel()
+                and not self.dsa_topk_backend.should_use_topk_v2()
+                and raw_indices is None
+                and hisparse_coordinator is None
+                and not capture_enabled
+                and page_table.shape[0] == query_rows
+                and page_table.shape[1] > 1
+                and indexer_metadata.compressed_page_size == 64
+                and query_rows % peer.world == 0
+                and c4_sparse_page_indices.shape[1] == peer.k
+                and c4_sparse_page_indices.is_contiguous()
+            ):
+                owned_rows = query_rows // peer.world
+                # Native scoring uses contiguous single-query rows. Interleave work for larger verification batches.
+                native_balanced = (
+                    envs.MX_DSV4_PAGED_MQA_LOGITS_BACKEND.get() == "maca_c"
+                    and query_rows >= 96
+                )
+                stripe = (
+                    forward_batch.forward_mode.is_target_verify()
+                    and self.model_runner.spec_algorithm.is_dspark()
+                    and (
+                        envs.MX_DSV4_PAGED_MQA_LOGITS_BACKEND.get() == "triton"
+                        or native_balanced
+                    )
+                )
+                if stripe:
+                    from sglang.srt.speculative.ragged_verify import (
+                        resolve_ragged_verify_layout,
+                    )
+
+                    from sglang.srt.layers.dcp.peer_rows import owned_query_pair_rows
+
+                    block = self.speculative_num_draft_tokens
+                    paired = (
+                        not native_balanced
+                        and query_rows % (2 * peer.world) == 0
+                        and block > 0
+                        and block % 2 == 0
+                        and query_rows == forward_batch.req_pool_indices.numel() * block
+                        and resolve_ragged_verify_layout(forward_batch) is None
+                    )
+                    plan_name = (
+                        "_balanced_pair_plan" if paired else "_striped_row_score_plan"
+                    )
+                    plan = getattr(indexer_metadata, plan_name, None)
+                    if plan is None or c4_indexer.layer_id == self._history_first_layer:
+                        from deep_gemm import get_paged_mqa_logits_metadata, get_num_sms
+
+                        # Consecutive fixed-block verify queries share their request's historical page table.
+                        rows = slice(peer.rank, query_rows, peer.world)
+                        if paired:
+                            lengths = owned_query_pair_rows(_c4sl, peer.rank, peer.world)
+                            pages = owned_query_pair_rows(page_table, peer.rank, peer.world)
+                            # The installed Triton scorer already consumes both page-table strides.
+                            score_pages = page_table[2 * peer.rank + 1 :: 2 * peer.world]
+                        else:
+                            lengths = _c4sl[rows].contiguous()
+                            pages = page_table[rows].contiguous()
+                            score_pages = pages
+                        score_lengths = lengths.view(-1, 2) if paired else lengths
+                        schedule = get_paged_mqa_logits_metadata(
+                            score_lengths, 64, get_num_sms()
+                        )
+                        plan = (
+                            rows,
+                            lengths,
+                            pages,
+                            score_lengths,
+                            score_pages,
+                            schedule,
+                        )
+                        setattr(indexer_metadata, plan_name, plan)
+                    rows, lengths, pages, score_lengths, score_pages, schedule = plan
+                    if paired:
+                        query = owned_query_pair_rows(q, peer.rank, peer.world).view(
+                            owned_rows // 2, 2, *q.shape[2:]
+                        )
+                        score_weights = owned_query_pair_rows(weights, peer.rank, peer.world)
+                    else:
+                        query = q[rows].contiguous()
+                        score_weights = weights[rows].contiguous()
+                    topk_lengths = lengths.view(-1)
+                    output_rows = peer.local_physical[:owned_rows]
+                    row_group = 2 if paired else 1
+                else:
+                    rows = slice(peer.rank * owned_rows, (peer.rank + 1) * owned_rows)
+                    plan = getattr(indexer_metadata, "_row_score_plan", None)
+                    if plan is None or c4_indexer.layer_id == self._history_first_layer:
+                        from deep_gemm import get_paged_mqa_logits_metadata, get_num_sms
+
+                        plan = get_paged_mqa_logits_metadata(
+                            _c4sl[rows].contiguous(), 64, get_num_sms()
+                        )
+                        indexer_metadata._row_score_plan = plan
+                    query, score_weights = q[rows], weights[rows]
+                    score_lengths, score_pages = _c4sl[rows], page_table[rows]
+                    schedule = plan
+                    topk_lengths, pages = c4_seq_lens[rows], score_pages
+                    output_rows = c4_sparse_page_indices[rows]
+                    row_group = None
+
+                logits = fn(
+                    query,
+                    c4_indexer_kv_cache,
+                    score_weights,
+                    score_lengths,
+                    score_pages,
+                    schedule,
+                    indexer_metadata.max_compressed_seq_len,
+                    False,
+                    backend=envs.MX_DSV4_PAGED_MQA_LOGITS_BACKEND.get(),
+                )
+                topk_transform_paged(
+                    logits, topk_lengths, pages, output_rows, 64, peer.local[:owned_rows]
+                )
+                peer.finish(c4_seq_lens, page_table, c4_sparse_page_indices, row_group=row_group)
+            elif use_dcp_indexer:
+                from sglang.srt.layers.attention.dsv4.dcp_indexer import (
+                    gather_indexer_rows,
+                )
+
+                group = get_parallel().dcp_group
+                plan = indexer_metadata.get_dcp_indexer_plan(group)
+                kwargs = {} if use_bf16_indexer else {
+                    "backend": envs.MX_DSV4_PAGED_MQA_LOGITS_BACKEND.get()
+                }
+                rows = plan.rows
+                logits = fn(
+                    q[rows], c4_indexer_kv_cache, weights[rows].contiguous(),
+                    plan.lengths, plan.pages, plan.schedule, plan.max_length,
+                    False, **kwargs,
+                )
+                direct_gather = (
+                    envs.MX_DSV4_DCP_DIRECT_INDEX_GATHER.get()
+                    and raw_indices is None
+                    and c4_sparse_page_indices.is_contiguous()
+                )
+                local_output = (
+                    torch.empty_like(c4_sparse_page_indices[rows])
+                    if direct_gather else c4_sparse_page_indices[rows]
+                )
+                if (
+                    envs.MX_DSV4_DCP_TOPK_V2.get()
+                    and self.dsa_topk_backend.is_sgl_kernel()
+                ):
+                    topk_transform_paged_v2(
+                        logits, c4_seq_lens[rows], page_table[rows],
+                        local_output,
+                        indexer_metadata.compressed_page_size, plan.topk_plan,
+                        raw_indices[rows] if raw_indices is not None else None,
+                    )
+                else:
+                    run_topk_transform(rows, logits, row_output=local_output)
+                gather_indexer_rows(
+                    group, rows, c4_sparse_page_indices, raw_indices,
+                    local_output=local_output if direct_gather else None,
+                )
+            elif isinstance(deep_gemm_metadata, list):
                 # PagedIndexerMetadata split this forward into row chunks (SM120
                 # kernel cap and/or logits memory budget), one schedule each.
                 num_rows = _c4sl.shape[0]

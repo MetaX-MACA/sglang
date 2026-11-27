@@ -14,6 +14,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import ast
 import os
 import platform
 import runpy
@@ -43,10 +44,46 @@ setup_kwargs = dict(
     package_dir={"": "python"},
 )
 
-# mcoplib supplies the native operators; only install the Python wrappers.
+# Keep mcoplib's operators, but build HiCache from this tree: older vendor
+# binaries pass CPU virtual addresses to kernels for registered host memory.
 if use_mcoplib(is_maca(torch_version) or torch_version == "unknown"):
-    setup(**setup_kwargs)
+    from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+
+    # The Python wrappers are the source of truth for locally exported APIs.
+    wrappers = ast.parse((root / "python/sgl_kernel/kvcacheio.py").read_text())
+    exports = sorted({
+        node.func.attr
+        for node in ast.walk(wrappers)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "_hicache_ops"
+    })
+    bindings_dir = root / "build/hicache_bindings"
+    bindings_dir.mkdir(parents=True, exist_ok=True)
+    bindings = "".join(f'  m.def("{name}", &{name});\n' for name in exports)
+    bindings_file = bindings_dir / "maca_exports.inc"
+    if not bindings_file.exists() or bindings_file.read_text() != bindings:
+        bindings_file.write_text(bindings)
+
+    setup(
+        **setup_kwargs,
+        ext_modules=[CUDAExtension(
+            name="sgl_kernel._hicache_ops",
+            sources=["csrc/kvcacheio/maca_bindings.cu"],
+            include_dirs=[str(root / "include"), str(root.parent / "jit/include"),
+                          str(bindings_dir)],
+            extra_compile_args={
+                "cxx": ["-O3", "-fvisibility=hidden"],
+                "nvcc": ["-O3", "-DUSE_MACA=1", "-include",
+                         "sgl_kernel/maca_compat.h", "-Xcompiler", "-fvisibility=hidden"],
+            },
+            extra_link_args=["-Wl,-Bsymbolic"],
+        )],
+        cmdclass={"build_ext": BuildExtension},
+    )
     sys.exit(0)
+
 
 import flashinfer
 import torch

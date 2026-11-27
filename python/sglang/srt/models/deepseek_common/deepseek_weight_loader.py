@@ -54,6 +54,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_fp8_fnuz,
     _is_hip,
+    _is_maca,
     _is_musa,
     _is_npu,
     _is_xpu,
@@ -87,6 +88,21 @@ def _get_indexer_weight_block_size(
     return [128, 128]
 
 
+def _resolve_layer_weight_block_size(
+    layer: nn.Module,
+    quant_config: Optional[QuantizationConfig],
+) -> Optional[List[int]]:
+    """Return the resolved layer's block size, with legacy config fallback."""
+    quant_method = getattr(layer, "quant_method", None)
+    if quant_method is not None and hasattr(quant_method, "weight_block_size"):
+        return quant_method.weight_block_size
+
+    selected_quant_config = getattr(quant_config, "linear_fp8_config", None)
+    if selected_quant_config is None:
+        selected_quant_config = quant_config
+    return getattr(selected_quant_config, "weight_block_size", None)
+
+
 def _load_fused_indexer_wk(
     name: str,
     loaded_weight: torch.Tensor,
@@ -95,8 +111,9 @@ def _load_fused_indexer_wk(
     quant_config: Optional[QuantizationConfig],
 ) -> bool:
     """Load an indexer wk / weights_proj shard into the fused bf16 wk_weights_proj
-    param: wk fills the top head_dim rows (dequantized from block-fp8 if needed),
-    weights_proj the bottom n_heads rows.
+    param: wk fills the top head_dim rows, weights_proj the bottom n_heads rows.
+    Quantized weights wait for their scales before being dequantized: channel
+    INT8 uses weight_scale, while block FP8 uses weight_scale_inv.
 
     Returns False when there is no fused param (non-CUDA, or CUDA with
     SGLANG_DISABLE_DSA_INDEXER_FUSION set, where wk and weights_proj are
@@ -107,44 +124,85 @@ def _load_fused_indexer_wk(
     if fused_param is None or fused_param.dtype != torch.bfloat16:
         return False
 
-    if ".indexer.weights_proj." in name:
-        is_scale = name.endswith(".weight_scale_inv")
-        if not is_scale and loaded_weight.dtype != torch.float8_e4m3fn:
-            w = _clone_if_runai_streamed_tensor(loaded_weight)
-            fused_param.data[-w.shape[0] :].copy_(w)
-            return True
+    component = name.rsplit(".", 1)[-1]
+    if component not in ("weight", "weight_scale", "weight_scale_inv"):
+        return False
 
-        entry = pending.setdefault(fused_name + ".weights_proj", {})
-        entry["scale" if is_scale else "weight"] = _clone_if_runai_streamed_tensor(
-            loaded_weight
+    is_weights_proj = ".indexer.weights_proj." in name
+    pending_key = fused_name + ".weights_proj" if is_weights_proj else fused_name
+
+    #用于拷贝bf16数据
+    def copy_weight(weight: torch.Tensor) -> None:
+        # copy_ permits broadcasting; reject scales or malformed weights here.
+        if weight.ndim != 2:
+            raise ValueError(f"Expected a matrix for {name}, got {weight.shape}.")
+        rows = weight.shape[0]
+        target = (
+            fused_param.data[-rows:] if is_weights_proj else fused_param.data[:rows]
         )
-        if "weight" in entry and "scale" in entry:
-            pending.pop(fused_name + ".weights_proj")
-            block_size = _get_indexer_weight_block_size(quant_config)
-            weights_bf16 = block_quant_dequant(
-                entry["weight"], entry["scale"], block_size, torch.bfloat16
+        if weight.shape != target.shape:
+            raise ValueError(
+                f"Invalid fused indexer weight shape for {name}: "
+                f"expected {target.shape}, got {weight.shape}."
             )
-            fused_param.data[-weights_bf16.shape[0] :].copy_(weights_bf16)
+        target.copy_(weight)
+
+    #如果是非量化模型则直接复制
+    if component == "weight" and loaded_weight.dtype in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    ):
+        copy_weight(_clone_if_runai_streamed_tensor(loaded_weight))
         return True
 
-    # wk: a bf16 checkpoint copies straight in; block-fp8 needs weight + scale.
-    is_scale = name.endswith(".weight_scale_inv")
-    if not is_scale and loaded_weight.dtype != torch.float8_e4m3fn:
-        w = _clone_if_runai_streamed_tensor(loaded_weight)
-        fused_param.data[: w.shape[0]].copy_(w)
-        return True
-
-    entry = pending.setdefault(fused_name, {})
-    entry["scale" if is_scale else "weight"] = _clone_if_runai_streamed_tensor(
-        loaded_weight
-    )
-    if "weight" in entry and "scale" in entry:
-        pending.pop(fused_name)
-        block_size = _get_indexer_weight_block_size(quant_config)
-        wk_bf16 = block_quant_dequant(
-            entry["weight"], entry["scale"], block_size, torch.bfloat16
+    #如果不是int 8 或 float8_e4m3fn的量化方式则报错
+    if component == "weight" and loaded_weight.dtype not in (
+        torch.int8,
+        torch.float8_e4m3fn,
+    ):
+        raise ValueError(
+            f"Unsupported fused indexer weight dtype for {name}: {loaded_weight.dtype}."
         )
-        fused_param.data[: wk_bf16.shape[0]].copy_(wk_bf16)
+
+    #暂存张量，如果 scale 先到 weight 还没到，就先返回。直至后面拿到权重与scale再反量化
+    entry = pending.setdefault(pending_key, {})
+    entry[component] = _clone_if_runai_streamed_tensor(loaded_weight)
+    if "weight" not in entry:
+        return True
+
+    #取出权重与scale
+    weight = entry["weight"]
+    scale_name = "weight_scale" if weight.dtype == torch.int8 else "weight_scale_inv"
+    if scale_name not in entry:
+        other_scale = (
+            "weight_scale_inv" if scale_name == "weight_scale" else "weight_scale"
+        )
+        if other_scale in entry:
+            raise ValueError(
+                f"Expected {scale_name} for fused indexer weight {pending_key}."
+            )
+        return True
+
+    #使用权重与scale反量化（int8 和fp8两种case）
+    scale = entry[scale_name]
+    if weight.dtype == torch.int8:
+        # INT8 checkpoints use symmetric per-output-channel scales here.
+        if weight.ndim != 2 or scale.shape not in (
+            (weight.shape[0],),
+            (weight.shape[0], 1),
+        ):
+            raise ValueError(
+                f"Invalid channel INT8 shapes for {pending_key}: "
+                f"weight={weight.shape}, scale={scale.shape}."
+            )
+        weight_bf16 = (weight.float() * scale.float().reshape(-1, 1)).to(torch.bfloat16)
+    else:
+        block_size = _get_indexer_weight_block_size(quant_config)
+        weight_bf16 = block_quant_dequant(weight, scale, block_size, torch.bfloat16)
+
+    copy_weight(weight_bf16)
+    pending.pop(pending_key)
     return True
 
 
@@ -521,6 +579,12 @@ class DeepseekV2WeightLoaderMixin:
             for future in concurrent.futures.as_completed(futures):
                 future.result()
 
+        if pending_indexer_wk:
+            raise ValueError(
+                "Missing weight or scale for fused DSA indexer parameters: "
+                f"{sorted(pending_indexer_wk)}"
+            )
+
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
     def _initialize_nextn_conf(self, is_nextn: bool) -> NextNConfig:
@@ -551,6 +615,7 @@ class DeepseekV2WeightLoaderMixin:
             nextn_layer_prefix=f"model.layers.{nextn_layer_id}",
             nextn_spec_weight_names=[
                 "shared_head.norm",
+                "prenorm_hadamard_rotation",
                 "eh_proj",
                 "enorm",
                 "hnorm",
@@ -621,16 +686,9 @@ class DeepseekV2WeightLoaderMixin:
                 torch.float8_e4m3fn,
                 torch.float8_e4m3fnuz,
             ):
-                # For mixed quantization (experts int4, linear fp8), use linear_fp8_config
-                selected_quant_config = getattr(
-                    self.quant_config, "linear_fp8_config", None
-                )
-                if selected_quant_config is None:
-                    selected_quant_config = self.quant_config
-                weight_block_size = (
-                    selected_quant_config.weight_block_size
-                    if selected_quant_config is not None
-                    else None
+                weight_block_size = _resolve_layer_weight_block_size(
+                    self_attn.kv_b_proj,
+                    self.quant_config,
                 )
                 if weight_block_size is not None:
                     assert hasattr(self_attn.kv_b_proj, "weight_scale_inv") or hasattr(
@@ -641,9 +699,8 @@ class DeepseekV2WeightLoaderMixin:
                         if hasattr(self_attn.kv_b_proj, "weight_scale")
                         else self_attn.kv_b_proj.weight_scale_inv
                     )
-                    is_ue8m0_uint8 = (
-                        weight_scale.format_ue8m0 and weight_scale.dtype == torch.uint8
-                    )
+                    format_ue8m0 = getattr(weight_scale, "format_ue8m0", False)
+                    is_ue8m0_uint8 = format_ue8m0 and weight_scale.dtype == torch.uint8
                     if _is_fp8_fnuz and not is_ue8m0_uint8:
                         weight, weight_scale, _ = normalize_e4m3fn_to_e4m3fnuz(
                             weight=w,
@@ -660,19 +717,25 @@ class DeepseekV2WeightLoaderMixin:
                         )
                     elif (
                         should_deepgemm_weight_requant_ue8m0(
-                            weight_block_size=(
-                                self.quant_config.weight_block_size
-                                if self.quant_config is not None
-                                else None
-                            )
+                            weight_block_size=weight_block_size
                         )
-                        and weight_scale.format_ue8m0
+                        and format_ue8m0
                     ):
                         weight_scale = inverse_transform_scale_ue8m0(
                             weight_scale, mn=weight.shape[-2]
                         )
 
                     if (
+                        _is_maca
+                        and is_ue8m0_uint8
+                        and tuple(weight_block_size) == (1, 32)
+                    ):
+                        # MACA runs absorbed MLA with BF16 BMM. Dequantize
+                        # MXFP8 in bulk and avoid the CUDA-only FP8 BMM path.
+                        w = block_quant_dequant(
+                            weight, weight_scale, weight_block_size, torch.bfloat16
+                        )
+                    elif (
                         (_is_cuda or _is_musa or _is_xpu)
                         and weight_block_size[0] == 128
                         and weight_block_size[1] == 128

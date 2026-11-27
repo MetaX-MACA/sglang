@@ -738,13 +738,8 @@ def kpool_softmax_rotate_write_cache(
         write_mask = write_mask.contiguous()
         has_write_mask = True
 
-    if buf.dtype == torch.uint8:
-        k_cache_dtype = torch.float8_e4m3fn
-        write_cache_kernel = _kpool_softmax_rotate_write_cache_kernel_fp8
-    else:
-        assert buf.dtype == torch.int8
-        k_cache_dtype = torch.int8
-        write_cache_kernel = _kpool_softmax_rotate_write_cache_kernel_int8
+    is_int8 = buf.dtype == torch.int8
+    k_cache_dtype = torch.int8 if is_int8 else torch.float8_e4m3fn
 
     if slot_k.shape[0] == 0:
         if return_compressed:
@@ -772,7 +767,7 @@ def kpool_softmax_rotate_write_cache(
     else:
         compressed_k = buf_q
         compressed_scale = buf_fp32
-    write_cache_kernel[(slot_k.shape[0],)](
+    _kpool_softmax_rotate_write_cache_kernel[(slot_k.shape[0],)](
         buf_q,
         buf_fp32,
         slot_k,
@@ -794,6 +789,7 @@ def kpool_softmax_rotate_write_cache(
         HEAD_DIM=slot_k.shape[2],
         S_OFFSET_NBYTES_IN_PAGE=pool.index_page_size * pool.index_head_dim,
         ROUND_SCALE=round_scale,
+        IS_INT8=is_int8,
         HAS_WRITE_MASK=has_write_mask,
         RETURN_COMPRESSED=return_compressed,
         WRITE_CACHE=write_cache,
@@ -856,16 +852,10 @@ def kpool_decode_update_and_maybe_write_cache(
     assert block_tables.ndim == 2
     assert block_tables.shape[0] >= batch
 
-    if buf.dtype == torch.uint8:
-        buf_q = buf.view(torch.float8_e4m3fn)
-        decode_kernel = _kpool_decode_update_and_maybe_write_cache_kernel
-    else:
-        assert buf.dtype == torch.int8
-        buf_q = buf.view(torch.int8)
-        decode_kernel = _kpool_decode_update_and_maybe_write_cache_int8_kernel
-
+    is_int8 = buf.dtype == torch.int8
+    buf_q = buf.view(torch.int8 if is_int8 else torch.float8_e4m3fn)
     buf_fp32 = buf.view(torch.float32)
-    decode_kernel[(batch,)](
+    _kpool_decode_update_and_maybe_write_cache_kernel[(batch,)](
         buf_q,
         buf_fp32,
         tail_k,
@@ -899,6 +889,7 @@ def kpool_decode_update_and_maybe_write_cache(
         ROUND_SCALE=round_scale,
         BLOCK_D=triton.next_power_of_2(tail_k.shape[2]),
         INDEX_PAGE_SIZE=pool.index_page_size,
+        IS_INT8=is_int8,
     )
 
 
@@ -933,130 +924,32 @@ def _round_to_nearest_i32_range(x):
 
 
 @triton.jit
-def _kpool_softmax_rotate_write_cache_kernel_fp8(
-    buf_fp8_ptr,
-    buf_fp32_ptr,
-    slot_k_ptr,
-    slot_score_ptr,
-    ape_ptr,
-    loc_ptr,
-    write_mask_ptr,
-    compressed_k_ptr,
-    compressed_scale_ptr,
-    slot_k_stride_0,
-    slot_k_stride_1,
-    slot_score_stride_0,
-    slot_score_stride_1,
-    ape_stride_0,
-    PAGE_SIZE: tl.constexpr,
-    BUF_NUMEL_PER_PAGE: tl.constexpr,
-    POOL_SIZE: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
-    PRESHUFFLE_TILE: tl.constexpr,
-    ROUND_SCALE: tl.constexpr,
-    HAS_WRITE_MASK: tl.constexpr,
-    RETURN_COMPRESSED: tl.constexpr,
-    WRITE_CACHE: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    row = tl.program_id(0)
-    do_write = True
-    if HAS_WRITE_MASK:
-        do_write = tl.load(write_mask_ptr + row)
-
-    offs = tl.arange(0, BLOCK_D)
-    mask = (offs < HEAD_DIM) & do_write
-
-    max_score = tl.full((BLOCK_D,), -float("inf"), tl.float32)
-    for slot in tl.static_range(0, POOL_SIZE):
-        score = tl.load(
-            slot_score_ptr
-            + row * slot_score_stride_0
-            + slot * slot_score_stride_1
-            + offs,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        score += tl.load(ape_ptr + slot * ape_stride_0 + offs, mask=mask, other=0.0).to(
-            tl.float32
-        )
-        max_score = tl.maximum(max_score, score)
-
-    acc = tl.full((BLOCK_D,), 0.0, tl.float32)
-    denom = tl.full((BLOCK_D,), 0.0, tl.float32)
-    for slot in tl.static_range(0, POOL_SIZE):
-        score = tl.load(
-            slot_score_ptr
-            + row * slot_score_stride_0
-            + slot * slot_score_stride_1
-            + offs,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        score += tl.load(ape_ptr + slot * ape_stride_0 + offs, mask=mask, other=0.0).to(
-            tl.float32
-        )
-        prob = tl.exp(score - max_score)
-        denom += prob
-        k = tl.load(
-            slot_k_ptr + row * slot_k_stride_0 + slot * slot_k_stride_1 + offs,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        acc += k * prob
-
-    x = acc / denom
-    x = tl.where(do_write, x, 0.0).to(tl.bfloat16).to(tl.float32)
+def _hadamard_quantize(x, ROUND_SCALE: tl.constexpr, IS_INT8: tl.constexpr):
+    x = x.to(tl.bfloat16).to(tl.float32)
     x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
 
-    fp8_min = -448.0
-    fp8_max = 448.0
-    fp8_max_inv = 1.0 / fp8_max
-    absmax = tl.max(tl.abs(x), axis=0)
-    absmax = tl.maximum(absmax, 1e-4)
-
-    if ROUND_SCALE:
-        log_val = tl.log2(absmax * fp8_max_inv)
-        scale = tl.exp2(tl.ceil(log_val))
+    if IS_INT8:
+        quant_min: tl.constexpr = -128.0
+        quant_max: tl.constexpr = 127.0
     else:
-        scale = absmax * fp8_max_inv
+        quant_min: tl.constexpr = -448.0
+        quant_max: tl.constexpr = 448.0
+    quant_max_inv: tl.constexpr = 1.0 / quant_max
+    absmax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-4)
+    if ROUND_SCALE:
+        scale = tl.exp2(tl.ceil(tl.log2(absmax * quant_max_inv)))
+    else:
+        scale = absmax * quant_max_inv
 
-    quantized = x / scale
-    quantized = tl.minimum(tl.maximum(quantized, fp8_min), fp8_max)
-
-    if WRITE_CACHE:
-        loc = tl.load(loc_ptr + row, mask=do_write, other=0)
-        loc_page_index = loc // PAGE_SIZE
-        loc_token_offset_in_page = loc % PAGE_SIZE
-        out_k_offsets = _kpool_cache_k_offsets(
-            loc_page_index,
-            loc_token_offset_in_page,
-            offs,
-            BUF_NUMEL_PER_PAGE,
-            HEAD_DIM,
-            PRESHUFFLE_TILE,
-        )
-        out_s_offset = (
-            loc_page_index * BUF_NUMEL_PER_PAGE // 4
-            + S_OFFSET_NBYTES_IN_PAGE // 4
-            + loc_token_offset_in_page
-        )
-
-        tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=mask)
-        tl.store(buf_fp32_ptr + out_s_offset, scale, mask=do_write)
-    if RETURN_COMPRESSED:
-        tl.store(
-            compressed_k_ptr + row * HEAD_DIM + offs,
-            quantized,
-            mask=offs < HEAD_DIM,
-        )
-        tl.store(compressed_scale_ptr + row, scale)
+    quantized = tl.minimum(tl.maximum(x / scale, quant_min), quant_max)
+    if IS_INT8:
+        quantized = _round_to_nearest_i32_range(quantized).to(tl.int8)
+    return quantized, scale
 
 
 @triton.jit
-def _kpool_softmax_rotate_write_cache_kernel_int8(
-    buf_int8_ptr,
+def _kpool_softmax_rotate_write_cache_kernel(
+    buf_q_ptr,
     buf_fp32_ptr,
     slot_k_ptr,
     slot_score_ptr,
@@ -1077,6 +970,7 @@ def _kpool_softmax_rotate_write_cache_kernel_int8(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    IS_INT8: tl.constexpr,
     HAS_WRITE_MASK: tl.constexpr,
     RETURN_COMPRESSED: tl.constexpr,
     WRITE_CACHE: tl.constexpr,
@@ -1128,27 +1022,8 @@ def _kpool_softmax_rotate_write_cache_kernel_int8(
         ).to(tl.float32)
         acc += k * prob
 
-    x = acc / denom
-    x = tl.where(do_write, x, 0.0).to(tl.bfloat16).to(tl.float32)
-    x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
-
-    int8_min = -128.0
-    int8_max = 127.0
-    int8_max_inv = 1.0 / int8_max
-    absmax = tl.max(tl.abs(x), axis=0)
-    absmax = tl.maximum(absmax, 1e-4)
-
-    if ROUND_SCALE:
-        log_val = tl.log2(absmax * int8_max_inv)
-        scale = tl.exp2(tl.ceil(log_val))
-    else:
-        scale = absmax * int8_max_inv
-
-    quantized = x / scale
-    quantized = tl.minimum(tl.maximum(quantized, int8_min), int8_max)
-    # Round-to-nearest before the truncating int8 cast.
-    quantized = _round_to_nearest_i32_range(quantized)
-    quantized = quantized.to(tl.int8)
+    pooled_k = tl.where(do_write, acc / denom, 0.0)
+    quantized, scale = _hadamard_quantize(pooled_k, ROUND_SCALE, IS_INT8)
 
     if WRITE_CACHE:
         loc = tl.load(loc_ptr + row, mask=do_write, other=0)
@@ -1168,7 +1043,7 @@ def _kpool_softmax_rotate_write_cache_kernel_int8(
             + loc_token_offset_in_page
         )
 
-        tl.store(buf_int8_ptr + out_k_offsets, quantized, mask=mask)
+        tl.store(buf_q_ptr + out_k_offsets, quantized, mask=mask)
         tl.store(buf_fp32_ptr + out_s_offset, scale, mask=do_write)
     if RETURN_COMPRESSED:
         tl.store(
@@ -1181,7 +1056,7 @@ def _kpool_softmax_rotate_write_cache_kernel_int8(
 
 @triton.jit
 def _kpool_decode_update_and_maybe_write_cache_kernel(
-    buf_fp8_ptr,
+    buf_q_ptr,
     buf_fp32_ptr,
     tail_k_ptr,
     tail_score_ptr,
@@ -1214,6 +1089,7 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
     ROUND_SCALE: tl.constexpr,
     BLOCK_D: tl.constexpr,
     INDEX_PAGE_SIZE: tl.constexpr,
+    IS_INT8: tl.constexpr,
 ):
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK_D)
@@ -1294,23 +1170,8 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
             k = tl.where(is_current, key, k_buf)
             acc += k * prob
 
-        x = (acc / denom).to(tl.bfloat16).to(tl.float32)
-        x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
-
-        fp8_min = -448.0
-        fp8_max = 448.0
-        fp8_max_inv = 1.0 / fp8_max
-        absmax = tl.max(tl.abs(x), axis=0)
-        absmax = tl.maximum(absmax, 1e-4)
-
-        if ROUND_SCALE:
-            log_val = tl.log2(absmax * fp8_max_inv)
-            scale = tl.exp2(tl.ceil(log_val))
-        else:
-            scale = absmax * fp8_max_inv
-
-        quantized = x / scale
-        quantized = tl.minimum(tl.maximum(quantized, fp8_min), fp8_max)
+        pooled_k = acc / denom
+        quantized, scale = _hadamard_quantize(pooled_k, ROUND_SCALE, IS_INT8)
 
         pool_id = safe_pos // POOL_SIZE
         pool_page_group = pool_id // INDEX_PAGE_SIZE
@@ -1321,6 +1182,7 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
             + row * block_tables_stride_0
             + token_page_row * block_tables_stride_1,
         )
+        # Convert token-page indices to pooled index-cache page indices.
         loc_page_index = packed_page.to(tl.int64) // POOL_SIZE
         loc_token_offset_in_page = pool_id % INDEX_PAGE_SIZE
         out_k_offsets = _kpool_cache_k_offsets(
@@ -1337,7 +1199,7 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
             + loc_token_offset_in_page
         )
 
-        tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=dim_mask)
+        tl.store(buf_q_ptr + out_k_offsets, quantized, mask=dim_mask)
         tl.store(buf_fp32_ptr + out_s_offset, scale)
 
     tail_k_offset = req * tail_k_stride_0 + phys_slot * tail_k_stride_1 + offs
@@ -1347,218 +1209,6 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
     update_mask = dim_mask & pos_valid
     tl.store(tail_k_ptr + tail_k_offset, key, mask=update_mask)
     tl.store(tail_score_ptr + tail_score_offset, score_current, mask=update_mask)
-
-
-@triton.jit
-def _kpool_decode_update_and_maybe_write_cache_int8_kernel(
-    buf_int8_ptr,
-    buf_fp32_ptr,
-    tail_k_ptr,
-    tail_score_ptr,
-    key_ptr,
-    slot_score_ptr,
-    ape_ptr,
-    block_tables_ptr,
-    req_pool_indices_ptr,
-    positions_ptr,
-    seq_lens_ptr,
-    out_cache_loc_ptr,
-    tail_k_stride_0,
-    tail_k_stride_1,
-    tail_score_stride_0,
-    tail_score_stride_1,
-    key_stride_0,
-    slot_score_stride_0,
-    ape_stride_0,
-    block_tables_stride_0,
-    block_tables_stride_1,
-    REQ_POOL_SIZE: tl.constexpr,
-    PAGE_SIZE: tl.constexpr,
-    BUF_NUMEL_PER_PAGE: tl.constexpr,
-    POOL_SIZE: tl.constexpr,
-    TAIL_SIZE: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    BLOCK_TABLE_COLS: tl.constexpr,
-    S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
-    PRESHUFFLE_TILE: tl.constexpr,
-    ROUND_SCALE: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-    INDEX_PAGE_SIZE: tl.constexpr,
-):
-    row = tl.program_id(0)
-    offs = tl.arange(0, BLOCK_D)
-    dim_mask = offs < HEAD_DIM
-
-    req_raw = tl.load(req_pool_indices_ptr + row)
-    req_valid = (req_raw >= 0) & (req_raw < REQ_POOL_SIZE)
-    req = tl.minimum(tl.maximum(req_raw, 0), REQ_POOL_SIZE - 1)
-
-    pos = tl.load(positions_ptr + row)
-    safe_pos = tl.maximum(pos, 0)
-    seq_len = tl.load(seq_lens_ptr + row)
-    cache_loc = tl.load(out_cache_loc_ptr + row)
-    pos_valid = req_valid & (cache_loc != 0) & (pos >= 0) & (pos < seq_len)
-
-    slot = safe_pos % POOL_SIZE
-    phys_slot = safe_pos % TAIL_SIZE
-
-    key = tl.load(
-        key_ptr + row * key_stride_0 + offs,
-        mask=dim_mask,
-        other=0.0,
-    ).to(tl.float32)
-    score_current = tl.load(
-        slot_score_ptr + row * slot_score_stride_0 + offs,
-        mask=dim_mask,
-        other=0.0,
-    ).to(tl.float32)
-
-    if pos_valid & (slot == POOL_SIZE - 1):
-        pool_logical_start = safe_pos - slot
-        max_score = tl.full((BLOCK_D,), -float("inf"), tl.float32)
-        for pool_slot in tl.static_range(0, POOL_SIZE):
-            is_current = pool_slot == slot
-            phys = (pool_logical_start + pool_slot) % TAIL_SIZE
-            score_buf = tl.load(
-                tail_score_ptr
-                + req * tail_score_stride_0
-                + phys * tail_score_stride_1
-                + offs,
-                mask=dim_mask,
-                other=0.0,
-            ).to(tl.float32)
-            score = tl.where(is_current, score_current, score_buf)
-            score += tl.load(
-                ape_ptr + pool_slot * ape_stride_0 + offs,
-                mask=dim_mask,
-                other=0.0,
-            ).to(tl.float32)
-            max_score = tl.maximum(max_score, score)
-
-        acc = tl.full((BLOCK_D,), 0.0, tl.float32)
-        denom = tl.full((BLOCK_D,), 0.0, tl.float32)
-        for pool_slot in tl.static_range(0, POOL_SIZE):
-            is_current = pool_slot == slot
-            phys = (pool_logical_start + pool_slot) % TAIL_SIZE
-            score_buf = tl.load(
-                tail_score_ptr
-                + req * tail_score_stride_0
-                + phys * tail_score_stride_1
-                + offs,
-                mask=dim_mask,
-                other=0.0,
-            ).to(tl.float32)
-            score = tl.where(is_current, score_current, score_buf)
-            score += tl.load(
-                ape_ptr + pool_slot * ape_stride_0 + offs,
-                mask=dim_mask,
-                other=0.0,
-            ).to(tl.float32)
-            prob = tl.exp(score - max_score)
-            denom += prob
-            k_buf = tl.load(
-                tail_k_ptr + req * tail_k_stride_0 + phys * tail_k_stride_1 + offs,
-                mask=dim_mask,
-                other=0.0,
-            ).to(tl.float32)
-            k = tl.where(is_current, key, k_buf)
-            acc += k * prob
-
-        x = (acc / denom).to(tl.bfloat16).to(tl.float32)
-        x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
-
-        int8_min = -128.0
-        int8_max = 127.0
-        int8_max_inv = 1.0 / int8_max
-        absmax = tl.max(tl.abs(x), axis=0)
-        absmax = tl.maximum(absmax, 1e-4)
-
-        if ROUND_SCALE:
-            log_val = tl.log2(absmax * int8_max_inv)
-            scale = tl.exp2(tl.ceil(log_val))
-        else:
-            scale = absmax * int8_max_inv
-
-        quantized = x / scale
-        quantized = tl.minimum(tl.maximum(quantized, int8_min), int8_max)
-        # Round-to-nearest before the truncating int8 cast.
-        quantized = _round_to_nearest_i32_range(quantized)
-        quantized = quantized.to(tl.int8)
-
-        pool_id = safe_pos // POOL_SIZE
-        pool_page_group = pool_id // INDEX_PAGE_SIZE
-        token_page_row = pool_page_group * POOL_SIZE
-        token_page_row = tl.minimum(tl.maximum(token_page_row, 0), BLOCK_TABLE_COLS - 1)
-        packed_page = tl.load(
-            block_tables_ptr
-            + row * block_tables_stride_0
-            + token_page_row * block_tables_stride_1,
-        )
-        loc_page_index = packed_page.to(tl.int64) // POOL_SIZE
-        loc_token_offset_in_page = pool_id % INDEX_PAGE_SIZE
-        out_k_offsets = _kpool_cache_k_offsets(
-            loc_page_index,
-            loc_token_offset_in_page,
-            offs,
-            BUF_NUMEL_PER_PAGE,
-            HEAD_DIM,
-            PRESHUFFLE_TILE,
-        )
-        out_s_offset = (
-            loc_page_index * BUF_NUMEL_PER_PAGE // 4
-            + S_OFFSET_NBYTES_IN_PAGE // 4
-            + loc_token_offset_in_page
-        )
-
-        tl.store(buf_int8_ptr + out_k_offsets, quantized, mask=dim_mask)
-        tl.store(buf_fp32_ptr + out_s_offset, scale)
-
-    tail_k_offset = req * tail_k_stride_0 + phys_slot * tail_k_stride_1 + offs
-    tail_score_offset = (
-        req * tail_score_stride_0 + phys_slot * tail_score_stride_1 + offs
-    )
-    update_mask = dim_mask & pos_valid
-    tl.store(tail_k_ptr + tail_k_offset, key, mask=update_mask)
-    tl.store(tail_score_ptr + tail_score_offset, score_current, mask=update_mask)
-
-
-@triton.jit
-def _hadamard_quantize_fp8(acc, denom, ROUND_SCALE: tl.constexpr):
-    x = (acc / denom).to(tl.bfloat16).to(tl.float32)
-    x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
-
-    fp8_min = -448.0
-    fp8_max = 448.0
-    fp8_max_inv = 1.0 / fp8_max
-    absmax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-4)
-    if ROUND_SCALE:
-        scale = tl.exp2(tl.ceil(tl.log2(absmax * fp8_max_inv)))
-    else:
-        scale = absmax * fp8_max_inv
-
-    quantized = tl.minimum(tl.maximum(x / scale, fp8_min), fp8_max)
-    return quantized, scale
-
-
-@triton.jit
-def _hadamard_quantize_int8(acc, denom, ROUND_SCALE: tl.constexpr):
-    x = (acc / denom).to(tl.bfloat16).to(tl.float32)
-    x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
-
-    int8_min = -128.0
-    int8_max = 127.0
-    int8_max_inv = 1.0 / int8_max
-    absmax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-4)
-    if ROUND_SCALE:
-        scale = tl.exp2(tl.ceil(tl.log2(absmax * int8_max_inv)))
-    else:
-        scale = absmax * int8_max_inv
-
-    quantized = tl.minimum(tl.maximum(x / scale, int8_min), int8_max)
-    # Round-to-nearest before the truncating int8 cast.
-    quantized = _round_to_nearest_i32_range(quantized)
-    quantized = quantized.to(tl.int8)
-    return quantized, scale
 
 
 @triton.jit
@@ -1629,10 +1279,8 @@ def _kpool_assemble_softmax_rotate_write_cache_kernel(
         acc = acc * rescale + k * prob
         m = new_m
 
-    if IS_INT8:
-        quantized, scale = _hadamard_quantize_int8(acc, denom, ROUND_SCALE)
-    else:
-        quantized, scale = _hadamard_quantize_fp8(acc, denom, ROUND_SCALE)
+    pooled_k = acc / denom
+    quantized, scale = _hadamard_quantize(pooled_k, ROUND_SCALE, IS_INT8)
 
     loc = tl.load(loc_ptr + row)
     loc_page_index = loc // INDEX_PAGE_SIZE
@@ -1806,37 +1454,7 @@ def _scatter_kpool_tail_updates_kernel(
 
 
 @triton.jit
-def _pack_pool_slots_to_payload_kernel_fp8(
-    buf_ptr,
-    locs_ptr,
-    payload_ptr,
-    payload_bytes: tl.constexpr,
-    index_page_size: tl.constexpr,
-    head_dim: tl.constexpr,
-    page_bytes: tl.constexpr,
-    scale_region_off: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    row = tl.program_id(0)
-    loc = tl.load(locs_ptr + row).to(tl.int64)
-    page = loc // index_page_size
-    slot = loc % index_page_size
-    page_base = page * page_bytes
-
-    offs = tl.arange(0, BLOCK_D)
-    mask = offs < head_dim
-    src = page_base + slot * head_dim + offs
-    val = tl.load(buf_ptr + src, mask=mask, other=0).to(tl.uint8)
-    tl.store(payload_ptr + row * payload_bytes + offs, val, mask=mask)
-
-    s_offs = tl.arange(0, 4)
-    s_src = page_base + scale_region_off + slot * 4 + s_offs
-    s_val = tl.load(buf_ptr + s_src).to(tl.uint8)
-    tl.store(payload_ptr + row * payload_bytes + head_dim + s_offs, s_val)
-
-
-@triton.jit
-def _pack_pool_slots_to_payload_kernel_int8(
+def _pack_pool_slots_to_payload_kernel(
     buf_ptr,
     locs_ptr,
     payload_ptr,
@@ -1864,55 +1482,17 @@ def _pack_pool_slots_to_payload_kernel_int8(
         head_dim,
         PRESHUFFLE_TILE,
     )
-    val = tl.load(buf_ptr + src, mask=mask, other=0).to(tl.int8)
+    val = tl.load(buf_ptr + src, mask=mask, other=0)
     tl.store(payload_ptr + row * payload_bytes + offs, val, mask=mask)
 
     s_offs = tl.arange(0, 4)
     s_src = page_base + scale_region_off + slot * 4 + s_offs
-    s_val = tl.load(buf_ptr + s_src).to(tl.int8)
+    s_val = tl.load(buf_ptr + s_src)
     tl.store(payload_ptr + row * payload_bytes + head_dim + s_offs, s_val)
 
 
 @triton.jit
-def _select_and_scatter_pool_slots_kernel_fp8(
-    recv_ptr,
-    owner_ptr,
-    locs_ptr,
-    buf_ptr,
-    cp_rank: tl.constexpr,
-    payload_bytes: tl.constexpr,
-    index_page_size: tl.constexpr,
-    head_dim: tl.constexpr,
-    page_bytes: tl.constexpr,
-    scale_region_off: tl.constexpr,
-    n_total: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    row = tl.program_id(0)
-    owner = tl.load(owner_ptr + row).to(tl.int64)
-    if owner == cp_rank:
-        return
-
-    loc = tl.load(locs_ptr + row).to(tl.int64)
-    page = loc // index_page_size
-    slot = loc % index_page_size
-    page_base = page * page_bytes
-    recv_row_base = (owner * n_total + row) * payload_bytes
-
-    offs = tl.arange(0, BLOCK_D)
-    mask = offs < head_dim
-    val = tl.load(recv_ptr + recv_row_base + offs, mask=mask, other=0).to(tl.uint8)
-    dst = page_base + slot * head_dim + offs
-    tl.store(buf_ptr + dst, val, mask=mask)
-
-    s_offs = tl.arange(0, 4)
-    s_val = tl.load(recv_ptr + recv_row_base + head_dim + s_offs).to(tl.uint8)
-    s_dst = page_base + scale_region_off + slot * 4 + s_offs
-    tl.store(buf_ptr + s_dst, s_val)
-
-
-@triton.jit
-def _select_and_scatter_pool_slots_kernel_int8(
+def _select_and_scatter_pool_slots_kernel(
     recv_ptr,
     owner_ptr,
     locs_ptr,
@@ -1940,7 +1520,7 @@ def _select_and_scatter_pool_slots_kernel_int8(
 
     offs = tl.arange(0, BLOCK_D)
     mask = offs < head_dim
-    val = tl.load(recv_ptr + recv_row_base + offs, mask=mask, other=0).to(tl.int8)
+    val = tl.load(recv_ptr + recv_row_base + offs, mask=mask, other=0)
     dst = _kpool_cache_k_offsets(
         page,
         slot,
@@ -1952,7 +1532,7 @@ def _select_and_scatter_pool_slots_kernel_int8(
     tl.store(buf_ptr + dst, val, mask=mask)
 
     s_offs = tl.arange(0, 4)
-    s_val = tl.load(recv_ptr + recv_row_base + head_dim + s_offs).to(tl.int8)
+    s_val = tl.load(recv_ptr + recv_row_base + head_dim + s_offs)
     s_dst = page_base + scale_region_off + slot * 4 + s_offs
     tl.store(buf_ptr + s_dst, s_val)
 
@@ -1979,27 +1559,21 @@ def all_gather_and_scatter_pool_slots(
     page_bytes = buf.shape[1]
     device = buf.device
 
-    if buf.dtype == torch.uint8:
-        pack_kernel = _pack_pool_slots_to_payload_kernel_fp8
-        select_scatter_kernel = _select_and_scatter_pool_slots_kernel_fp8
-    else:
-        assert buf.dtype == torch.int8
-        pack_kernel = _pack_pool_slots_to_payload_kernel_int8
-        select_scatter_kernel = _select_and_scatter_pool_slots_kernel_int8
-        
+    # Copy K and FP32 scale bits without interpreting either quantization format.
+    buf_bytes = buf.view(torch.uint8)
+    preshuffle_tile = _preshuffle_tile()
 
-    send_payload = torch.empty(
-        (n_total, payload_bytes), dtype=buf.dtype, device=device
-    )
-    pack_kernel[(n_total,)](
-        buf,
+    send_payload = torch.empty((n_total, payload_bytes), dtype=buf.dtype, device=device)
+    _pack_pool_slots_to_payload_kernel[(n_total,)](
+        buf_bytes,
         local_locs,
-        send_payload,
+        send_payload.view(torch.uint8),
         payload_bytes=payload_bytes,
         index_page_size=index_page_size,
         head_dim=head_dim,
         page_bytes=page_bytes,
         scale_region_off=scale_region_off,
+        PRESHUFFLE_TILE=preshuffle_tile,
         BLOCK_D=triton.next_power_of_2(head_dim),
     )
 
@@ -2010,24 +1584,25 @@ def all_gather_and_scatter_pool_slots(
         recv.view(cp_size * n_total, payload_bytes), send_payload
     )
 
-    select_scatter_kernel[(n_total,)](
-        recv,
+    _select_and_scatter_pool_slots_kernel[(n_total,)](
+        recv.view(torch.uint8),
         owner_rank,
         local_locs,
-        buf,
+        buf_bytes,
         cp_rank=cp_rank,
         payload_bytes=payload_bytes,
         index_page_size=index_page_size,
         head_dim=head_dim,
         page_bytes=page_bytes,
         scale_region_off=scale_region_off,
+        PRESHUFFLE_TILE=preshuffle_tile,
         n_total=n_total,
         BLOCK_D=triton.next_power_of_2(head_dim),
     )
 
 
 @triton.jit
-def _kpool_write_tail_and_maybe_compress_kernel_fp8(
+def _kpool_write_tail_and_maybe_compress_kernel(
     key_ptr,
     score_ptr,
     tail_k_ptr,
@@ -2039,7 +1614,7 @@ def _kpool_write_tail_and_maybe_compress_kernel_fp8(
     write_loc_ptr,
     out_cache_loc_ptr,
     effective_n_ptr,
-    buf_fp8_ptr,
+    buf_q_ptr,
     buf_fp32_ptr,
     key_stride_0,
     score_stride_0,
@@ -2057,6 +1632,7 @@ def _kpool_write_tail_and_maybe_compress_kernel_fp8(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    IS_INT8: tl.constexpr,
     HAS_EFFECTIVE_N: tl.constexpr,
     MAX_CLOSED_POOLS: tl.constexpr,
 ):
@@ -2116,7 +1692,8 @@ def _kpool_write_tail_and_maybe_compress_kernel_fp8(
                 acc = acc * rescale + k_ld * prob
                 m = new_m
 
-            quantized, scale = _hadamard_quantize_fp8(acc, denom, ROUND_SCALE)
+            pooled_k = acc / denom
+            quantized, scale = _hadamard_quantize(pooled_k, ROUND_SCALE, IS_INT8)
             loc = tl.load(write_loc_ptr + b * write_loc_stride_0 + p)
             loc_page_index = loc // INDEX_PAGE_SIZE
             loc_token_offset_in_page = loc % INDEX_PAGE_SIZE
@@ -2133,118 +1710,7 @@ def _kpool_write_tail_and_maybe_compress_kernel_fp8(
                 + S_OFFSET_NBYTES_IN_PAGE // 4
                 + loc_token_offset_in_page
             )
-            tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=dim_mask)
-            tl.store(buf_fp32_ptr + out_s_offset, scale)
-
-
-@triton.jit
-def _kpool_write_tail_and_maybe_compress_kernel_int8(
-    key_ptr,
-    score_ptr,
-    tail_k_ptr,
-    tail_score_ptr,
-    ape_ptr,
-    req_pool_indices_ptr,
-    write_start_ptr,
-    tail_logical_start_ptr,
-    write_loc_ptr,
-    out_cache_loc_ptr,
-    effective_n_ptr,
-    buf_int8_ptr,
-    buf_fp32_ptr,
-    key_stride_0,
-    score_stride_0,
-    tail_stride_0,
-    tail_stride_1,
-    ape_stride_0,
-    write_loc_stride_0,
-    N: tl.constexpr,
-    POOL_SIZE: tl.constexpr,
-    TAIL_SIZE: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-    INDEX_PAGE_SIZE: tl.constexpr,
-    BUF_NUMEL_PER_PAGE: tl.constexpr,
-    S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
-    PRESHUFFLE_TILE: tl.constexpr,
-    ROUND_SCALE: tl.constexpr,
-    HAS_EFFECTIVE_N: tl.constexpr,
-    MAX_CLOSED_POOLS: tl.constexpr,
-):
-    b = tl.program_id(0)
-    cache_loc_0 = tl.load(out_cache_loc_ptr + b * N)
-    if cache_loc_0 == 0:
-        return
-
-    req = tl.load(req_pool_indices_ptr + b)
-    write_start = tl.load(write_start_ptr + b)
-    offs = tl.arange(0, BLOCK_D)
-    dim_mask = offs < HEAD_DIM
-
-    for i_n in tl.static_range(0, N):
-        row = b * N + i_n
-        k = tl.load(key_ptr + row * key_stride_0 + offs, mask=dim_mask)
-        s = tl.load(score_ptr + row * score_stride_0 + offs, mask=dim_mask)
-        phys = (write_start + i_n) % TAIL_SIZE
-        dst = req * tail_stride_0 + phys * tail_stride_1 + offs
-        tl.store(tail_k_ptr + dst, k, mask=dim_mask)
-        tl.store(tail_score_ptr + dst, s, mask=dim_mask)
-
-    if HAS_EFFECTIVE_N:
-        gate_n = tl.load(effective_n_ptr + b).to(tl.int32)
-    else:
-        gate_n = N
-    base_pool = write_start // POOL_SIZE
-    n_pool = (write_start + gate_n) // POOL_SIZE - base_pool
-    if n_pool == 0:
-        return
-
-    base0 = tl.load(tail_logical_start_ptr + b)
-    for p in tl.static_range(0, MAX_CLOSED_POOLS):
-        if p < n_pool:
-            base = base0 + p * POOL_SIZE
-            m = tl.full((BLOCK_D,), -float("inf"), tl.float32)
-            acc = tl.full((BLOCK_D,), 0.0, tl.float32)
-            denom = tl.full((BLOCK_D,), 0.0, tl.float32)
-            for slot in tl.static_range(0, POOL_SIZE):
-                phys = (base + slot) % TAIL_SIZE
-                off = req * tail_stride_0 + phys * tail_stride_1 + offs
-                score = tl.load(tail_score_ptr + off, mask=dim_mask, other=0.0).to(
-                    tl.float32
-                )
-                k_ld = tl.load(tail_k_ptr + off, mask=dim_mask, other=0.0).to(
-                    tl.float32
-                )
-                score += tl.load(
-                    ape_ptr + slot * ape_stride_0 + offs,
-                    mask=dim_mask,
-                    other=0.0,
-                ).to(tl.float32)
-                new_m = tl.maximum(m, score)
-                rescale = tl.exp(m - new_m)
-                prob = tl.exp(score - new_m)
-                denom = denom * rescale + prob
-                acc = acc * rescale + k_ld * prob
-                m = new_m
-
-            quantized, scale = _hadamard_quantize_int8(acc, denom, ROUND_SCALE)
-            loc = tl.load(write_loc_ptr + b * write_loc_stride_0 + p)
-            loc_page_index = loc // INDEX_PAGE_SIZE
-            loc_token_offset_in_page = loc % INDEX_PAGE_SIZE
-            out_k_offsets = _kpool_cache_k_offsets(
-                loc_page_index,
-                loc_token_offset_in_page,
-                offs,
-                BUF_NUMEL_PER_PAGE,
-                HEAD_DIM,
-                PRESHUFFLE_TILE,
-            )
-            out_s_offset = (
-                loc_page_index * BUF_NUMEL_PER_PAGE // 4
-                + S_OFFSET_NBYTES_IN_PAGE // 4
-                + loc_token_offset_in_page
-            )
-            tl.store(buf_int8_ptr + out_k_offsets, quantized, mask=dim_mask)
+            tl.store(buf_q_ptr + out_k_offsets, quantized, mask=dim_mask)
             tl.store(buf_fp32_ptr + out_s_offset, scale)
 
 
@@ -2296,24 +1762,18 @@ def kpool_write_tail_and_maybe_compress(
     tail_logical_start = tail_logical_start.contiguous()
     write_loc = write_loc.contiguous()
     out_cache_loc = out_cache_loc.contiguous()
-    if effective_n_per_batch is not None:
+    has_effective_n = effective_n_per_batch is not None
+    if has_effective_n:
         effective_n_per_batch = effective_n_per_batch.contiguous()
     else:
-        effective_n_per_batch = torch.empty(
-            (1,), dtype=torch.int32, device=key.device
-        )
+        # This pointer is not read when HAS_EFFECTIVE_N is false.
+        effective_n_per_batch = write_start
 
     index_page_size = pool.index_page_size
-    if buf.dtype == torch.uint8:
-        buf_q = buf.view(torch.float8_e4m3fn)
-        kernel = _kpool_write_tail_and_maybe_compress_kernel_fp8
-    else:
-        assert buf.dtype == torch.int8
-        buf_q = buf.view(torch.int8)
-        kernel = _kpool_write_tail_and_maybe_compress_kernel_int8
-
-    buf_fp32 =  buf.view(torch.float32)
-    kernel[(bs,)](
+    is_int8 = buf.dtype == torch.int8
+    buf_q = buf.view(torch.int8 if is_int8 else torch.float8_e4m3fn)
+    buf_fp32 = buf.view(torch.float32)
+    _kpool_write_tail_and_maybe_compress_kernel[(bs,)](
         key,
         score,
         tail_k,
@@ -2343,6 +1803,7 @@ def kpool_write_tail_and_maybe_compress(
         PRESHUFFLE_TILE=_preshuffle_tile(),
         S_OFFSET_NBYTES_IN_PAGE=index_page_size * pool.index_head_dim,
         ROUND_SCALE=round_scale,
-        HAS_EFFECTIVE_N=effective_n_per_batch is not None,
+        IS_INT8=is_int8,
+        HAS_EFFECTIVE_N=has_effective_n,
         MAX_CLOSED_POOLS=max_closed_pools,
     )

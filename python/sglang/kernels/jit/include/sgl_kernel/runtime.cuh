@@ -10,6 +10,8 @@
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -187,6 +189,40 @@ inline auto get_max_smem_per_block(int device_id, bool opt_in = true, bool use_c
     int value = 0;
     CHECK_CUDA(cudaDeviceGetAttribute(&value, attr, device_id));
     return value;
+  });
+}
+
+/// \brief Run an idempotent function once per device and callback type.
+/// Concurrent first callers may both run the function; a throw does not mark it initialized.
+template <typename Tag = void, std::invocable Fn>
+inline void init_per_device(int device_id, bool use_cache, Fn&& fn) {
+  constexpr uint32_t kNumStaticMaxDevice = DeviceCacheMap<uint32_t, 0>::kNumStaticMaxDevice;
+  static_assert(kNumStaticMaxDevice % 8 == 0);
+  static std::atomic_uint8_t initialized[kNumStaticMaxDevice / 8]{};
+  const auto device = static_cast<uint32_t>(device_id);
+  const bool cached = use_cache && device < kNumStaticMaxDevice;
+  const auto mask = static_cast<uint8_t>(1u << (device % 8));
+  if (cached && (initialized[device / 8].load() & mask)) return;
+  std::forward<Fn>(fn)();
+  if (cached) initialized[device / 8].fetch_or(mask);
+}
+
+template <typename Tag = void, std::invocable Fn>
+inline void init_per_device(DLDevice device, Fn&& fn) {
+  return init_per_device<Tag>(device.device_id, true, std::forward<Fn>(fn));
+}
+
+/// \brief Opt a kernel into a fixed dynamic shared-memory budget on each device.
+template <auto kernel>
+inline void set_max_dynamic_smem_per_device(DLDevice device, std::size_t num_bytes) {
+  return init_per_device(device, [=] {
+#ifdef USE_ROCM
+    CHECK_CUDA(
+        ::hipFuncSetAttribute(
+            reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, num_bytes));
+#else
+    CHECK_CUDA(::cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, num_bytes));
+#endif
   });
 }
 

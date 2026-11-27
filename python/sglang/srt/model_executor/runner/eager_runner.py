@@ -316,8 +316,25 @@ class EagerRunner(BaseRunner):
             or cp_active
             or forward_batch.forward_mode.is_target_verify()
         ):
+            flashmla_prefill = model_runner.prefill_attention_backend_str == "flashmla"
+            int8_sharded_mla = (
+                model_runner.kv_cache_dtype == torch.int8
+                and model_runner.model_config.hf_config.architectures[0]
+                == "KimiK3ForConditionalGeneration"
+                and (
+                    (
+                        flashmla_prefill
+                        and forward_batch.forward_mode.is_extend_without_speculative()
+                    )
+                    or (
+                        get_spec().speculative_algorithm == "DSPARK"
+                        and forward_batch.forward_mode.is_target_verify()
+                    )
+                )
+            )
             if (
                 get_parallel().attn_dcp_size > 1
+                and not int8_sharded_mla
                 and hasattr(
                     model_runner.model, "prepare_context_parallel_metadata_for_dcp"
                 )
@@ -369,6 +386,10 @@ class EagerRunner(BaseRunner):
             ):
                 # GLM delegates its CP boundary to this runner via prepare_cp_inputs.
                 # Other group-sharing models keep owning the layout in forward().
+
+                # GLM and Kimi-K3 delegate their CP boundary to this runner via
+                # prepare_cp_inputs. Other group-sharing models keep owning the
+                # layout in forward().
                 ret = self._execute_extend_cp(forward_batch, kwargs)
             else:
                 ret = model_runner.model.forward(
@@ -407,23 +428,33 @@ class EagerRunner(BaseRunner):
             forward_batch.input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
             model_kwargs["input_embeds"] = sharded_input_embeds
-            hidden_states = model.model(
+            # hidden_states = model.model(
+            body = model.model
+            if hasattr(body, "logits_processor"):
+                # A multimodal wrapper exposes its causal LM as `.model`; run
+                # that LM's text body, as the gather/logits tail below does.
+                body = body.model
+            hidden_states = body(
                 model_input_ids,
                 sharded_positions,
                 forward_batch,
                 **model_kwargs,
             )
-        capture_aux_hidden_states = getattr(model, "capture_aux_hidden_states", False)
+        # capture_aux_hidden_states = getattr(model, "capture_aux_hidden_states", False)
+        if not model.pp_group.is_last_rank:
+            # A middle stage may return a PP proxy rather than a tuple.
+            return hidden_states
         aux_hidden_states = None
-        if capture_aux_hidden_states:
+        # if capture_aux_hidden_states:
+        if getattr(model, "capture_aux_hidden_states", False):
             hidden_states, aux_hidden_states = hidden_states
 
-        if not model.pp_group.is_last_rank:
-            return (
-                (hidden_states, aux_hidden_states)
-                if capture_aux_hidden_states
-                else hidden_states
-            )
+        # if not model.pp_group.is_last_rank:
+        #     return (
+        #         (hidden_states, aux_hidden_states)
+        #         if capture_aux_hidden_states
+        #         else hidden_states
+        #     )
 
         stream = torch.cuda.current_stream()
         tail = (

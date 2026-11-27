@@ -42,7 +42,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.dsa import index_buf_accessor
 from sglang.kernels.ops.attention.dsa.kv_cache_layout import (
-    PACKED_BYTES_PER_TOKEN,
+    packed_kv_row_bytes,
     validate_int8_kv_cache,
 )
 from sglang.kernels.ops.attention.dsa.quant_k_cache import (
@@ -70,7 +70,7 @@ from sglang.srt.layers.attention.dsa.utils import (
     get_nsa_index_cache_dtype,
     get_nsa_index_cache_storage_dtype,
 )
-from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
+from sglang.srt.layers.dcp.layout import dsa_shards_index_k, maybe_dcp_kernel_indices
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     UnquantizedKVCacheMethod,
 )
@@ -4275,11 +4275,7 @@ class HybridLinearKVPool(KVCache):
                 qk_rope_head_dim=qk_rope_head_dim,
                 enable_memory_saver=enable_memory_saver,
                 **({"enable_mla_int8": True} if enable_mla_int8 else {}),
-                **(
-                    {"override_kv_cache_dim": kv_cache_dim}
-                    if enable_mla_int8
-                    else {}
-                ),
+                **({"override_kv_cache_dim": kv_cache_dim} if enable_mla_int8 else {}),
                 **(
                     {"enable_mla_int8_workspace": False}
                     if enable_mla_int8 and not enable_mla_int8_workspace
@@ -4745,9 +4741,10 @@ class MLATokenToKVPool(KVCache):
         )
         if self.dsa_kv_cache_store_int8:
             validate_int8_kv_cache(kv_lora_rank, qk_rope_head_dim)
-            if override_kv_cache_dim != PACKED_BYTES_PER_TOKEN:
+            expected_kv_cache_dim = packed_kv_row_bytes(qk_rope_head_dim)
+            if override_kv_cache_dim != expected_kv_cache_dim:
                 raise ValueError(
-                    f"DSA INT8 KV cache requires {PACKED_BYTES_PER_TOKEN} bytes per row, "
+                    f"DSA INT8 KV cache requires {expected_kv_cache_dim} bytes per row, "
                     f"got override_kv_cache_dim={override_kv_cache_dim}"
                 )
             self.store_dtype = torch.uint8
@@ -5311,6 +5308,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         override_dim = (
             kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
         )
+
         super().__init__(
             size,
             page_size,
@@ -5343,7 +5341,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
             dcp_size = get_parallel().attn_dcp_size
             index_buf_size = (
                 size
-                if dcp_replicated
+                if dcp_replicated or dsa_shards_index_k()
                 else (size + self.page_size) * dcp_size - self.page_size
             )
         self.index_buf_size = index_buf_size
@@ -5653,12 +5651,19 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 tail_score.device, non_blocking=True
             )
 
+    def _index_k_rows(self, indices):
+        if not dsa_shards_index_k():
+            return indices
+        return maybe_dcp_kernel_indices(
+            indices, self._write_loc_dcp_span, get_parallel().attn_dcp_rank
+        )
+
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         # Retraction reuses index-cache pages; offload index/scale with KV so resume cannot read another request's entries.
         kv_cache_cpu = super().get_cpu_copy(indices, mamba_indices=mamba_indices)
         cpu_copy = {
             "kv": kv_cache_cpu,
-            "index_k": self.index_key_cache.cpu_copy(indices),
+            "index_k": self.index_key_cache.cpu_copy(self._index_k_rows(indices)),
         }
         compress_tail = self._get_compress_tail_cpu_copy(req_pool_index)
         if compress_tail is not None:
@@ -5679,7 +5684,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
             mamba_indices=mamba_indices,
             req_pool_index=req_pool_index,
         )
-        self.index_key_cache.load_cpu_copy(kv_cache_cpu_dict["index_k"], indices)
+        self.index_key_cache.load_cpu_copy(
+            kv_cache_cpu_dict["index_k"], self._index_k_rows(indices)
+        )
         self._load_compress_tail_cpu_copy(
             kv_cache_cpu_dict.get("tail_k"),
             kv_cache_cpu_dict.get("tail_score"),

@@ -175,7 +175,7 @@ class SparseTableBackend:
         if isinstance(metadata.deep_gemm_metadata, list):
             return self._publish_decode_chunked(inputs, data, seq_lens)
         logits = deep_gemm_fp4_paged_mqa_logits(
-            (data.q_fp4, data.q_sf),
+            data.query_rows(),
             data.k_cache,
             data.weights,
             metadata.compressed_seq_lens,
@@ -212,8 +212,8 @@ class SparseTableBackend:
                 seq_lens,
                 metadata.page_table,
                 metadata.compressed_page_size,
-                data.q_fp4.dtype,
-                self._get_request_ids(inputs, data.q_fp4.shape[0], blocks.device),
+                data.q_dtype,
+                self._get_request_ids(inputs, data.num_rows, blocks.device),
             )
             # consume_decode reads these on the main stream
             for t in (blocks, schedule, phys_blocks, row_valid_lens):
@@ -243,7 +243,7 @@ class SparseTableBackend:
         assert not metadata.use_topk_v2 or topk_plans is not None
         for chunk_idx, (rows, plan) in enumerate(metadata.row_chunks()):
             logits = deep_gemm_fp4_paged_mqa_logits(
-                (data.q_fp4[rows], data.q_sf[rows]),
+                data.query_rows(rows),
                 data.k_cache,
                 data.weights[rows],
                 metadata.compressed_seq_lens[rows],
@@ -282,8 +282,8 @@ class SparseTableBackend:
             seq_lens,
             metadata.page_table,
             metadata.compressed_page_size,
-            data.q_fp4.dtype,
-            self._get_request_ids(inputs, data.q_fp4.shape[0], blocks.device),
+            data.q_dtype,
+            self._get_request_ids(inputs, data.num_rows, blocks.device),
         )
         ready = torch.cuda.Event()
         ready.record(torch.cuda.current_stream())
@@ -291,7 +291,6 @@ class SparseTableBackend:
             blocks=blocks,
             schedule=schedule,
             phys_blocks=torch.cat(phys_block_chunks),
-            valid_lens=torch.cat(valid_len_chunks),
             ready=ready,
         )
 
@@ -303,13 +302,18 @@ class SparseTableBackend:
         assert published is not None
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         torch.cuda.current_stream().wait_event(published.ready)
+        if data.kind.is_fp4:
+            q, q_sf = data.query_rows()
+        else:
+            q, q_sf = data.query_rows(), None
         logits = sparse_logits(
-            data.q_fp4,
-            data.q_sf,
+            q,
+            q_sf,
             data.k_cache,
-            data.weights.to(torch.bfloat16),
+            data.weights,
             published.schedule,
             published.blocks.shape[1],
+            published.valid_lens,
         )
         topk_transform_sparse(
             logits, published.valid_lens, published.phys_blocks, inputs.out_page_indices
@@ -398,7 +402,7 @@ def publish_prefill_table(
     positions) and the chunk's table, from one pass over its dense scores;
     ``index_page_table`` is at ``index_page_size`` slots."""
     rows = data.num_rows
-    device = data.q_fp4.device
+    device = data.q_device
     nblocks, valid_lens = candidate_row_lens(data.compress_lens, topk_blocks)
     blocks = torch.empty(rows, topk_blocks, dtype=torch.int32, device=device)
     zero_offsets = torch.zeros(rows, dtype=torch.int32, device=device)
@@ -431,7 +435,7 @@ def publish_prefill_table(
         page_size=index_page_size,
         request_ids=_row_pair_ids(data.rows_per_request, device=device),
         rows_per_request=data.rows_per_request,
-        q_dtype=data.q_fp4.dtype,
+        q_dtype=data.q_dtype,
         valid_lens=valid_lens,
     )
 
@@ -443,14 +447,20 @@ def select_prefill_table(
     k_cache: torch.Tensor,
     out_positions: torch.Tensor,
 ) -> None:
-    rows, heads = data.q_sf.shape
+    rows, heads = data.num_rows, data.num_heads
+    if data.kind.is_fp4:
+        q_fp4, q_sf = data.query_rows()
+        q, q_sf = q_fp4.view(rows, 1, heads, 64), q_sf.view(rows, 1, heads)
+    else:
+        q, q_sf = data.query_rows().view(rows, 1, heads, -1), None
     logits = sparse_logits(
-        data.q_fp4.view(rows, 1, heads, 64),
-        data.q_sf.view(rows, 1, heads),
+        q,
+        q_sf,
         k_cache,
-        data.weights.to(torch.bfloat16),
+        data.weights,
         table.schedule,
         table.blocks.shape[1],
+        table.valid_lens,
     )
     # request-relative compressed positions, -1 padded
     topk_transform_sparse(logits, table.valid_lens, table.blocks, out_positions)

@@ -354,9 +354,11 @@ def test_fused_decoder_matches_unfused_forward():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
-def test_fused_decoder_is_disabled_off_nvidia():
-    # On ROCm tensor.is_cuda is true, but the fused Triton norms decoded to NaN
-    # on MI300; the decoder must keep the unfused path there.
+@pytest.mark.parametrize(
+    "is_cuda,is_maca", [(False, False), (True, True)], ids=["rocm", "maca"]
+)
+def test_fused_decoder_is_disabled_off_nvidia(is_cuda, is_maca):
+    # CUDA-compatible devices must not enter NVIDIA-only fused norm kernels.
     decoder = _h3_shaped_decoder()
     latent = torch.randn(2, 4, 1, 2, 2, device="cuda", dtype=torch.float16)
     from sglang.kernels.ops import diffusion as diffusion_ops
@@ -366,12 +368,29 @@ def test_fused_decoder_is_disabled_off_nvidia():
         torch.no_grad(),
         torch.autocast("cuda", dtype=torch.float16),
         set_forward_context(current_timestep=0, attn_metadata=None),
-        mock.patch.dict(os.environ, {"MINIMAX_H3_VAE_DECODER_FUSED_NORM": "1"}),
-        mock.patch(f"{vae_dir}.vae_vit.current_platform.is_cuda", return_value=False),
-        mock.patch(f"{vae_dir}.attention.current_platform.is_cuda", return_value=False),
-        mock.patch.object(diffusion_ops, "h3_vae_scale_add_rmsnorm") as scale_add,
-        mock.patch.object(diffusion_ops, "h3_vae_qk_rmsnorm_rope") as qk_rope,
+        mock.patch.dict(os.environ, {"MINIMAX_H3_VAE_DECODER_FUSED_NORM": "0"}),
     ):
-        decoder(latent)
+        eager = decoder(latent)
+    with (
+        torch.no_grad(),
+        torch.autocast("cuda", dtype=torch.float16),
+        set_forward_context(current_timestep=0, attn_metadata=None),
+        mock.patch.dict(os.environ, {"MINIMAX_H3_VAE_DECODER_FUSED_NORM": "1"}),
+        mock.patch(f"{vae_dir}.vae_vit.current_platform.is_cuda", return_value=is_cuda),
+        mock.patch(f"{vae_dir}.vae_vit.current_platform.is_maca", return_value=is_maca),
+        mock.patch.object(
+            diffusion_ops,
+            "h3_vae_scale_add_rmsnorm",
+            side_effect=AssertionError("NVIDIA fused residual norm selected"),
+        ) as scale_add,
+        mock.patch.object(
+            diffusion_ops,
+            "h3_vae_qk_rmsnorm_rope",
+            side_effect=AssertionError("NVIDIA fused QK norm selected"),
+        ) as qk_rope,
+    ):
+        actual = decoder(latent)
     scale_add.assert_not_called()
     qk_rope.assert_not_called()
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, eager, rtol=0, atol=0)

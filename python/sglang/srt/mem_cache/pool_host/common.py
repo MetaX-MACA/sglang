@@ -368,6 +368,12 @@ def alloc_with_pin_memory(
 
 @lru_cache(maxsize=1)
 def _resolve_device_accessible_ptr_fn():
+    if is_maca():
+        # Share the local resolver with the HiCache transfer launcher.
+        from sgl_kernel.kvcacheio import get_device_accessible_ptr
+
+        return get_device_accessible_ptr
+
     try:
         from sgl_kernel.kvcacheio import get_device_accessible_ptr
     except ImportError:
@@ -375,12 +381,6 @@ def _resolve_device_accessible_ptr_fn():
     else:
         if not hasattr(torch.ops.sgl_kernel, "get_device_accessible_ptr"):
             get_device_accessible_ptr = None
-
-    if get_device_accessible_ptr is None and is_maca():
-        # Older MACA wheels omit the address-query op. Raw CPU addresses are
-        # not valid device aliases there, so resolve them through the JIT
-        # runtime rather than assuming CUDA UVA address equality.
-        from sglang.kernels.ops.memory.host_pointer import get_device_accessible_ptr
 
     if get_device_accessible_ptr is None:
         # CUDA's UVA makes host and device addresses equal; on HIP they differ.

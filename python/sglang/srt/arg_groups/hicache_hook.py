@@ -8,9 +8,12 @@ from typing import Any
 
 from sglang.srt.arg_groups.overrides import (
     declare_resolution,
+    model_config_of,
     resolving_view,
     use_mla_backend,
 )
+
+from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +139,11 @@ def resolve_hicache_dcp_compatibility(server_args: Any):
             "--enable-hisparse with --dcp-size > 1 is not supported: the "
             "HiSparse host pool is constructed without DCP translation."
         )
-    if not use_mla_backend(server_args):
+    maca_dsv4 = (
+        get_platform().is_maca
+        and model_config_of(server_args).hf_config.model_type == "deepseek_v4"
+    )
+    if not maca_dsv4 and not use_mla_backend(server_args):
         raise NotImplementedError(
             "HiCache with --dcp-size > 1 is only supported for MLA models: "
             "the index translation lives in MLATokenToKVPoolHost, and the "

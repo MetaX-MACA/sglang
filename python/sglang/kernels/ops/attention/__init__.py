@@ -423,3 +423,21 @@ for _fn in ("fp4_index_logits_paged", "finish_paged_indexer_topk"):
         )
     )
 del _fn
+
+# DCP index selection. Metadata remains lazy; these imports do not allocate GPU buffers.
+register_kernel(
+    KernelSpec(
+        op="attention.topk_transform_candidates_v2",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsv4.topk:topk_transform_candidates_v2",
+        capabilities=frozenset({CapabilityRequirement.CUDA}),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.dcp_topk_merge",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsa.dcp_topk_merge:dcp_topk_merge",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
+    )
+)

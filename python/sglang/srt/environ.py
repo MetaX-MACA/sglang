@@ -249,6 +249,12 @@ class InvariantCheckLevel(IntEnum):
     STRICT = 2
 
 
+class TopKExactness(IntEnum):
+    FAST = 0
+    EXACT = 1
+    DETERMINISTIC = 2
+
+
 class Envs:
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
@@ -746,8 +752,24 @@ class Envs:
     MX_DEEPEP_DISPATCH_PACK_ALIGN_SIZE = EnvInt(256)
     MX_ENABLE_SBO_OVERLAP_DISPATCH = EnvBool(False)
     MX_ENABLE_DSV4_SBO_MOE_SEPARATE_STREAM = EnvBool(False)
+    # Override the MACA W4A8 masked down-GEMM grid size in SBO mode.
+    # A non-positive value preserves the runtime-selected number of SMs.
+    MX_MASKED_INT8_INT4_GEMM_NUM_BLOCKS = EnvInt(0)
     MX_ENABLE_WARMUP_OUTPUT = EnvBool(True)
     MX_DSV4_PAGED_MQA_LOGITS_BACKEND = EnvStr("maca_c")
+    # Independently disable these paths for same-build DCP A/B comparisons.
+    MX_DSV4_DCP_INDEXER = EnvBool(True)
+    MX_DSV4_DCP_PEER_MERGE = EnvBool(False)
+    MX_DSV4_DCP_FUSED_MERGE = EnvBool(True)
+    MX_DSV4_DCP_COMPACT_PAIR = EnvBool(True)
+    MX_DSV4_DCP_FUSED_LOCALIZE = EnvBool(True)
+    # Avoid post-collective copies in BF16 decode Q and query-sharded indices.
+    MX_DSV4_DCP_Q_HEAD_MAJOR = EnvBool(True)
+    MX_DSV4_DCP_DIRECT_INDEX_GATHER = EnvBool(True)
+    # Opt-in: exact top-k values, but tied-index choice/order can differ from v1.
+    MX_DSV4_DCP_TOPK_V2 = EnvBool(False)
+    # Opt-in: reuse layer-invariant C128 compaction within one decode forward.
+    MX_DSV4_DCP_REUSE_C128_COMPACTION = EnvBool(False)
     MX_OPT_DSV4_PREFILL_ATTN = EnvBool(True)
     MX_OPT_TOPK_TRANSFORM = EnvBool(True)
     MX_OPT_MHC_PRE = EnvBool(True)
@@ -1100,6 +1122,8 @@ class Envs:
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
+    # Convert MXFP8 linear and expert weights to block-FP8 [128, 128] at load.
+    SGLANG_FORCE_MXFP8_BLOCK_CONVERT = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
     # since the block-scale MoE kernel lacks SwiGLU-OAI
     SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE = EnvBool(False)
@@ -1120,6 +1144,8 @@ class Envs:
     # ===================================================================
     SGLANG_HUMMING_ONLINE_QUANT_CONFIG = EnvJSON(None)
     SGLANG_HUMMING_INPUT_QUANT_CONFIG = EnvJSON(None)
+    # Enable the C600U W4A8 indexed MoE backend.
+    SGLANG_HUMMING_MACA_EXPERIMENTAL = EnvBool(False)
     SGLANG_HUMMING_USE_F16_ACCUM = EnvBool(False)
     SGLANG_HUMMING_MOE_GEMM_TYPE = EnvStr("")
 
@@ -1183,6 +1209,8 @@ class Envs:
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page
     # layout. The scheduler continues to allocate 256-token logical pages.
     SGLANG_OPT_SM120_DIRECT_SWA_KV = EnvBool(False)
+    # Skip only the FlashKDA prefill length heuristic; correctness fallbacks remain.
+    SGLANG_FLASHKDA_DISABLE_LENGTH_FALLBACK = EnvBool(True)
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
     SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE = EnvInt(2048)
     SGLANG_FLASHINFER_AUTOTUNE_CACHE = EnvBool(True)
@@ -1387,6 +1415,8 @@ class Envs:
     # and benchmarks at parity, so this is a consolidation escape hatch, not a perf flip.
     SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK = EnvBool(False)
     SGLANG_OPT_USE_TOPK_V2 = EnvBool(False)
+    # Compile-time top-k contract: fast, exact values, or deterministic index ties.
+    SGLANG_TOPK_V2_MODE = EnvInt(TopKExactness.EXACT)
 
     # ===================================================================
     # Kernel selection and fused backends
@@ -1982,6 +2012,7 @@ class Envs:
     SGLANG_WEIGHT_CACHE_READY_TEMPLATE = EnvStr(
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
+
 
 envs = Envs()
 EnvField._allow_set_name = False

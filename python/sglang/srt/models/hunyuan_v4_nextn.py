@@ -185,6 +185,8 @@ class HYV4ForCausalLMNextN(nn.Module, DeepseekV2WeightLoaderMixin):
         super().__init__()
         self.config = config
         self.quant_config = quant_config
+        # Required by the shared MLA loader; full INT8 dequantization is disabled.
+        self.enable_dequant_bf16 = False
         self.pp_group = get_parallel().pp_group
         nextn_quant_config = _mtp_quant_config(quant_config)
         self.model = HYV4ModelNextN(

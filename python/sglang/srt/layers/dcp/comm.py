@@ -20,7 +20,7 @@ PR #25090 vs #14194):
   - cp_lse_ag_out_rs_mla: Triton (log2/exp2) correction / reduce-scatter
 """
 
-from typing import Optional
+from typing import Optional, Tuple, Union
 
 import torch
 
@@ -80,6 +80,35 @@ def cp_lse_ag_out_rs_mha(
     if return_lse:
         return out, global_lse[:, head_start:head_end].contiguous()
     return out
+
+
+def cp_lse_ag_out_rs_mha_fused(
+    out, lse, group, attn_sink, output_dtype, *, allow_peer_merge=False
+):
+    """Natural-log merge with FP32 ReduceScatter and fused sink/cast.
+
+    Keep the global sink outside partial softmax. The prepare kernel treats
+    non-finite LSE as empty (MACA FlashMLA uses +inf for empty shards).
+    """
+    from sglang.srt.environ import envs
+
+    if allow_peer_merge and envs.MX_DSV4_DCP_PEER_MERGE.get():
+        from sglang.kernels.ops.attention.dcp_peer_merge_maca import try_peer_merge
+
+        result = try_peer_merge(out, lse, group, attn_sink, output_dtype)
+        if result is not None:
+            return result
+
+    from sglang.kernels.ops.attention.dcp_optimized import (
+        finish_dcp_merge,
+        prepare_dcp_merge,
+    )
+
+    gathered = _ag_lse(lse.contiguous(), group)
+    with use_symmetric_memory(group):
+        weighted, global_lse = prepare_dcp_merge(out, gathered, group.rank_in_group)
+    reduced = group.reduce_scatter_along_dim(weighted, dim=0)
+    return finish_dcp_merge(reduced, global_lse, attn_sink, output_dtype)
 
 
 def cp_lse_ag_out_rs_mla(
@@ -283,8 +312,12 @@ def all_gather_kv_cache_for_mla_extend(
     k_nope,
     k_pe,
 ):
-    # On hip, skip the all-gather when there is no cached prefix to avoid crash
-    if not _is_hip or dcp_extend_prefix_lens_sum > 0:
+    mla_pool = getattr(token_to_kv_pool, "full_kv_pool", token_to_kv_pool)
+    # All ranks must enter when any prefix exists, including empty local shards.
+    # HIP and INT8 MLA cannot issue a zero-count prefix collective.
+    if dcp_extend_prefix_lens_sum > 0 or (
+        not _is_hip and not getattr(mla_pool, "mla_kv_cache_store_int8", False)
+    ):
         cache_k_nope, cache_k_rope = token_to_kv_pool.get_mla_kv_buffer(
             attn_mqa,
             dcp_local_prefix_kv_indices,
@@ -299,17 +332,20 @@ def all_gather_kv_cache_for_mla_extend(
         )
         dcp_kv_buffer[:dcp_extend_prefix_lens_sum] = gathered_kv
 
-    # copy local kv cache into forward_batch.attn_dcp_metadata.dcp_kv_buffer
+    # Model-side KV projections may include DP/TP padding, while the DCP
+    # buffer describes only real prefix and extend tokens. Copy its valid
+    # extend extent; attention trims the padded query rows separately.
+    num_extend_tokens = dcp_kv_buffer.shape[0] - dcp_extend_prefix_lens_sum
     dcp_kv_buffer[
         dcp_extend_prefix_lens_sum:,
         ...,
         :kv_lora_rank,
-    ] = k_nope
+    ] = k_nope[:num_extend_tokens]
     dcp_kv_buffer[
         dcp_extend_prefix_lens_sum:,
         ...,
         kv_lora_rank:,
-    ] = k_pe
+    ] = k_pe[:num_extend_tokens]
 
 
 # all gather kv cache and re-org to query orders
@@ -476,18 +512,27 @@ def dcp_a2a_lse_reduce(
     is_lse_base_on_e: bool = True,
     cuda_graph_buffers: Optional[dict] = None,
     comm_backend: str = "a2a",
-) -> torch.Tensor:
+    return_lse: bool = False,
+    combined_dtype: Optional[torch.dtype] = None,
+    attention_sink: Optional[torch.Tensor] = None,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """A2A DCP reduce: all-to-all exchange of head partials, then local Triton
     combine. Output + fp32 LSE are packed into ONE all_to_all (LSE reinterpreted
     as output-dtype columns along D) -> 1 NCCL call/layer instead of 2.
     is_lse_base_on_e: True=base-e (FlashAttention), False=base-2 (FlashInfer-MLA).
+    return_lse: also return the global LSE for attention-sink correction.
+    combined_dtype: element type for the merged output, independent of transport.
     """
+    if attention_sink is not None:
+        assert cp_group.world_size > 1 and comm_backend == "a2a"
     if cp_group.world_size == 1:
-        return cp_attn_out
+        if combined_dtype is not None:
+            cp_attn_out = cp_attn_out.to(combined_dtype)
+        return (cp_attn_out, cp_attn_lse) if return_lse else cp_attn_out
 
     if comm_backend == "fi_a2a":
         return _dcp_fi_a2a_lse_reduce(
-            cp_attn_out, cp_attn_lse, cp_group, is_lse_base_on_e
+            cp_attn_out, cp_attn_lse, cp_group, is_lse_base_on_e, return_lse, combined_dtype
         )
 
     N = cp_group.world_size
@@ -529,10 +574,11 @@ def dcp_a2a_lse_reduce(
     recv_output = recv_combined[:, :B, :, :D]
     recv_lse = recv_combined.view(torch.float32)[:, :B, :, D // lpd]
 
-    combined, _ = dcp_lse_combine_triton(
-        recv_output, recv_lse, is_lse_base_on_e=is_lse_base_on_e
+    combined, global_lse = dcp_lse_combine_triton(
+        recv_output, recv_lse, is_lse_base_on_e=is_lse_base_on_e,
+        return_lse=return_lse, output_dtype=combined_dtype, attention_sink=attention_sink,
     )
-    return combined
+    return (combined, global_lse) if return_lse else combined
 
 
 def _dcp_fi_a2a_lse_reduce(
@@ -540,7 +586,9 @@ def _dcp_fi_a2a_lse_reduce(
     cp_attn_lse: torch.Tensor,
     cp_group: "GroupCoordinator",
     is_lse_base_on_e: bool = True,
-) -> torch.Tensor:
+    return_lse: bool = False,
+    combined_dtype: Optional[torch.dtype] = None,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """fi_a2a: delegate only the cross-rank exchange to FlashInfer's MNNVL kernel,
     then reuse the local Triton LSE combine. FlashInfer takes output + LSE as
     separate tensors: partial_o [B, H_per_rank, cp_size, D] (peer axis 2nd-to-last),
@@ -586,7 +634,11 @@ def _dcp_fi_a2a_lse_reduce(
     recv_output = o_out.permute(2, 0, 1, 3)
     recv_lse = stats_out[..., 0].permute(2, 0, 1)
 
-    combined, _ = dcp_lse_combine_triton(
-        recv_output, recv_lse, is_lse_base_on_e=is_lse_base_on_e
+    combined, global_lse = dcp_lse_combine_triton(
+        recv_output,
+        recv_lse,
+        is_lse_base_on_e=is_lse_base_on_e,
+        return_lse=return_lse,
+        output_dtype=combined_dtype,
     )
-    return combined
+    return (combined, global_lse) if return_lse else combined

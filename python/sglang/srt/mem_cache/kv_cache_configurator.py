@@ -106,6 +106,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_model,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
     max_speculative_num_draft_tokens,
@@ -481,6 +482,16 @@ class KVCacheConfigurator:
     @property
     def loc_space_scale(self) -> int:
         dcp_size = get_parallel().attn_dcp_size
+        if (
+            self.is_draft_worker
+            and dcp_size > 1
+            and self.is_hybrid_swa
+            and get_platform().is_maca
+            and is_deepseek_v4(self.model_config.hf_config)
+        ):
+            # The DSV4 SWA allocator is already sized in logical slots. Only
+            # the target's physical KV pools are divided among DCP ranks.
+            return 1
         return dcp_size if (self.is_draft_worker and dcp_size > 1) else 1
 
     @property
@@ -2164,12 +2175,9 @@ class KVCacheConfigurator:
 
     @property
     def mla_int8_uses_workspace(self) -> bool:
-        return not (
-            self.kv_cache_dtype == torch.int8
-            and self.model_config.hf_config.architectures[0]
-            == "KimiK3ForConditionalGeneration"
-            and attention_backends() == ("flashinfer", "flashmla")
-        )
+        # FlashInfer and Triton use pool-owned BF16 storage for dequantization.
+        # FlashMLA reads packed INT8 pages directly.
+        return attention_backends() != ("flashmla", "flashmla")
 
     def _build_mla_kv_pool(
         self, *, max_total_num_tokens: int, mla_pool_class: type
@@ -2407,6 +2415,7 @@ class KVCacheConfigurator:
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
             )
+
         token_to_kv_pool = pool_class(
             page_size=self.pool_page_size,
             size=max_total_num_tokens,
@@ -3169,13 +3178,13 @@ def calculate_mla_kv_cache_dim(
     ):
         return kv_cache_dim
 
-    # CUDA TileLang uses raw FP8 rows without per-block scales. Argument
-    # validation requires both consumers to use the same TileLang layout.
-    if (
-        get_exec().kernel.dsa_prefill_backend == "tilelang"
-        and get_exec().kernel.dsa_decode_backend == "tilelang"
-    ):
-        return kv_cache_dim
+    # # CUDA TileLang uses raw FP8 rows without per-block scales. Argument
+    # # validation requires both consumers to use the same TileLang layout.
+    # if (
+    #     get_exec().kernel.dsa_prefill_backend == "tilelang"
+    #     and get_exec().kernel.dsa_decode_backend == "tilelang"
+    # ):
+    #     return kv_cache_dim
 
     quant_block_size = DSATokenToKVPool.quant_block_size
 
