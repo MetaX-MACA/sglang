@@ -92,6 +92,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_dp_attention",
     "enable_dp_attention_local_control_broadcast",
     "enable_dp_lm_head",
+    "lm_head_tp_size",
     "enable_tp_lm_head_all_to_all",
     "enable_attn_tp_input_scattered",
     "enable_shared_experts_attn_tp",

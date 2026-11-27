@@ -14,6 +14,7 @@ from sglang.srt.configs.hybrid_arch import (
     hybrid_gdn_config,
     hybrid_kda_config,
     mambaish_config,
+    uses_glm5_next_pd_kv_only_cache,
 )
 from sglang.srt.configs.model_config import (
     ModelConfig,
@@ -102,6 +103,15 @@ from sglang.srt.utils.common import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _pd_decode_extra_mamba_slots(model_config: ModelConfig) -> Optional[int]:
+    disagg = get_disagg()
+    if uses_glm5_next_pd_kv_only_cache(
+        model_config, disagg, get_spec().speculative_algorithm
+    ):
+        return disagg.disaggregation_decode_extra_slots or 0
+    return None
 
 
 def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
@@ -2266,7 +2276,10 @@ class KVCacheConfigurator:
         return int(rest_memory * (1 << 30))  # return in bytes
 
     def _calculate_mamba_ratio(self) -> int:
-        if get_memory().disable_radix_cache:
+        if (
+            get_memory().disable_radix_cache
+            or _pd_decode_extra_mamba_slots(self.model_config) is not None
+        ):
             return 1
 
         skip_decode_lock = envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
@@ -2343,7 +2356,10 @@ class KVCacheConfigurator:
         capped_by_mamba = False
         if self.mambaish_config is not None:
             ratio = self._calculate_mamba_ratio()
-            mamba_cap = get_schedule().max_mamba_cache_size // ratio
+            mamba_cap = (
+                get_schedule().max_mamba_cache_size // ratio
+                - (_pd_decode_extra_mamba_slots(self.model_config) or 0)
+            )
             if mamba_cap < max_num_reqs:
                 capped_by_mamba = True
                 logger.warning(
@@ -2495,6 +2511,7 @@ class KVCacheConfigurator:
             assert get_spec().speculative_num_draft_tokens is not None
             assert get_schedule().max_running_requests is not None
 
+        extra_slots = _pd_decode_extra_mamba_slots(self.model_config)
         if get_schedule().max_mamba_cache_size is not None:
             # Use explicitly set max_mamba_cache_size
             get_context().override(
@@ -2508,7 +2525,8 @@ class KVCacheConfigurator:
             if has_spec_dec and not replayssm_active:
                 ratio = self._calculate_mamba_ratio()
                 capped_reqs = min(
-                    max(1, get_schedule().max_running_requests // self.attn_dp_size),
+                    max(1, get_schedule().max_running_requests // self.attn_dp_size)
+                    + (extra_slots or 0),
                     get_schedule().max_mamba_cache_size // ratio,
                 )
                 intermediate_size = (
@@ -2518,15 +2536,16 @@ class KVCacheConfigurator:
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
         elif (
-            get_memory().disable_radix_cache
+            (get_memory().disable_radix_cache or extra_slots is not None)
             and get_schedule().max_running_requests is not None
         ):
-            # Use explicitly set max_running_requests when radix cache is disabled
+            # Each running or preallocated KV-only request owns one recurrent slot.
             get_context().override(
                 "mamba_pool.from_max_running_requests",
                 max_mamba_cache_size=max(
                     1, get_schedule().max_running_requests // self.attn_dp_size
-                ),
+                )
+                + (extra_slots or 0),
             )
             # Reserve intermediate memory based on capped max_num_reqs (+1: the
             # pool's padding slot). Skipped under replayssm.
@@ -2566,7 +2585,8 @@ class KVCacheConfigurator:
                 # Intermediate memory is included in mamba_budget, subtract it
                 # so the return value only has main_state subtracted from total
                 capped_reqs = min(
-                    max(1, get_schedule().max_running_requests // self.attn_dp_size),
+                    max(1, get_schedule().max_running_requests // self.attn_dp_size)
+                    + (extra_slots or 0),
                     get_schedule().max_mamba_cache_size // ratio,
                 )
                 intermediate_size = per_req * (capped_reqs + 1) * D

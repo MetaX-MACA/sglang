@@ -34,6 +34,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     UsageInfo,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
@@ -73,7 +74,7 @@ class TestCompletionRequest(unittest.TestCase):
             CompletionRequest(model="test-model")  # missing prompt
 
 
-class TestChatCompletionRequest(unittest.TestCase):
+class TestChatCompletionRequest(CustomTestCase):
     """Test ChatCompletionRequest protocol model"""
 
     def test_full_assistant_ebnf_preserves_explicit_output_constraints(self):
@@ -240,6 +241,59 @@ class TestChatCompletionRequest(unittest.TestCase):
         self.assertEqual(request.reasoning_effort, "none")
         self.assertFalse(request.chat_template_kwargs.get("thinking"))
         self.assertFalse(request.chat_template_kwargs.get("enable_thinking"))
+
+    def test_reasoning_effort_enables_thinking(self):
+        """Explicit effort must enable thinking even when the server defaults off."""
+        for effort in ("low", "medium", "high", "max"):
+            cases = [{"reasoning_effort": effort}]
+            if effort != "max":
+                cases.extend(
+                    [
+                        {"reasoning": {"effort": effort}},
+                        {"reasoning": {"reasoning_effort": effort}},
+                    ]
+                )
+            for inputs in cases:
+                with self.subTest(inputs=inputs):
+                    request = ChatCompletionRequest(
+                        model="test-model",
+                        messages=[{"role": "user", "content": "Hello"}],
+                        **inputs,
+                    )
+                    self.assertEqual(request.reasoning_effort, effort)
+                    self.assertEqual(
+                        request.chat_template_kwargs,
+                        {"thinking": True, "enable_thinking": True},
+                    )
+
+    def test_reasoning_effort_preserves_explicit_thinking_overrides(self):
+        """Template flags override effort for models using either thinking key."""
+        for effort in ("none", "high", "max"):
+            for key in ("thinking", "enable_thinking"):
+                for enabled in (False, True):
+                    with self.subTest(effort=effort, key=key, enabled=enabled):
+                        request = ChatCompletionRequest(
+                            model="test-model",
+                            messages=[{"role": "user", "content": "Hello"}],
+                            reasoning_effort=effort,
+                            chat_template_kwargs={key: enabled, "custom": "value"},
+                        )
+                        self.assertIs(request.chat_template_kwargs[key], enabled)
+                        self.assertEqual(
+                            request.chat_template_kwargs["custom"], "value"
+                        )
+
+    def test_reasoning_effort_none_overrides_nested_enabled(self):
+        """Effort none must disable thinking even with the nested enable flag."""
+        request = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "Hello"}],
+            reasoning={"effort": "none", "enabled": True},
+        )
+        self.assertEqual(
+            request.chat_template_kwargs,
+            {"thinking": False, "enable_thinking": False},
+        )
 
     def test_chat_completion_reasoning_effort_none_from_reasoning_dict(self):
         """Test reasoning_effort='none' via nested reasoning dict"""

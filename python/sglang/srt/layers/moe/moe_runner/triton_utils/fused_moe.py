@@ -30,6 +30,10 @@ from sglang.srt.environ import envs
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.layers.activation import (
+    fused_silu_mul_int8_quant,
+    fused_silu_mul_int8_quant_enabled,
+)
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.utils import get_moe_padding_size, get_moe_runner_backend
@@ -133,6 +137,8 @@ def _validate_fused_swiglu_interleaved(
 enable_mctlass_fused_moe_python_api = is_maca() and (
     os.getenv("ENABLE_MCTLASS_FUSED_MOE_PYTHON_API", "1") == "1"
 )
+
+enable_fused_moe_int8_act_quant = fused_silu_mul_int8_quant_enabled()
 
 if enable_mctlass_fused_moe_python_api:
     from mctlassEx import FusedMoeGEMM
@@ -1024,7 +1030,28 @@ def _fused_moe_kernel_sequence(
             topk_ids,
         )
 
-    if not fuse_swiglu_interleaved:
+    use_fused_int8_act_quant = (
+        enable_fused_moe_int8_act_quant
+        and use_int8_w8a8
+        and per_channel_quant
+        and block_shape is None
+        and hidden_states.dtype == torch.bfloat16
+        and activation == "silu"
+        and is_gated
+        and swiglu_limit is not None
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and not hooks
+        and not filter_expert
+        and not down_moe_use_tma
+        and not fuse_swiglu_interleaved
+        and (
+            (N // 2 == 256 and 0 < total_tokens <= 128)
+            or (N // 2 in (1536, 2048) and 0 < total_tokens <= 1024)
+        )
+    )
+
+    if not fuse_swiglu_interleaved and not use_fused_int8_act_quant:
         intermediate_cache2 = torch.empty(
             (total_tokens, N // 2),
             device=hidden_states.device,
@@ -1035,6 +1062,10 @@ def _fused_moe_kernel_sequence(
     if fuse_swiglu_interleaved:
         # silu(gate) * up was already applied by the up-GEMM epilogue.
         pass
+    elif use_fused_int8_act_quant:
+        intermediate_cache2, a2_scale = fused_silu_mul_int8_quant(
+            intermediate_cache1.view(-1, N), swiglu_limit
+        )
     elif activation == "silu_rounded" and is_gated:
         if _is_cuda:
             silu_and_mul_with_activation_rounding(

@@ -119,12 +119,7 @@ class DeepseekV41Compressor(nn.Module):
             if fused_compress is None
             else bool(fused_compress)
         )
-        # MACA uses the combined weight layout even while the full fused
-        # compressor remains disabled. The pair kernel supports strided KV/score
-        # views, so one [2D, K] projection no longer requires contiguous halves.
-        self.use_fused_gate = compress_ratio > 1 and (
-            self.use_fused_compress or is_maca()
-        )
+        self.use_fused_gate = compress_ratio > 1 and self.use_fused_compress
         if self.use_fused_gate:
             self.wkv_gate = nn.Linear(
                 hidden_size, 2 * head_dim, bias=False, dtype=torch.bfloat16

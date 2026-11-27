@@ -2028,7 +2028,13 @@ def _mhc_pre_dispatch(
         )
         return post_mix, comb_mix, layer_input, False
 
-    post_mix, comb_mix, layer_input = mhc_pre(
+    pre = mhc_pre
+    if is_maca() and norm_weight is not None:
+        from sglang.kernels.ops.layernorm.mhc_vllm import mhc_pre_vllm
+
+        pre = mhc_pre_vllm
+
+    post_mix, comb_mix, layer_input = pre(
         residual=residual,
         fn=fn,
         hc_scale=hc_scale,

@@ -2044,7 +2044,7 @@ def _varlen_deep_gemm_silu_mul_quant(
 
     # Only explicit precision requests opt additional callers into this kernel;
     # the generic fused quantizer rounds its SiLU intermediates to BF16.
-    if swiglu_limit is not None or swizzle or silu_mul_keep_fp32:
+    if swizzle or silu_mul_keep_fp32:
         assert N % 4 == 0 and G % 4 == 0 and D // 8 >= E, (
             "DSV4 JIT activation requires N % 4 == 0, G % 4 == 0 and "
             f"D // 8 >= num_experts, got N={N} G={G} D={D} E={E}"

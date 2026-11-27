@@ -2162,10 +2162,9 @@ class MMEncoder:
                     # A view would pin the whole batch tensor until the last transfer.
                     embedding = embedding.clone()
                 req_aux_data = dict(ctx.aux_data)
-                if ctx.aux_data.get("original_image_sizes") is not None:
-                    req_aux_data["original_image_sizes"] = ctx.aux_data[
-                        "original_image_sizes"
-                    ][item_offset:item_end]
+                for field in ("original_image_sizes", "glm_video_metadata"):
+                    if req_aux_data.get(field) is not None:
+                        req_aux_data[field] = req_aux_data[field][item_offset:item_end]
                 mm_data = EmbeddingData(
                     req["req_id"],
                     req["num_parts"],

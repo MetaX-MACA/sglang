@@ -94,7 +94,6 @@ class BaseReasoningFormatDetector:
         self.reasoning_default = reasoning_default
 
         self._buffer = ""
-        self._streamed_reasoning_tail = ""
         self.stripped_think_start = False
         self.think_start_self_label = ""
 
@@ -113,6 +112,13 @@ class BaseReasoningFormatDetector:
             self._in_reasoning = True
         if self.think_end_token in self.previous_content:
             self._in_reasoning = False
+
+        # Track the tail of the reasoning text as it streams, so `tool_start_token`
+        # detection can skip matches that do not appear at a line start.
+        self._previous_reasoning_tail = self._strip_leading_think_start(
+            self.previous_content
+        )[-1:]
+        self._streamed_reasoning_tail = self._previous_reasoning_tail
 
     def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
         return tokenizer.encode(self.think_end_token, add_special_tokens=False)
@@ -141,6 +147,17 @@ class BaseReasoningFormatDetector:
             idx = text.find(self.tool_start_token, idx + 1)
         return -1
 
+    def _strip_leading_think_start(self, text: str) -> str:
+        """Strip a leading `think_start_token` (and optional reasoning prefix)."""
+        if text.startswith(self.think_start_token):
+            text = text[len(self.think_start_token) :]
+        if (
+            self.think_start_self_label
+            and text.startswith(self.think_start_self_label)
+        ):
+            text = text[len(self.think_start_self_label) :]
+        return text
+
     def detect_and_parse(self, text: str) -> StreamingParseResult:
         """
         One-time parsing: Detects and parses reasoning sections in the provided text.
@@ -162,29 +179,32 @@ class BaseReasoningFormatDetector:
         while processed_text.startswith(think_start_text):
             processed_text = processed_text[len(think_start_text) :]
 
-        if (
-            self.think_end_token not in processed_text
-            and self.think_end_token not in self.previous_content
-        ):
-            # Check for tool_start_token interruption
-            tool_idx = self._find_tool_start(processed_text) if in_reasoning else -1
-            if tool_idx != -1:
+        end_idx = processed_text.find(self.think_end_token)
+        if self.think_end_token not in self.previous_content:
+            # Check for tool_start_token interruption. A marker before the think end
+            # still ends the block: streaming and the grammar cannot see that end yet.
+            tool_idx = (
+                self._find_tool_start(text=processed_text)
+                if in_reasoning and self.tool_start_token is not None
+                else -1
+            )
+            if tool_idx != -1 and (end_idx == -1 or tool_idx < end_idx):
                 reasoning_text = processed_text[:tool_idx]
                 # Preserve tool_start_token in normal text
                 normal_text = processed_text[tool_idx:]
                 return StreamingParseResult(
                     normal_text=normal_text, reasoning_text=reasoning_text
                 )
-            # Assume reasoning was truncated before end token
-            return StreamingParseResult(
-                reasoning_text=self._strip_partial_tool_start(processed_text)
-            )
+            if end_idx == -1:
+                # Assume reasoning was truncated before end token
+                return StreamingParseResult(
+                    reasoning_text=self._strip_partial_tool_start(processed_text)
+                )
 
         # Extract reasoning content
-        if self.think_end_token in processed_text:
-            splits = processed_text.split(self.think_end_token, maxsplit=1)
-            reasoning_text = splits[0]
-            normal_text = splits[1]
+        if end_idx != -1:
+            reasoning_text = processed_text[:end_idx]
+            normal_text = processed_text[end_idx + len(self.think_end_token) :]
 
             return StreamingParseResult(
                 normal_text=normal_text, reasoning_text=reasoning_text
@@ -236,9 +256,18 @@ class BaseReasoningFormatDetector:
             self._in_reasoning = True
 
         # Handle end of reasoning block
-        if self._in_reasoning and self.think_end_token in current_text:
-            end_idx = current_text.find(self.think_end_token)
+        end_idx = current_text.find(self.think_end_token) if self._in_reasoning else -1
+        tool_idx = (
+            self._find_tool_start(
+                text=current_text, preceded_by=self._streamed_reasoning_tail
+            )
+            if self._in_reasoning and self.tool_start_token is not None
+            else -1
+        )
 
+        # Handle end of reasoning block; an earlier tool_start_token ends it instead,
+        # as it does when the two arrive in separate chunks.
+        if self._in_reasoning and end_idx != -1 and (tool_idx == -1 or end_idx < tool_idx):
             reasoning_text = current_text[:end_idx]
 
             self._buffer = ""
@@ -253,15 +282,14 @@ class BaseReasoningFormatDetector:
         if self._in_reasoning:
             # Check for tool_start_token interruption. Streaming cannot see a
             # think_end_token that has not arrived yet; see the chunk_dependent test.
-            tool_idx = self._find_tool_start(
-                current_text, self._streamed_reasoning_tail
-            )
             if tool_idx != -1:
                 reasoning_text = current_text[:tool_idx]
                 # Preserve tool_start_token in normal text
                 normal_text = current_text[tool_idx:]
                 self._buffer = ""
                 self._in_reasoning = False
+                if reasoning_text:
+                    self._streamed_reasoning_tail = reasoning_text[-1:]
                 return StreamingParseResult(
                     normal_text=normal_text, reasoning_text=reasoning_text
                 )
@@ -277,10 +305,10 @@ class BaseReasoningFormatDetector:
                     self._ends_with_partial_token(current_text, token)
                     for token in holdback_tokens
                 )
-                self._buffer = current_text[len(current_text) - holdback :]
                 reasoning_text = current_text[: len(current_text) - holdback]
                 if reasoning_text:
-                    self._streamed_reasoning_tail = reasoning_text[-1]
+                    self._streamed_reasoning_tail = reasoning_text[-1:]
+                self._buffer = current_text[len(current_text) - holdback :]
                 return StreamingParseResult(reasoning_text=reasoning_text)
             else:
                 return StreamingParseResult()
@@ -291,12 +319,6 @@ class BaseReasoningFormatDetector:
             return StreamingParseResult(normal_text=current_text)
 
         return StreamingParseResult()
-
-    def _strip_leading_think_start(self, text: str) -> str:
-        think_start_text = self.think_start_token + self.think_start_self_label
-        if text.startswith(think_start_text):
-            return text[len(think_start_text) :]
-        return text
 
     @staticmethod
     def _ends_with_partial_token(buffer: str, token: str) -> int:
