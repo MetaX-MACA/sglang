@@ -243,6 +243,8 @@ def _set_mla_kv_buffer_impl(
 
     has_rope = cache_k_rope is not None and cache_k_rope.numel() > 0
     n_loc = loc.numel()
+    if n_loc == 0:
+        return
     nope_dim = cache_k_nope.shape[-1]
     paged = paged_layout(kv_buffer)
     if paged is None:

@@ -3963,13 +3963,13 @@ def calculate_mla_kv_cache_dim(
     ):
         return kv_cache_dim
 
-    # CUDA TileLang uses raw FP8 rows without per-block scales. Argument
-    # validation requires both consumers to use the same TileLang layout.
-    if (
-        get_exec().kernel.dsa_prefill_backend == "tilelang"
-        and get_exec().kernel.dsa_decode_backend == "tilelang"
-    ):
-        return kv_cache_dim
+    # # CUDA TileLang uses raw FP8 rows without per-block scales. Argument
+    # # validation requires both consumers to use the same TileLang layout.
+    # if (
+    #     get_exec().kernel.dsa_prefill_backend == "tilelang"
+    #     and get_exec().kernel.dsa_decode_backend == "tilelang"
+    # ):
+    #     return kv_cache_dim
 
     quant_block_size = DSATokenToKVPool.quant_block_size
     # Calculate packed FP8/INT8 row width for backends using per-group scales.

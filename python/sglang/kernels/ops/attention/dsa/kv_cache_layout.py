@@ -1,7 +1,11 @@
 """Packed GLM/DeepSeek DSA cache rows: quantized NoPE, FP32 scales, BF16 RoPE.
 
-INT8 supports 512 NoPE values with either 0 or 64 RoPE values. The constants
-describe the 512+64 layout; readers must derive the row width for NoPE models.
+The packed row has 512 quantized NoPE bytes followed by four FP32 scales.
+Legacy DSA models append 64 BF16 RoPE values (656 bytes in total), while
+GLM-5.3-Flash has no RoPE tail (528 bytes in total).
+
+FP8 readers also support other dimensions; these constants must not restrict
+their existing dynamic-dimension paths.
 """
 
 from enum import IntEnum
@@ -20,7 +24,24 @@ ROPE_DIM = 64
 HEAD_DIM = NOPE_DIM + ROPE_DIM
 QUANT_GROUP_SIZE = 128
 NUM_QUANT_GROUPS = NOPE_DIM // QUANT_GROUP_SIZE
-PACKED_BYTES_PER_TOKEN = NOPE_DIM + NUM_QUANT_GROUPS * 4 + ROPE_DIM * 2
+SCALE_BYTES_PER_TOKEN = NUM_QUANT_GROUPS * torch.float32.itemsize
+GLM53_FLASH_PACKED_BYTES_PER_TOKEN = NOPE_DIM + SCALE_BYTES_PER_TOKEN
+PACKED_BYTES_PER_TOKEN = (
+    GLM53_FLASH_PACKED_BYTES_PER_TOKEN + ROPE_DIM * torch.bfloat16.itemsize
+)
+
+
+def packed_kv_row_bytes(rope_dim: int) -> int:
+    if rope_dim not in (0, ROPE_DIM):
+        raise ValueError(f"Unsupported DSA RoPE dimension: {rope_dim}")
+    return GLM53_FLASH_PACKED_BYTES_PER_TOKEN + rope_dim * torch.bfloat16.itemsize
+
+
+def rope_dim_from_packed_row(row_bytes: int) -> int:
+    for rope_dim in (0, ROPE_DIM):
+        if row_bytes == packed_kv_row_bytes(rope_dim):
+            return rope_dim
+    raise ValueError(f"Unsupported DSA packed row width: {row_bytes}")
 
 
 def get_kv_cache_format(dtype: torch.dtype) -> DSAKVCacheFormat:

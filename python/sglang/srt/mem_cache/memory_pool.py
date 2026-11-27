@@ -41,6 +41,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.dsa.kv_cache_layout import (
     int8_kv_cache_row_bytes,
+    packed_kv_row_bytes,
 )
 from sglang.kernels.ops.kvcache import dsa_index_k_cache as index_buf_accessor
 from sglang.kernels.ops.kvcache.cache_move import (
@@ -4929,10 +4930,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             self.dsa_kv_cache_store_fp8 or self.dsa_kv_cache_store_int8
         )
         if self.dsa_kv_cache_store_int8:
-            row_bytes = int8_kv_cache_row_bytes(kv_lora_rank, qk_rope_head_dim)
-            if override_kv_cache_dim != row_bytes:
+            expected_kv_cache_dim = packed_kv_row_bytes(qk_rope_head_dim)
+            if override_kv_cache_dim != expected_kv_cache_dim:
                 raise ValueError(
-                    f"DSA INT8 KV cache requires {row_bytes} bytes per row, "
+                    f"DSA INT8 KV cache requires {expected_kv_cache_dim} bytes per row, "
                     f"got override_kv_cache_dim={override_kv_cache_dim}"
                 )
             self.store_dtype = torch.uint8
