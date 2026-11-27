@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """CP runners must prepare global model inputs before sharding (CCPM-10974).
 
 With ``--enable-prefill-cp`` the eager runner shards ids/positions/embeddings at

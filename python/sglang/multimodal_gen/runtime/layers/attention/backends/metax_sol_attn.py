@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """MetaX SOL attention backend for MiniMax H3 (MACA).
 
 Wraps the metax_sol orchestration package (pilot-based K8/response16/

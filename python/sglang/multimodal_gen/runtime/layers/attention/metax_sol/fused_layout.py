@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Copy strided Q/K/V and generate the B tail.
 
 Ulysses splits [T,H,384] into Q/K/V views with head stride 384,

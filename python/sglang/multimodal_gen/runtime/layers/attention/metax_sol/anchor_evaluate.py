@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Compressed native proxy with optional first-order mass correction."""
 from functools import lru_cache
 from pathlib import Path

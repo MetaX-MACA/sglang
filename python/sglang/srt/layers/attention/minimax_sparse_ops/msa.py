@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # FMHA MSA drop-in for the MiniMax-M3 main sparse-attention step.
 #
 # Replaces only step 3 of MiniMax sparse prefill/decode. The lightning indexer

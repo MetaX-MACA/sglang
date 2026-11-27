@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Blockwise signed INT8 Q/K quantization; no tensor layout copies."""
 import math
 import torch,triton

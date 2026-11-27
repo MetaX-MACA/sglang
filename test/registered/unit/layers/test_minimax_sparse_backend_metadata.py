@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Dependency-free backend control-flow tests; no GPU kernel/numerical validation.
 
 Compile the real backend class from its AST to avoid importing torch or device

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Optional MiniMax-H3 Q/K Norm+RoPE producer in Ulysses send layout."""
 from __future__ import annotations
 

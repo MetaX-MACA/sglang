@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """MACA executor for serialized Comfy INT8 ConvRot linear layers.
 
 The upstream kitchen_int8 executor (KitchenInt8LinearMethod) runs the fused

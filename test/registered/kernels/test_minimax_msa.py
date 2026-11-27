@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Block32 adapter/parity checks; GPU tests call MSA directly, never fallback.
 
 Run from the repository root with PYTHONPATH=python:

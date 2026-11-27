@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Dependency-free GPU linear-verify regression tests (mock kernels only)."""
 
 import sys

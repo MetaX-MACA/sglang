@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """TileLang mHC pre epilogue with fused BF16 RMSNorm on MACA."""
 
 import math

@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Explicit model capabilities used by context-parallel runners.
 
 Backport of the model-side half of sgl-project/sglang PR #40333 (issue #39700):

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Promote the one incomplete K block; all proxy blocks then have 128 real keys."""
 import triton
 import triton.language as tl

@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Fused VDN-H3 delta-rule factors: (I + A)^-1 folded into the transition and injection.
 
 One CUDA kernel (block Gauss-Jordan inverse in registers + the two products) replaces the

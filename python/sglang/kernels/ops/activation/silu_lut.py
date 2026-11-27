@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """FP16/BF16 SiLU rounding and multiply in one lookup-based Triton pass."""
 from __future__ import annotations
 

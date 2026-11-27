@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """MACA adapter for DeepGEMM's fused Mega-mHC pre/post boundary.
 
 The MACA-C backend performs the post update, Sinkhorn mixing for the next

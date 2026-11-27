@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Build hook for the MetaX SOL extensions.
 
 Compiles the .maca sources with mxcc into the runtime package dir
