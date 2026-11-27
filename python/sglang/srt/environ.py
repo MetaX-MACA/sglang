@@ -774,6 +774,7 @@ class Envs:
     MX_OPT_TOPK_TRANSFORM = EnvBool(True)
     MX_OPT_MHC_PRE = EnvBool(True)
     MX_OPT_MHC_POST = EnvBool(True)
+    MX_ENABLE_DSV4_BCG = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
