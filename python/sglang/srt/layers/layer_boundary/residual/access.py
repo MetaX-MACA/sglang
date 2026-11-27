@@ -37,20 +37,38 @@ def buffer(
     return hidden_states
 
 
-def final_norm_pair(hidden_states, residual, norm, capture=None, **read_kwargs):
+def final_norm_pair(
+    hidden_states,
+    residual,
+    norm,
+    capture=None,
+    pre_norm=None,
+    **read_kwargs,
+):
     """The final norm and an optional capture of the same updated residual.
 
     Keep add and norm together: normalizing a separately rounded residual is
     not numerically equivalent to the fused kernel's FP32 accumulation. The
-    capture callback owns retention of the borrowed residual storage.
+    optional pre-norm transform is used only when a model requires an operation
+    between residual addition and normalization. In that case the captured
+    value is the transform input to the final norm. The capture callback owns
+    retention of the borrowed storage.
     """
     if residual is None:
+        if pre_norm is not None:
+            hidden_states = pre_norm(hidden_states)
         if capture is not None:
             capture(hidden_states)
         return norm(hidden_states)
-    hidden_states, residual = norm(hidden_states, residual, **read_kwargs)
+    if pre_norm is None:
+        hidden_states, residual = norm(hidden_states, residual, **read_kwargs)
+        captured = residual
+    else:
+        hidden_states = pre_norm(hidden_states + residual)
+        captured = hidden_states
+        hidden_states = norm(hidden_states)
     if capture is not None:
-        capture(residual)
+        capture(captured)
     return hidden_states
 
 

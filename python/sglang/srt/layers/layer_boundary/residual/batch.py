@@ -63,6 +63,7 @@ def final_norm(
     capture=None,
     *,
     finalize_norm=None,
+    pre_norm=None,
     skip_empty=False,
     **read_kwargs,
 ):
@@ -79,6 +80,8 @@ def final_norm(
             cannot be combined with capture. Without it, a handoff is completed
             unfused first. Its gamma is layernorm.gemma_weight, so the final
             norm must then be a GemmaRMSNorm.
+        pre_norm: Optional transform applied after residual addition and before
+            the final norm. It cannot be combined with a finalize adapter.
         skip_empty: Skip the ordinary norm on a zero-row completed output.
         **read_kwargs: Extra arguments forwarded to the two-input final norm.
 
@@ -95,6 +98,10 @@ def final_norm(
     from sglang.srt.layers.layer_boundary.output import DeferredFinalize
 
     if isinstance(hidden_states, DeferredFinalize):
+        if pre_norm is not None:
+            raise RuntimeError(
+                "pre_norm transform cannot be combined with a finalize adapter"
+            )
         if residual is None:
             raise RuntimeError("invalid final deferred MoE handoff")
         if capture is not None:
@@ -110,7 +117,12 @@ def final_norm(
             capture(hidden_states)
         return hidden_states
     return access.final_norm_pair(
-        hidden_states, residual, layernorm, capture, **read_kwargs
+        hidden_states,
+        residual,
+        layernorm,
+        capture,
+        pre_norm=pre_norm,
+        **read_kwargs,
     )
 
 

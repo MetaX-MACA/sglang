@@ -277,6 +277,35 @@ class CompressedTensorsConfig(QuantizationConfig):
             return CompressedTensorsFusedMoEMethod(self)
         return None
 
+    def can_fuse_shared_expert(self) -> bool:
+        """Return whether shared-expert MLPs match routed-expert quantization."""
+        self._add_fused_moe_to_target_scheme_map()
+        linear_scheme = self.target_scheme_map.get("Linear")
+        moe_scheme = self.target_scheme_map.get("FusedMoE")
+        if linear_scheme is None or moe_scheme is None:
+            return linear_scheme is moe_scheme
+
+        def scheme_signature(scheme: Dict[str, Any]) -> Tuple[Any, Any, Any]:
+            def quant_signature(quant_args) -> Optional[Tuple[Any, ...]]:
+                if quant_args is None:
+                    return None
+                return (
+                    quant_args.type,
+                    quant_args.num_bits,
+                    str(quant_args.strategy),
+                    quant_args.dynamic,
+                    quant_args.symmetric,
+                    quant_args.group_size,
+                )
+
+            return (
+                scheme.get("format"),
+                quant_signature(scheme.get("weights")),
+                quant_signature(scheme.get("input_activations")),
+            )
+
+        return scheme_signature(linear_scheme) == scheme_signature(moe_scheme)
+
     def _add_fused_moe_to_target_scheme_map(self):
         """
         Helper function to update target_scheme_map
