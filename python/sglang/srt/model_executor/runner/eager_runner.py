@@ -518,10 +518,11 @@ class EagerRunner(BaseRunner):
                 else hidden_states
             )
 
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
         if forward_batch.skip_late_layers_for_intermediate_chunk:
             # The intermediate chunk cannot emit a token and its partial aux
             # hidden states are placeholders. Avoid both CP gathers and LM head.
-            from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 
             output = LogitsProcessorOutput(next_token_logits=None)
             postprocess = getattr(model, "postprocess_cp_logits_output", None)
