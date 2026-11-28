@@ -854,6 +854,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         device: Union[str, torch.device],
         *,
         is_draft_worker: bool = False,
+        skip_gpu_tensors: bool = False,
     ) -> None:
         """Populate per-rank token counts for DP-attention MLP synchronization."""
         self.dp_spec_prefill_coordination_applied = (
@@ -895,18 +896,31 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens
-        pin_memory = is_pin_memory_available(device)
-        self.global_num_tokens_gpu = torch.tensor(
-            global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
-        ).to(device, non_blocking=True)
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
-        self.global_num_tokens_for_logprob_gpu = torch.tensor(
-            global_num_tokens_for_logprob,
-            dtype=torch.int64,
-            pin_memory=pin_memory,
-        ).to(device, non_blocking=True)
         self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
         self.can_run_dp_draft_cuda_graph = batch.can_run_dp_draft_cuda_graph
+        if not skip_gpu_tensors:
+            self._materialize_mlp_sync_gpu_tensors(device)
+
+    def _materialize_mlp_sync_gpu_tensors(
+        self, device: Union[str, torch.device]
+    ) -> None:
+        if self.global_num_tokens_cpu is None:
+            return
+        pin_memory = is_pin_memory_available(device)
+        gnt_gpu = torch.tensor(
+            self.global_num_tokens_cpu, dtype=torch.int64, pin_memory=pin_memory
+        ).to(device, non_blocking=True)
+        self.global_num_tokens_gpu = gnt_gpu
+        self.global_num_tokens_for_logprob_gpu = (
+            gnt_gpu
+            if self.global_num_tokens_for_logprob_cpu == self.global_num_tokens_cpu
+            else torch.tensor(
+                self.global_num_tokens_for_logprob_cpu,
+                dtype=torch.int64,
+                pin_memory=pin_memory,
+            ).to(device, non_blocking=True)
+        )
 
     @classmethod
     def init_new(
@@ -962,7 +976,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # lengths, so this init_new-time backfill onto the ScheduleBatch is
         # tolerated for now despite the init_new-must-not-mutate-SB rule.
         if batch.seq_lens_sum is None and seq_lens_cpu is not None:
-            batch.seq_lens_sum = int(seq_lens_cpu.sum())
+            batch.seq_lens_sum = sum(seq_lens_cpu.tolist())
 
         ret = cls(
             # Required core inputs
@@ -1070,17 +1084,32 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             )
 
         num_tokens = len(batch.input_ids) if batch.input_ids is not None else 0
-        if enable_num_token_non_padded():
-            ret.global_num_token_non_padded = torch.tensor(
-                num_tokens,
-                dtype=torch.int32,
-                pin_memory=is_pin_memory_available(device),
-            ).to(device, non_blocking=True)
         ret.global_num_token_non_padded_cpu = num_tokens
 
         ret.init_mlp_sync_metadata(
-            batch, device, is_draft_worker=model_runner.is_draft_worker
+            batch,
+            device,
+            is_draft_worker=model_runner.is_draft_worker,
+            skip_gpu_tensors=True,
         )
+
+        graph_runner = getattr(model_runner, "decode_cuda_graph_runner", None)
+        will_run_decode_graph = bool(
+            not _is_npu
+            and str(device) != "cpu"
+            and ret.forward_mode.is_cuda_graph()
+            and graph_runner is not None
+            and not getattr(graph_runner, "enable_two_batch_overlap", False)
+            and graph_runner.can_run_graph(ret)
+        )
+        if not will_run_decode_graph:
+            if enable_num_token_non_padded():
+                ret.global_num_token_non_padded = torch.tensor(
+                    num_tokens,
+                    dtype=torch.int32,
+                    pin_memory=is_pin_memory_available(device),
+                ).to(device, non_blocking=True)
+            ret._materialize_mlp_sync_gpu_tensors(device)
 
         # Identify compressed-attention families before the idle-rank fast return.
         from sglang.srt.configs.model_config import (

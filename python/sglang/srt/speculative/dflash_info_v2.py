@@ -16,6 +16,53 @@ from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.utils.common import is_pin_memory_available
 
 _OVERLAP_PLAN_STREAMS: dict[str, torch.cuda.Stream] = {}
+# Module-level 4-slot ring cache per device so fresh DFlashDraftInputV2
+# instances created each decode step reuse CPU/pinned/GPU length scratch buffers
+# safely under both non-overlap and overlap scheduling.
+_PREPARE_LENGTH_BUFFER_RINGS: dict[str, list[list[Optional[torch.Tensor]]]] = {}
+_PREPARE_LENGTH_RING_IDX: dict[str, int] = {}
+
+
+def _acquire_prepare_length_buffers(
+    bs: int, device: torch.device | str, need_gpu: bool
+) -> tuple[
+    torch.Tensor,
+    Optional[torch.Tensor],
+    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+]:
+    device_str = str(device)
+    ring = _PREPARE_LENGTH_BUFFER_RINGS.get(device_str)
+    if ring is None:
+        ring = [[None, None, None, None, None] for _ in range(4)]
+        _PREPARE_LENGTH_BUFFER_RINGS[device_str] = ring
+        _PREPARE_LENGTH_RING_IDX[device_str] = 0
+    idx = _PREPARE_LENGTH_RING_IDX[device_str]
+    _PREPARE_LENGTH_RING_IDX[device_str] = (idx + 1) & 3
+    slot = ring[idx]
+
+    def grown_capacity(buf: Optional[torch.Tensor]) -> int:
+        current = 0 if buf is None else int(buf.numel())
+        return max(bs, 32, current * 2 if current > 0 else 0)
+
+    if slot[0] is None or slot[0].numel() < bs:
+        capacity = grown_capacity(slot[0])
+        pin_memory = is_pin_memory_available(device)
+        slot[0] = torch.empty((capacity,), dtype=torch.int64, device="cpu")
+        slot[1] = torch.empty(
+            (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
+        )
+        slot[2] = torch.empty(
+            (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
+        )
+
+    if need_gpu and (slot[3] is None or slot[3].numel() < bs):
+        capacity = grown_capacity(slot[3])
+        slot[3] = torch.empty((capacity,), dtype=torch.int32, device=device)
+        slot[4] = torch.empty((capacity,), dtype=torch.int32, device=device)
+
+    return slot[0], slot[1], slot[2], slot[3], slot[4]
 
 
 def _get_overlap_plan_stream(
@@ -135,16 +182,6 @@ class DFlashDraftInputV2(SpecInput):
 
         batch.maybe_evict_swa()
 
-        self._ensure_prepare_length_buffers(bs, batch.device)
-        assert self._prepare_batch_seq_lens_cpu_buf is not None
-        assert self._prepare_cur_kv_lens_cpu_buf is not None
-        assert self._prepare_nxt_kv_lens_cpu_buf is not None
-        assert self._prepare_cur_kv_lens_gpu_buf is not None
-        assert self._prepare_nxt_kv_lens_gpu_buf is not None
-        batch_seq_lens_cpu_t = self._prepare_batch_seq_lens_cpu_buf[:bs]
-        cur_kv_lens_cpu_t = self._prepare_cur_kv_lens_cpu_buf[:bs]
-        nxt_kv_lens_cpu_t = self._prepare_nxt_kv_lens_cpu_buf[:bs]
-
         # For DFLASH, each decode step needs a fixed-size verify block.
         block_size = int(get_spec().speculative_num_draft_tokens)
         if block_size <= 0:
@@ -160,70 +197,116 @@ class DFlashDraftInputV2(SpecInput):
             page_size=page_size,
         )
 
+        (
+            batch_seq_buf,
+            cur_cpu_buf,
+            nxt_cpu_buf,
+            cur_gpu_buf,
+            nxt_gpu_buf,
+        ) = _acquire_prepare_length_buffers(
+            bs, batch.device, need_gpu=num_needed_tokens > 0
+        )
+        batch_seq_lens_cpu_t = batch_seq_buf[:bs]
+        cur_kv_lens_cpu_t = cur_cpu_buf[:bs]
+        nxt_kv_lens_cpu_t = nxt_cpu_buf[:bs]
+
         max_top_k = 1
         uniform_top_k_value = None
         uniform_top_k = True
         nxt_kv_lens_sum = 0
         committed_seq_lens_sum = 0
-        for i, (req, cur, nxt) in enumerate(zip(batch.reqs, cur_kv_lens, nxt_kv_lens)):
-            committed_len = int(req.kv.kv_committed_len)
-            committed_seq_lens_sum += committed_len
-            top_k = int(req.sampling_params.top_k)
+        batch_seq_lens_np = batch_seq_lens_cpu_t.numpy()
+        nxt_kv_lens_np = nxt_kv_lens_cpu_t.numpy()
+        if num_needed_tokens == 0:
+            for i, (req, nxt) in enumerate(zip(batch.reqs, nxt_kv_lens)):
+                committed_len = int(req.kv.kv_committed_len)
+                committed_seq_lens_sum += committed_len
+                top_k = int(req.sampling_params.top_k)
 
-            batch_seq_lens_cpu_t[i] = committed_len
-            cur_kv_lens_cpu_t[i] = cur
-            nxt_kv_lens_cpu_t[i] = nxt
+                batch_seq_lens_np[i] = committed_len
+                nxt_kv_lens_np[i] = nxt
 
-            nxt_kv_lens_sum += nxt
-            if top_k > max_top_k:
-                max_top_k = top_k
-            if i == 0:
-                uniform_top_k_value = top_k
-            elif uniform_top_k and top_k != uniform_top_k_value:
-                uniform_top_k = False
+                nxt_kv_lens_sum += nxt
+                if top_k > max_top_k:
+                    max_top_k = top_k
+                if i == 0:
+                    uniform_top_k_value = top_k
+                elif uniform_top_k and top_k != uniform_top_k_value:
+                    uniform_top_k = False
 
-        self.max_top_k = max(max_top_k, 1)
-        self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
+                if nxt > req.kv.kv_allocated_len:
+                    req.kv.kv_allocated_len = nxt
+                req.decode_batch_idx += 1
 
-        caller_stream = None
-        if plan_stream is not None:
-            caller_stream = torch.get_device_module(batch.device).current_stream()
+            self.max_top_k = max(max_top_k, 1)
+            self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
+            if coordinator is not None:
+                # Host storage must cover the allocation watermark, which is ahead
+                # of the committed CPU lengths under overlap scheduling.
+                coordinator.reserve_spec_host_slots(batch)
+        else:
+            cur_kv_lens_np = cur_kv_lens_cpu_t.numpy()
+            for i, (req, cur, nxt) in enumerate(
+                zip(batch.reqs, cur_kv_lens, nxt_kv_lens)
+            ):
+                committed_len = int(req.kv.kv_committed_len)
+                committed_seq_lens_sum += committed_len
+                top_k = int(req.sampling_params.top_k)
 
-        with plan_stream_ctx:
-            if plan_stream is not None and caller_stream is not None:
-                # `batch.seq_lens`, `batch.req_pool_indices`, and related tensors may
-                # have just been rebuilt on the scheduler stream by filter/merge ops.
-                # The plan stream must wait for those writes before reading them.
-                plan_stream.wait_stream(caller_stream)
+                batch_seq_lens_np[i] = committed_len
+                cur_kv_lens_np[i] = cur
+                nxt_kv_lens_np[i] = nxt
 
-            cur_kv_lens = self._prepare_cur_kv_lens_gpu_buf[:bs]
-            nxt_kv_lens = self._prepare_nxt_kv_lens_gpu_buf[:bs]
-            cur_kv_lens.copy_(cur_kv_lens_cpu_t, non_blocking=True)
-            nxt_kv_lens.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
+                nxt_kv_lens_sum += nxt
+                if top_k > max_top_k:
+                    max_top_k = top_k
+                if i == 0:
+                    uniform_top_k_value = top_k
+                elif uniform_top_k and top_k != uniform_top_k_value:
+                    uniform_top_k = False
 
-            alloc_for_spec_decode(
-                batch.tree_cache,
-                batch.req_to_token_pool,
-                reqs=batch.reqs,
-                req_pool_indices=batch.req_pool_indices,
-                cur_kv_lens=cur_kv_lens,
-                cur_kv_lens_cpu=cur_kv_lens_cpu_t,
-                nxt_kv_lens=nxt_kv_lens,
-                nxt_kv_lens_cpu=nxt_kv_lens_cpu_t,
-                num_needed_tokens=num_needed_tokens,
-                batch=batch,
-            )
-        if caller_stream is not None:
-            # Enqueue the dependency on the caller's stream, not inside the
-            # plan-stream context, so forward work cannot observe partially
-            # prepared req_to_token / KV allocation state.
-            caller_stream.wait_stream(plan_stream)
-        if coordinator is not None:
-            # Host storage must cover the allocation watermark, which is ahead
-            # of the committed CPU lengths under overlap scheduling.
-            coordinator.reserve_spec_host_slots(batch)
-        for req in batch.reqs:
-            req.decode_batch_idx += 1
+            self.max_top_k = max(max_top_k, 1)
+            self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
+
+            caller_stream = None
+            if plan_stream is not None:
+                caller_stream = torch.get_device_module(batch.device).current_stream()
+
+            with plan_stream_ctx:
+                if plan_stream is not None and caller_stream is not None:
+                    # `batch.seq_lens`, `batch.req_pool_indices`, and related tensors may
+                    # have just been rebuilt on the scheduler stream by filter/merge ops.
+                    # The plan stream must wait for those writes before reading them.
+                    plan_stream.wait_stream(caller_stream)
+
+                cur_kv_lens_gpu = cur_gpu_buf[:bs]
+                nxt_kv_lens_gpu = nxt_gpu_buf[:bs]
+                cur_kv_lens_gpu.copy_(cur_kv_lens_cpu_t, non_blocking=True)
+                nxt_kv_lens_gpu.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
+
+                alloc_for_spec_decode(
+                    batch.tree_cache,
+                    batch.req_to_token_pool,
+                    reqs=batch.reqs,
+                    req_pool_indices=batch.req_pool_indices,
+                    cur_kv_lens=cur_kv_lens_gpu,
+                    cur_kv_lens_cpu=cur_kv_lens_cpu_t,
+                    nxt_kv_lens=nxt_kv_lens_gpu,
+                    nxt_kv_lens_cpu=nxt_kv_lens_cpu_t,
+                    num_needed_tokens=num_needed_tokens,
+                    batch=batch,
+                )
+            if caller_stream is not None:
+                # Enqueue the dependency on the caller's stream, not inside the
+                # plan-stream context, so forward work cannot observe partially
+                # prepared req_to_token / KV allocation state.
+                caller_stream.wait_stream(plan_stream)
+            if coordinator is not None:
+                # Host storage must cover the allocation watermark, which is ahead
+                # of the committed CPU lengths under overlap scheduling.
+                coordinator.reserve_spec_host_slots(batch)
+            for req in batch.reqs:
+                req.decode_batch_idx += 1
         # Seed committed; overlap's resolve overwrites it with the published value.
         batch.seq_lens_cpu = batch_seq_lens_cpu_t
         batch.seq_lens_sum = committed_seq_lens_sum

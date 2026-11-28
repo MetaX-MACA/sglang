@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from typing import Optional
 
 import msgspec
+import numpy as np
 import torch
 
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
@@ -231,6 +232,8 @@ class DraftBlockProposer:
             if enable_num_token_non_padded()
             else None
         )
+        self._cached_num_token_non_padded_val: Optional[int] = None
+        self._draft_seq_lens_cpu_buf: Optional[torch.Tensor] = None
 
     def attach_draft_sampler(self, draft_sampler) -> None:
         self._draft_sampler = draft_sampler
@@ -367,9 +370,10 @@ class DraftBlockProposer:
 
         idle_batch.is_dsa = is_deepseek_dsa(batch.model_config.hf_config)
         idle_batch.is_ds_compressed = is_deepseek_v4(batch.model_config.hf_config)
-        idle_batch.num_token_non_padded = torch.zeros(
-            (1,), dtype=torch.int32, device=device
-        )
+        if self._num_token_non_padded is None:
+            idle_batch.num_token_non_padded = torch.zeros(
+                (1,), dtype=torch.int32, device=device
+            )
         idle_batch.num_token_non_padded_cpu = 0
         self._fill_dp_moe_sync_metadata(idle_batch, batch)
         with torch.inference_mode():
@@ -405,8 +409,8 @@ class DraftBlockProposer:
         draft_block_ids = buf[:bs]
 
         draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
-        draft_positions = positions_2d[:, :query_token_num].reshape(-1)
-        draft_cache_loc = verify_cache_loc_2d[:, :query_token_num].reshape(-1)
+        draft_positions_2d = positions_2d[:, :query_token_num]
+        draft_cache_loc_2d = verify_cache_loc_2d[:, :query_token_num]
 
         draft_owns_embed = envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get() and hasattr(
             self.draft_model, "forward_embed"
@@ -417,8 +421,25 @@ class DraftBlockProposer:
             draft_input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
 
         if batch.seq_lens_cpu is not None:
-            draft_seq_lens_cpu = batch.seq_lens_cpu + query_token_num
-            draft_seq_lens_sum = int(draft_seq_lens_cpu.sum())
+            seq_buf = self._draft_seq_lens_cpu_buf
+            if (
+                seq_buf is None
+                or seq_buf.numel() < bs
+                or seq_buf.dtype != batch.seq_lens_cpu.dtype
+            ):
+                seq_buf = torch.empty(
+                    (max(bs, 32),), dtype=batch.seq_lens_cpu.dtype, device="cpu"
+                )
+                self._draft_seq_lens_cpu_buf = seq_buf
+            draft_seq_lens_cpu = seq_buf[:bs]
+            batch_seq_np = batch.seq_lens_cpu.numpy()
+            np.add(batch_seq_np, query_token_num, out=draft_seq_lens_cpu.numpy())
+            base_sum = (
+                int(batch.seq_lens_sum)
+                if batch.seq_lens_sum is not None
+                else int(batch_seq_np.sum())
+            )
+            draft_seq_lens_sum = base_sum + bs * query_token_num
         elif draft_input.nxt_kv_lens_cpu is not None:
             draft_seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             draft_seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
@@ -432,30 +453,22 @@ class DraftBlockProposer:
             input_ids=draft_block_ids.flatten(),
             req_pool_indices=batch.req_pool_indices,
             seq_lens=prefix_lens,
-            out_cache_loc=draft_cache_loc,
+            out_cache_loc=draft_cache_loc_2d,
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=draft_seq_lens_cpu,
-            positions=draft_positions,
+            positions=draft_positions_2d,
             input_embeds=draft_input_embeds,
             spec_algorithm=SpeculativeAlgorithm.DSPARK,
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
-            global_num_token_non_padded=_make_num_token_non_padded(
-                draft_num_tokens, device
-            ),
+            global_num_token_non_padded=None,
             global_num_token_non_padded_cpu=draft_num_tokens,
         )
-        draft_forward_batch.num_token_non_padded = torch.tensor(
-            draft_block_ids.numel(), dtype=torch.int32, device=device
-        )
-        draft_forward_batch.num_token_non_padded_cpu = draft_block_ids.numel()
-        self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
-        graph_runner = self.draft_model_runner.decode_cuda_graph_runner
-        if (
-            draft_sampler is not None
-            and graph_runner is not None
-            and graph_runner.can_run_graph(draft_forward_batch)
-        ):
+        can_run_graph = self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
+        if not (can_run_graph and draft_forward_batch.needs_forward_metadata_init()):
+            draft_forward_batch.positions = draft_positions_2d.reshape(-1)
+            draft_forward_batch.out_cache_loc = draft_cache_loc_2d.reshape(-1)
+        if draft_sampler is not None and can_run_graph:
             draft_sampler.stage_sampling_params(bs=bs, sampling_info=sampling_info)
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(draft_forward_batch)
@@ -487,18 +500,38 @@ class DraftBlockProposer:
 
     def _fill_dp_moe_sync_metadata(
         self, forward_batch: ForwardBatch, batch: ScheduleBatch
-    ) -> None:
+    ) -> bool:
         # The dense DSpark draft still reuses the target batch's graph tier.
         # Set graph eligibility before the DP-MoE-only metadata early return.
         forward_batch.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
         device = self.draft_model_runner.device
         num_tokens = forward_batch.input_ids.numel()
         if self._num_token_non_padded is not None:
-            self._num_token_non_padded.fill_(num_tokens)
+            if getattr(self, "_cached_num_token_non_padded_val", None) != num_tokens:
+                self._num_token_non_padded.fill_(num_tokens)
+                self._cached_num_token_non_padded_val = num_tokens
             forward_batch.num_token_non_padded = self._num_token_non_padded
+            forward_batch.global_num_token_non_padded = self._num_token_non_padded
         forward_batch.num_token_non_padded_cpu = num_tokens
+        forward_batch.global_num_token_non_padded_cpu = num_tokens
+        graph_runner = getattr(
+            self.draft_model_runner, "decode_cuda_graph_runner", None
+        )
+        forward_mode = getattr(forward_batch, "forward_mode", None)
+        mode_can_run_graph = bool(
+            forward_mode is not None
+            and (
+                forward_mode.is_cpu_graph()
+                if str(device) == "cpu"
+                else forward_mode.is_cuda_graph()
+            )
+        )
         if not self._dp_moe_sync or batch.global_num_tokens is None:
-            return
+            return bool(
+                mode_can_run_graph
+                and graph_runner is not None
+                and graph_runner.can_run_graph(forward_batch)
+            )
         # Graph bucket selection uses the raw per-rank request counts.  Keep
         # them separate from global_num_tokens_cpu below, which is scaled into
         # draft-token units for DP/MoE synchronization.
@@ -508,18 +541,27 @@ class DraftBlockProposer:
             batch.global_num_tokens,
             batch.global_num_tokens_for_logprob,
         )
-        forward_batch.original_global_num_tokens_cpu = batch.global_num_tokens
-        num_tokens = forward_batch.input_ids.numel()
-        num_token_non_padded = _make_num_token_non_padded(num_tokens, device)
-        if num_token_non_padded is not None:
-            forward_batch.global_num_token_non_padded = num_token_non_padded
-        forward_batch.global_num_token_non_padded_cpu = num_tokens
         forward_batch.global_num_tokens_cpu = gnt
         forward_batch.global_num_tokens_for_logprob_cpu = gnt_logprob
+        can_run_graph = bool(
+            mode_can_run_graph
+            and graph_runner is not None
+            and graph_runner.can_run_graph(forward_batch)
+        )
+        if can_run_graph:
+            # Decode CUDA graph replay populates its own static global_num_tokens_*
+            # buffers from the graph bucket size and never reads the live FB tensors.
+            return True
         pin_memory = is_pin_memory_available(device)
-        forward_batch.global_num_tokens_gpu = torch.tensor(
+        gnt_gpu = torch.tensor(
             gnt, dtype=torch.int64, pin_memory=pin_memory
         ).to(device, non_blocking=True)
-        forward_batch.global_num_tokens_for_logprob_gpu = torch.tensor(
-            gnt_logprob, dtype=torch.int64, pin_memory=pin_memory
-        ).to(device, non_blocking=True)
+        forward_batch.global_num_tokens_gpu = gnt_gpu
+        forward_batch.global_num_tokens_for_logprob_gpu = (
+            gnt_gpu
+            if gnt_logprob == gnt
+            else torch.tensor(
+                gnt_logprob, dtype=torch.int64, pin_memory=pin_memory
+            ).to(device, non_blocking=True)
+        )
+        return False
