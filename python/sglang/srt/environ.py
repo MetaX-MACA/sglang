@@ -1676,7 +1676,12 @@ class Envs:
     # lookup all-reduce (the ranks must share a PID namespace); "per_rank" is one
     # anonymous mapping per rank holding only its rows, gathered with the
     # all-reduce, and the only layout that gets huge pages without shmem THP.
+    # "node_shared_per_rank" keeps the same TP row ranges and all-reduce;
+    # colocated MACA instances share each rank's sealed shard via a broker.
     SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT = EnvStr("shared")
+    SGLANG_DSV41_ENGRAM_BROKER_SOCKET = EnvStr(None)
+    # JSON array of NUMA node lists, indexed by TP rank. Unset inherits broker policy.
+    SGLANG_DSV41_ENGRAM_NUMA_NODES = EnvStr(None)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
