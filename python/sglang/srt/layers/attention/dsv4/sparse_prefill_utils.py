@@ -561,9 +561,10 @@ class SparsePrefillChunkCache:
         seq_lens_cpu = self.seq_lens_cpu
         if seq_lens_cpu is None:
             seq_lens_cpu = self.seq_lens.tolist()
-        lengths_cpu = [int(length) // compress_ratio for length in seq_lens_cpu]
-        total_compressed = sum(lengths_cpu)
-        lengths = torch.tensor(lengths_cpu, dtype=torch.int32, device=device)
+        total_compressed = sum(int(n) // compress_ratio for n in seq_lens_cpu)
+        lengths = torch.div(
+            self.seq_lens, compress_ratio, rounding_mode="floor"
+        ).to(torch.int32)
         ends = lengths.cumsum(0, dtype=torch.int32)
         compressed_base = ends - lengths
         swa_base = total_compressed + self.swa_offsets[:-1]
