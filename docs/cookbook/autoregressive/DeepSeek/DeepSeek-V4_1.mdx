@@ -90,7 +90,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 **Sparse retrieval.** KV source layers and index source layers are different lists — four of the former, eight of the latter. The four extra index layers produce no keys at all; they re-score layer 20's keys with their own query, so retrieval decisions are made twice as often as keys are stored. Each retrieving layer picks a top-512 candidate set.
 
-**Engram.** An additive n-gram hash memory at two layers. Token ids are normalized *before* hashing, so `" The"`, `"the"` and `"THE"` cannot fork into separate rows. Its two fp8 tables are the largest single block of weight in the checkpoint, and by default they load row-sharded across the TP group, which costs an all-reduce per engram layer. `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` (**opt-in**) moves them to one shared host copy instead: both all-reduces disappear, the freed HBM goes to the KV pool, and output is bitwise unchanged — at the cost of host RAM, a longer load, and needing huge-page backing to keep the gather cheap.
+**Engram.** An additive n-gram hash memory at two layers. Token ids are normalized *before* hashing, so `" The"`, `"the"` and `"THE"` cannot fork into separate rows. Its two fp8 tables are the largest single block of weight in the checkpoint, and by default they load row-sharded across the TP group, which costs an all-reduce per engram layer. `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` (**opt-in**) with the default `shared` layout moves them to one host copy per TP group: both all-reduces disappear, the freed HBM goes to the KV pool, and output is bitwise unchanged — at the cost of host RAM, a longer load, and needing huge-page backing to keep the gather cheap.
 
 **SWA bounded replay.** Because the window store is per-layer and cheap to rebuild, it need not all be recomputed. `--enable-decoder-swa-bounded-replay` (**opt-in**) runs the early layers over the whole extend and the late layers over only each request's last 128 tokens, sharing late-layer KV from source layer 20. Prefill gets materially faster. It is validated on the decode path only, refuses prompt logprobs by design, is not numerically equivalent to full prefill, and is excluded at launch with the prefill CUDA graph and with DP attention.
 
@@ -204,3 +204,46 @@ The Write policy knob controls the GPU → CPU write and defaults to `write_thro
 The card is not offered on MI350X: the ROCm recipes run `--disable-radix-cache`, and the server rejects that alongside `--enable-hierarchical-cache`.
 
 Only the L2 tier is exposed here. For the storage (L3) tier and the canonical flag set, see the [HiCache best-practices recipe](../../../docs/advanced_features/hicache_best_practices) and the [HiCache documentation](../../../docs/advanced_features/hicache).
+
+
+### 3.6 Share Engram shards across server instances on one host
+
+On Linux with the MACA backend, `node_shared_per_rank` lets instances of the
+same model share immutable Engram weights and scales in host RAM. Each TP rank
+owns its usual range of rows and performs the same gather and all-reduce as
+`per_rank`. Corresponding ranks in the two instances map the same physical
+pages. Each worker registers its mapping with its own device.
+
+Start one broker per model deployment, under the same effective UID as the
+workers. Give it a private socket directory visible at the same path in both
+instances. Set a byte budget sufficient for one copy of all the Engram shards.
+
+```bash
+export SGLANG_DSV41_ENGRAM_BROKER_SOCKET="${XDG_RUNTIME_DIR:?}/sglang-engram/store.sock"
+python -m sglang.srt.layers.engram_sharing.broker serve \
+    --socket "$SGLANG_DSV41_ENGRAM_BROKER_SOCKET" --max-bytes "$ENGRAM_BUDGET_BYTES"
+```
+
+Use the same socket setting and the following environment in both server
+commands. Both instances must agree on the checkpoint, model revision,
+quantization and TP partitioning. The broker rejects conflicting keys at the
+same layer and rank. Each worker also compares the sealed weight and scale
+bytes against the shard it loaded from the checkpoint.
+
+```bash
+export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
+export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=node_shared_per_rank
+```
+
+By default the broker first-touches pages under its inherited memory policy.
+For explicit placement, set `SGLANG_DSV41_ENGRAM_NUMA_NODES` identically in
+both instances. Supply one list per TP rank. For example, `[[0,2],[1,3]]`
+places rank 0 across nodes 0 and 2 and rank 1 across nodes 1 and 3 in a TP2
+deployment. A single node binds that shard to the node. Select node IDs using
+the topology and cpuset available to the broker.
+
+A worker may exit while its peer continues reading. After the last lease
+closes, the broker releases the shard. Stop all workers before restarting the
+broker or changing the model. Weight updates require a new load. Shared
+memory trades capacity for access locality; measure latency under your
+serving workload.
