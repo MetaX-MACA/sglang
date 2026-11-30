@@ -217,6 +217,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
+    is_maca,
     log_info_on_rank0,
     make_pp_layers,
     make_layers,
@@ -842,6 +843,8 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(True)(
 
 class MqaAttentionBase(nn.Module):
     _use_peer_output_projection = False
+    accepts_maca_int8_draft_input = False
+
     # Class-level default for subclasses that read it without running __init__.
     wo_a_fp8: bool = False
 
@@ -1124,6 +1127,21 @@ class MqaAttentionBase(nn.Module):
             sink[:num_heads] = self.attn_sink[rank * num_heads : (rank + 1) * num_heads]
             self._attn_sink_local = sink
         return self._attn_sink_local[:kernel_num_heads]
+
+    def accepts_maca_int8_input(self) -> bool:
+        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+            CompressedTensorsW8A8Int8,
+        )
+        from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8LinearMethod
+
+        projections = (self.wqkv_a,) if self.fuse_wqa_wkv else (self.wq_a, self.wkv)
+        return all(
+            isinstance(projection.quant_method, W8A8Int8LinearMethod)
+            or isinstance(
+                getattr(projection, "scheme", None), CompressedTensorsW8A8Int8
+            )
+            for projection in projections
+        )
 
     @contextmanager
     def maybe_use_decode_attn_tp(self, forward_batch: ForwardBatch):
@@ -2881,10 +2899,16 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
 
         self.fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+        fuse_attention_input_quant = self.fused_quant
+        if fuse_attention_input_quant and is_maca() and config.hc_pre_from_prev_sublayer:
+            fuse_attention_input_quant = (
+                (not is_nextn or self.self_attn.accepts_maca_int8_draft_input)
+                and self.self_attn.accepts_maca_int8_input()
+            )
         self.input_layernorm = RMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
-            fused_quant=self.fused_quant,
+            fused_quant=fuse_attention_input_quant,
         )
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size,
@@ -2924,6 +2948,12 @@ class DeepseekV4DecoderLayer(nn.Module):
             hidden=config.hidden_size,
             pre_from_prev=self.hc_pre_from_prev_sublayer,
             cp_prefill=self.dsa_enable_prefill_cp,
+            maca_fused_pre=(
+                config.model_type == "deepseek_v41"
+                and not is_nextn
+                and is_maca()
+                and envs.MX_ENABLE_FUSE_MHC_PRE.get()
+            ),
         )
         self.attn_hc: Optional[mhc.HcSubLayer] = None
         self.ffn_hc: Optional[mhc.HcSubLayer] = None
@@ -3497,6 +3527,10 @@ class DeepseekV4DecoderLayer(nn.Module):
             quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
             mhc.fork_stats_stream(stats_stream)
             x = mhc.combine(self.attn_hc, state, quantized)
+            x_quant = quantized[0] if quantized else None
+            if isinstance(x, tuple):
+                x_int8, x_scale, x = x
+                x_quant = (x_int8, x_scale)
             precomputed = state.stats
             state.release()
             del state
@@ -3509,7 +3543,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     x=x,
                     positions=positions,
                     forward_batch=forward_batch,
-                    x_quant=quantized[0] if quantized else None,
+                    x_quant=x_quant,
                     defer_all_reduce=fuse_all_reduce_mhc,
                 )
             del x

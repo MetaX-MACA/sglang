@@ -55,6 +55,7 @@ from sglang.srt.layers.attention.graph_variants import (
 from sglang.srt.layers.cp.utils import is_mla_cp_enabled
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
+    requires_engram_dp_token_counts,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
@@ -249,9 +250,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.require_mlp_tp_gather, self.require_attn_tp_gather = (
             self.decode_graph_gather_requirements(model_runner)
         )
-        # Composite predicates derive from the instance values so the dp-local
-        # draft exemption above stays consistent (require_gathered_buffer ==
-        # mlp_tp_gather or attn_tp_gather; require_mlp_sync adds dp attention).
+        # The MLP gather flag also sizes per-DP token metadata for Engram.
+        # Use the same flag for capture buffers, replay fills and bucket selection.
         self.require_gathered_buffer = (
             self.require_mlp_tp_gather or self.require_attn_tp_gather
         )
@@ -633,12 +633,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     @classmethod
     def decode_graph_gather_requirements(cls, model_runner) -> tuple[bool, bool]:
-        """(mlp_tp_gather, attn_tp_gather) needed by this runner's decode graphs.
+        """Per-DP token metadata and attention gathers needed by decode graphs.
 
         Startup sizing (logits rows, reduction workspaces) asks the runner class
         so it aligns capture buckets exactly as the runner itself will."""
+        require_dp_token_counts = require_mlp_tp_gather() or (
+            not model_runner.is_draft_worker
+            and requires_engram_dp_token_counts(model_runner.model_config)
+        )
         return (
-            require_mlp_tp_gather() and not cls._forward_is_dp_local(model_runner),
+            require_dp_token_counts and not cls._forward_is_dp_local(model_runner),
             require_attn_tp_gather(),
         )
 
@@ -712,6 +716,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
         return max(request_counts)
 
+    def _replay_batch_size(self, forward_batch: ForwardBatch) -> int:
+        if self.require_mlp_tp_gather:
+            return self._max_dp_batch_size(forward_batch)
+        return forward_batch.batch_size
+
     def can_run_graph(self, forward_batch: ForwardBatch):
         # Disable for token embedding overrides (dynamic per-request)
         if forward_batch.replace_embeds is not None:
@@ -738,10 +747,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return False
 
-        if self.require_mlp_tp_gather:
-            cuda_graph_bs = self._max_dp_batch_size(forward_batch)
-        else:
-            cuda_graph_bs = forward_batch.batch_size
+        cuda_graph_bs = self._replay_batch_size(forward_batch)
 
         graph_key = self._make_graph_key(
             cuda_graph_bs,
@@ -1478,11 +1484,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
         else:
             raw_num_token = raw_bs * self.captured_req_width
-            if self.require_mlp_tp_gather:
-                max_batch_size = self._max_dp_batch_size(forward_batch)
-                bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
-            else:
-                bs = self._pad_to_bucket(raw_bs, self.capture_bs)
+            bs = self._pad_to_bucket(
+                self._replay_batch_size(forward_batch), self.capture_bs
+            )
             padded_num_tokens = bs * self.captured_req_width
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens

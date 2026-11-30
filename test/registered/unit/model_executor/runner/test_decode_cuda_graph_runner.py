@@ -29,6 +29,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from sglang.srt.layers import dp_attention
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
@@ -67,6 +68,69 @@ def _make_runner(cls, *, is_draft_worker):
     runner = cls.__new__(cls)
     runner.model_runner = SimpleNamespace(is_draft_worker=is_draft_worker)
     return runner
+
+
+class TestEngramDecodeGraphDP(CustomTestCase):
+    @staticmethod
+    def _make_dp16_runner(*, layout="per_rank", is_draft_worker=False):
+        runner = _make_runner(DecodeCudaGraphRunner, is_draft_worker=is_draft_worker)
+        runner.model_runner.model_config = SimpleNamespace(use_engram=True)
+        runner.model_runner.spec_algorithm = SimpleNamespace(is_ngram=lambda: False)
+        runner.num_dp_ranks = 16
+        with (
+            mock.patch.object(mod, "require_mlp_tp_gather", return_value=False),
+            mock.patch.object(mod, "require_attn_tp_gather", return_value=False),
+            mock.patch.object(
+                dp_attention,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_dp_size=16),
+            ),
+            dp_attention.envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.override(True),
+            dp_attention.envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.override(layout),
+        ):
+            runner.require_mlp_tp_gather, runner.require_attn_tp_gather = (
+                runner.decode_graph_gather_requirements(runner.model_runner)
+            )
+        return runner
+
+    def test_sharded_engram_supplies_capture_token_counts(self):
+        """An Engram gather can be the only consumer of DP metadata in capture."""
+        runner = self._make_dp16_runner()
+        self.assertEqual(runner._global_num_tokens_for_graph(48), [48] * 16)
+
+    def test_shared_engram_and_draft_keep_local_graph_metadata(self):
+        for runner in (
+            self._make_dp16_runner(layout="shared"),
+            self._make_dp16_runner(is_draft_worker=True),
+        ):
+            self.assertIsNone(runner._global_num_tokens_for_graph(48))
+
+    def test_engram_replay_uses_the_same_bucket_on_active_and_idle_ranks(self):
+        """One rank with five requests forces even idle Engram ranks into bs=8."""
+        runner = self._make_dp16_runner()
+        runner.capture_bs = [1, 2, 4, 8]
+        runner.ragged_verify_mode = False
+        runner.record_nolora_graph = False
+        runner.enable_pdmux = False
+        runner.disable_padding = False
+        runner.require_mlp_sync = True
+        runner.is_encoder_decoder = False
+        runner.enable_two_batch_overlap = False
+        for local_bs in (0, 5):
+            with self.subTest(local_bs=local_bs):
+                batch = SimpleNamespace(
+                    batch_size=local_bs,
+                    original_global_num_tokens_cpu=[5] + [0] * 15,
+                    replace_embeds=None,
+                    spec_info=None,
+                    can_run_decode_cuda_graph=True,
+                )
+                runner.max_bs = 4
+                self.assertFalse(runner.can_run_graph(batch))
+                runner.max_bs = 8
+                self.assertTrue(runner.can_run_graph(batch))
+                size = runner._replay_batch_size(batch)
+                self.assertEqual(runner._pad_to_bucket(size, runner.capture_bs), 8)
 
 
 class TestInitProfileBatchMode(CustomTestCase):

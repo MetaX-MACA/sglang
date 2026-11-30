@@ -240,6 +240,16 @@ class DeepEPBuffer:
         if state.buffer is not None:
             return state.buffer
 
+        max_num_experts = envs.SGLANG_DEEPEP_MAX_NUM_EXPERTS.get()
+        if deepep_mode.enable_low_latency() and max_num_experts > 0:
+            if max_num_experts < num_experts or max_num_experts % group.size() != 0:
+                raise ValueError(
+                    "SGLANG_DEEPEP_MAX_NUM_EXPERTS must be at least the model's "
+                    "expert count and divisible by the DeepEP group size. "
+                    f"Got {max_num_experts}, {num_experts=}, group size {group.size()}."
+                )
+            num_experts = max_num_experts
+
         state.hidden_size = hidden_size
         state.num_max_dispatch_tokens_per_rank = num_max_dispatch_tokens_per_rank
         state.num_experts = num_experts

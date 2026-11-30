@@ -114,6 +114,11 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.dsv4_index_cache import get_dsv4_index_cache_type
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
@@ -3019,11 +3024,23 @@ class DeepseekV4AttnBackend(
     ) -> bool:
         return (
             forward_batch.forward_mode.is_extend_without_speculative()
-            and not is_cp_active(forward_batch)
             and not get_platform().is_sm120
             and (
                 num_qo_tokens > _LARGE_INDEXER_QUERY_THRESHOLD
                 or envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+            )
+            and (
+                not is_cp_active(forward_batch)
+                # Paged FlashMLA decode metadata runs out of shared memory on
+                # long MACA CP chunks. Keep the 0.5.21 route for eager interleave.
+                or (
+                    _is_maca
+                    and self.is_dsv41
+                    and isinstance(
+                        forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata
+                    )
+                    and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+                )
             )
         )
 
@@ -3076,11 +3093,18 @@ class DeepseekV4AttnBackend(
             extend_seq_lens = tail.extend_seq_lens
             extend_seq_lens_cpu = tail.extend_seq_lens_cpu
         assert extend_seq_lens_cpu is not None
-        num_global_queries = sum(extend_seq_lens_cpu)
-        assert num_qo_tokens >= num_global_queries, (
-            "DSV4 sparse prefill requires global query rows: "
-            f"allocated {num_qo_tokens}, but request offsets cover {num_global_queries}. "
-            "CP-local queries must use paged attention."
+        cp_active = is_cp_active(forward_batch)
+        query_lens_cpu = extend_seq_lens_cpu
+        if cp_active:
+            query_lens_cpu = interleave_rows_per_request(
+                _as_int_list(extend_seq_lens_cpu),
+                get_parallel().attn_cp_rank,
+                get_parallel().attn_cp_size,
+            )
+        num_queries = sum(query_lens_cpu)
+        assert num_qo_tokens >= num_queries, (
+            "DSV4 sparse prefill has too few query rows: "
+            f"allocated {num_qo_tokens}, but request offsets cover {num_queries}."
         )
         # Reject undersized query buffers before accessing attention metadata.
         request_layout = core_attn_metadata.request_window_layout
@@ -3092,13 +3116,9 @@ class DeepseekV4AttnBackend(
                 seq_lens_cpu_list, extend_seq_lens_cpu, strict=True
             )
         )
-        if is_cp_active(forward_batch):
+        if cp_active:
             query_lens = torch.tensor(
-                interleave_rows_per_request(
-                    _as_int_list(extend_seq_lens_cpu),
-                    get_parallel().attn_cp_rank,
-                    get_parallel().attn_cp_size,
-                ),
+                query_lens_cpu,
                 dtype=torch.int32,
                 device=extend_seq_lens.device,
             )
@@ -3107,7 +3127,7 @@ class DeepseekV4AttnBackend(
         # padding rows are never combined
         query_pos = core_attn_metadata.seq_lens_casual[:num_qo_tokens] - 1
         if request_layout is not None:
-            assert not is_cp_active(forward_batch)
+            assert not cp_active
             query_pos = request_layout.pos.to(torch.int32)
         if query_pos.shape[0] < num_qo_tokens:
             query_pos = _pad_tensor_to_size(query_pos, num_qo_tokens, value=0)
