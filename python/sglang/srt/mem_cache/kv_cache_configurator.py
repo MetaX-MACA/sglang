@@ -131,6 +131,7 @@ from sglang.srt.utils.device import (
     get_device_memory_capacity,
     is_float4_e2m1fn_x2,
     is_hip,
+    is_maca,
     is_npu,
 )
 
@@ -1434,6 +1435,7 @@ class KVCacheConfigurator:
                 is_draft_worker=True,
                 is_dspark=self.spec_algorithm.is_dspark(),
                 is_hip=_is_hip,
+                is_maca=is_maca(),
             )
             for backend in draft_backends
         }
@@ -2627,12 +2629,9 @@ class KVCacheConfigurator:
 
     @property
     def mla_int8_uses_workspace(self) -> bool:
-        # FlashMLA reads packed INT8 pages directly; FlashInfer keeps its
-        # compact dequantization path until graph-safe verify is enabled.
-        return attention_backends() not in (
-            ("flashinfer", "flashmla"),
-            ("flashmla", "flashmla"),
-        )
+        # FlashInfer and Triton use pool-owned BF16 storage for dequantization.
+        # FlashMLA reads packed INT8 pages directly.
+        return attention_backends() != ("flashmla", "flashmla")
 
     def _build_mla_kv_pool(
         self, *, max_total_num_tokens: int, mla_pool_class: type

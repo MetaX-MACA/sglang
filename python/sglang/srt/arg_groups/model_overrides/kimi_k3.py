@@ -72,16 +72,10 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
                 raise ValueError(
                     "Kimi-K3 INT8 DCP requires MACA and FlashMLA decode."
                 )
-            if cfg.speculative_algorithm is not None:
-                raise ValueError(
-                    "Kimi-K3 INT8 DCP speculative decoding is not yet supported."
-                )
+            if cfg.speculative_algorithm not in (None, "DSPARK"):
+                raise ValueError("Kimi-K3 INT8 DCP only supports DSPARK speculation.")
         elif attention_backends_of(cfg) == (None, None):
-            backend = (
-                "flashmla"
-                if get_platform().is_maca and cfg.speculative_algorithm is None
-                else "triton"
-            )
+            backend = "flashmla" if get_platform().is_maca else "triton"
             logger.info(
                 "Kimi-K3 INT8 KV cache selects the %s attention backend.", backend
             )
@@ -123,8 +117,9 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
                 )
 
             # DSPARK target-verify + draft-extend must run on the decode
-            # (cutedsl_mla) backend, whose _run_decode_kernel implements the DCP
-            # signature (causal_seqs / cp_world / cp_rank). The default
+            # backend: cutedsl_mla implements causal_seqs / cp_world / cp_rank;
+            # INT8 FlashMLA flattens static verify into causal single-Q rows.
+            # The default
             # "prefill" routes verify to trtllm_mla, whose base _run_decode_kernel
             # lacks that DCP path (TypeError: unexpected kwarg 'causal_seqs').
             overrides["speculative_attention_mode"] = "decode"

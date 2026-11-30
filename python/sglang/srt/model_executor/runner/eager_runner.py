@@ -299,8 +299,16 @@ class EagerRunner(BaseRunner):
                 model_runner.kv_cache_dtype == torch.int8
                 and model_runner.model_config.hf_config.architectures[0]
                 == "KimiK3ForConditionalGeneration"
-                and flashmla_prefill
-                and forward_batch.forward_mode.is_extend_without_speculative()
+                and (
+                    (
+                        flashmla_prefill
+                        and forward_batch.forward_mode.is_extend_without_speculative()
+                    )
+                    or (
+                        get_spec().speculative_algorithm == "DSPARK"
+                        and forward_batch.forward_mode.is_target_verify()
+                    )
+                )
             )
             if (
                 get_parallel().attn_dcp_size > 1

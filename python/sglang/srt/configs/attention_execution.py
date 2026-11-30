@@ -14,10 +14,11 @@ def attention_dcp_size(
     is_draft_worker: bool,
     is_dspark: bool,
     is_hip: bool,
+    is_maca: bool = False,
 ) -> int:
     """Execution width, shared by attention construction and KV planning."""
     if backend == "triton":
-        return 1 if is_hip and is_draft_worker and is_dspark else dcp_size
+        return 1 if (is_hip or is_maca) and is_draft_worker and is_dspark else dcp_size
 
     from sglang.srt.configs.model_config import AttentionArch, mla_attention_dcp_size
 

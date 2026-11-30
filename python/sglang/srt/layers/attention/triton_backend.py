@@ -56,6 +56,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils import (
     get_bool_env_var,
+    get_cuda_graph_max_batch_size,
     get_device_core_count,
     get_int_env_var,
     is_cuda,
@@ -252,6 +253,13 @@ class TritonAttnBackend(AttentionBackend):
         # Parse args
         self.skip_prefill = skip_prefill
         max_bs = model_runner.req_to_token_pool.size
+        if (
+            is_maca()
+            and model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_dspark()
+        ):
+            # DP attention pads the draft graph beyond the real request count.
+            max_bs = get_cuda_graph_max_batch_size(max_bs)
         self.sliding_window_size = model_runner.sliding_window_size
         self.is_gfx950_m31_draft = self.verify_reads_window_kv_only = False
         if _is_hip:
@@ -307,6 +315,7 @@ class TritonAttnBackend(AttentionBackend):
             is_draft_worker=model_runner.is_draft_worker,
             is_dspark=model_runner.spec_algorithm.is_dspark(),
             is_hip=_is_hip,
+            is_maca=is_maca(),
         )
         self.dcp_rank = get_parallel().attn_dcp_rank if self.dcp_size > 1 else 0
         if is_gfx95_supported() and model_runner.is_draft_worker:
@@ -318,7 +327,7 @@ class TritonAttnBackend(AttentionBackend):
             // get_parallel().attn_tp_size
         ) * self.dcp_size
         self.num_kv_head = model_runner.model_config.get_num_kv_heads(
-            get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+            get_parallel().attn_tp_size, self.dcp_size
         )
         mla_config = model_runner.model_config
         # MLA prefill with a cached prefix runs one dense (non-absorbed) FP8 MHA:
