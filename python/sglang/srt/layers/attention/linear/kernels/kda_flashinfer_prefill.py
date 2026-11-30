@@ -1,4 +1,4 @@
-"""FlashInfer 0.7 CuTe DSL KDA prefill with radix-cache checkpoints."""
+"""FlashInfer KDA prefill with radix-cache checkpoints on CUDA and MACA."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ import torch
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
+
+from sglang.srt.utils.common import is_maca
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
@@ -75,7 +77,11 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
     supports_safe_gate = True
 
     def __init__(self):
-        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        self._backend = "flashkda" if is_maca() else "cute-dsl"
+        if not is_maca() and torch.cuda.get_device_capability() not in (
+            (10, 0),
+            (10, 3),
+        ):
             raise ValueError("FlashInfer KDA prefill requires SM100 or SM103")
         from flashinfer.kda import recurrent_kda
 
@@ -140,7 +146,7 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
             checkpoint_every_n_tokens=(
                 state_checkpoint_every_n_tokens if needs_checkpoint else 0
             ),
-            backend="cute-dsl",
+            backend=self._backend,
         )
         if needs_checkpoint:
             kwargs["track_state"][track_ssm_h_batch_src] = checkpoints.float()

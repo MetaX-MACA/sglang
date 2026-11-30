@@ -21,7 +21,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.utils import is_cpu, is_cuda, is_npu
-from sglang.srt.utils.common import is_gfx95_supported, rank0_log
+from sglang.srt.utils.common import is_gfx95_supported, is_maca, rank0_log
 
 # KDA always uses the triton causal_conv1d_fn (no CUDA override).
 # Only causal_conv1d_update needs platform-specific overrides for decode.
@@ -165,8 +165,8 @@ class KDAKernelDispatcher:
 
             self.extend_kernel = FlashKDAKernel()
         elif prefill_backend.is_flashinfer():
-            if not is_cuda():
-                raise ValueError("KDA FlashInfer prefill backend requires CUDA")
+            if not (is_cuda() or is_maca()):
+                raise ValueError("KDA FlashInfer prefill backend requires CUDA or MACA")
             from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
                 FlashInferKDAPrefillKernel,
             )
