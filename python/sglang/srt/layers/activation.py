@@ -41,6 +41,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_maca,
     is_musa,
     is_npu,
     is_xpu,
@@ -48,6 +49,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.common import dynamic_import
 
 _is_cuda = is_cuda()
+_is_maca = is_maca()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -84,6 +86,10 @@ if _is_cuda:
 
     def _jit_act_supported(out: torch.Tensor) -> bool:
         global _jit_act_max_vec_bytes
+        # MACA uses the activation operators registered through sgl_kernel.
+        # CUDA capability and alignment alone do not guarantee an xcore binary.
+        if _is_maca:
+            return False
         if _jit_act_max_vec_bytes is None:
             major, _ = torch.cuda.get_device_capability()
             _jit_act_max_vec_bytes = 32 if major >= 10 else 16

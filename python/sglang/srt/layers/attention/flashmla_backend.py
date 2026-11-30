@@ -21,11 +21,12 @@ from sglang.kernels.ops.attention.kv_indices import (
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.layers.attention.flashinfer_mla_backend import FlashInferMLAAttnBackend
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
+from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.mem_cache.layout.paged_view import paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_parallel, get_platform, get_spec
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +141,12 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         # get dcp info
         self.dcp_world_size = get_parallel().attn_dcp_size
         self.dcp_rank = get_parallel().attn_dcp_rank
+        self.fp8_dcp = (
+            get_platform().is_maca
+            and self.dcp_world_size > 1
+            and self.data_type == torch.float8_e4m3fn
+        )
+        self.cuda_graph_dcp_seq_lens = None
 
     # Kernel entry points. Hardware subclasses override these to route to
     # their own FlashMLA build, so the interface is imported lazily.
@@ -161,6 +168,15 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         in_capture: bool = False,
     ):
         forward_mode = forward_batch.forward_mode
+        if self.fp8_dcp:
+            self._init_fp8_dcp_metadata(
+                forward_batch,
+                graph=(
+                    self.cuda_graph_dcp_seq_lens is not None
+                    and not forward_mode.is_extend_without_speculative()
+                ),
+            )
+            return
         if self.is_int8_kvcache and forward_mode.is_extend_without_speculative():
             self.init_forward_metadata(forward_batch)
             return
@@ -198,7 +214,93 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
             self._eager_kv_indices_buf = buf
         return buf[:bs, :max_seqlen_pad]
 
+    def _init_fp8_dcp_metadata(
+        self, forward_batch: ForwardBatch, *, graph: bool
+    ) -> None:
+        parallel = get_parallel()
+        mode = forward_batch.forward_mode
+        requests = forward_batch.req_pool_indices
+        lengths = forward_batch.seq_lens.to(torch.int32)
+        if mode.is_target_verify() or mode.is_draft_extend_v2():
+            # Each query sees its own global causal prefix before DCP sharding.
+            window = self.num_draft_tokens
+            if mode.is_draft_extend_v2():
+                lengths = lengths - (
+                    window if graph else forward_batch.extend_seq_lens
+                )
+            offsets = torch.arange(
+                1, window + 1, device=lengths.device, dtype=lengths.dtype
+            )
+            lengths = (lengths[:, None] + offsets).flatten()
+            requests = requests.repeat_interleave(window)
+        elif mode.is_extend_without_speculative():
+            query_lens = forward_batch.extend_seq_lens
+            num_queries = sum(forward_batch.extend_seq_lens_cpu)
+            request_rows = torch.arange(len(requests), device=lengths.device)
+            request_rows = request_rows.repeat_interleave(
+                query_lens, output_size=num_queries
+            )
+            starts = query_lens.cumsum(0) - query_lens
+            offsets = torch.arange(num_queries, device=lengths.device)
+            lengths = (
+                forward_batch.extend_prefix_lens[request_rows]
+                + offsets - starts[request_rows] + 1
+            ).to(torch.int32)
+            requests = requests[request_rows]
+
+        local_lens = get_dcp_lens(lengths, parallel.dcp_size, parallel.dcp_rank)
+        rows = local_lens.numel()
+        if rows == 0:
+            self.forward_metadata = FlashMLADecodeMetadata(seq_lens_k=local_lens)
+            return
+        if graph:
+            block_table = self.cuda_graph_kv_indices[:rows]
+            graph_lens = self.cuda_graph_dcp_seq_lens[:rows]
+            graph_lens.copy_(local_lens)
+            local_lens = graph_lens
+        else:
+            max_len = self.max_context_len + (self.num_draft_tokens or 0)
+            width = triton.cdiv(max_len, parallel.dcp_size * PAGE_SIZE)
+            block_table = self._eager_block_kv_indices(rows, width)
+
+        v2p = self.runner_ids.full_v2p_table
+        create_mla_kv_page_table_for_dcp[
+            (rows, get_num_kv_index_blocks_flashmla(block_table.shape[1], PAGE_SIZE))
+        ](
+            self.req_to_token,
+            requests,
+            local_lens,
+            block_table,
+            v2p,
+            self.req_to_token.stride(0),
+            block_table.stride(0),
+            PHYSICAL_PAGE_SIZE=PAGE_SIZE,
+            DCP_SIZE=parallel.dcp_size,
+            DCP_RANK=parallel.dcp_rank,
+            PAGES_PER_BLOCK=get_num_page_per_block_flashmla(PAGE_SIZE),
+            HAS_V2P=v2p is not None,
+        )
+        metadata, splits = self._call_get_mla_metadata(
+            local_lens,
+            self.num_q_heads * parallel.dcp_size,
+            1,
+            is_fp8_kvcache=True,
+        )
+        if graph:
+            # Refresh the scheduler buffers bound by the captured FP8 kernel.
+            graph_meta = self.cuda_graph_mla_metadata[: metadata.shape[0]]
+            graph_splits = self.cuda_graph_num_splits[: splits.numel()]
+            graph_meta.copy_(metadata)
+            graph_splits.copy_(splits)
+            metadata, splits = graph_meta, graph_splits
+        self.forward_metadata = FlashMLADecodeMetadata(
+            metadata, splits, block_table, local_lens
+        )
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        if self.fp8_dcp:
+            self._init_fp8_dcp_metadata(forward_batch, graph=False)
+            return
         int8_prefill = (
             self.is_int8_kvcache
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -369,7 +471,19 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
             if self.is_int8_kvcache and self.dcp_world_size > 1
             else max_bs
         )
-        if block_kv_indices is None:
+        if self.fp8_dcp:
+            metadata_rows = max(
+                max_num_tokens, max_bs * (self.num_draft_tokens or 1)
+            )
+            max_len = self.max_context_len + (self.num_draft_tokens or 0)
+            width = triton.cdiv(max_len, self.dcp_world_size * PAGE_SIZE)
+            self.cuda_graph_kv_indices = torch.zeros(
+                (metadata_rows, width), dtype=torch.int32, device=self.device
+            )
+            self.cuda_graph_dcp_seq_lens = torch.zeros(
+                metadata_rows, dtype=torch.int32, device=self.device
+            )
+        elif block_kv_indices is None:
             self.cuda_graph_kv_indices = torch.full(
                 (metadata_rows, (self.max_context_len + PAGE_SIZE) // PAGE_SIZE),
                 1,
@@ -388,7 +502,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
             device="cuda",
         )
         self.cuda_graph_num_splits = torch.empty(
-            max_bs + 1,
+            metadata_rows + 1,
             dtype=torch.int32,
             device="cuda",
         )
@@ -617,6 +731,63 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
             # their creation so replay recomputes them for the new lengths.
             self.forward_metadata.flashmla_metadata = type(metadata)()
 
+    def _forward_fp8_dcp(
+        self, q, k, layer, forward_batch, save_kv_cache
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if k is not None and save_kv_cache:
+            self.kv_layers.layer(layer.layer_id).store_mla(
+                layer,
+                KVWriteLoc.for_batch(forward_batch),
+                k[..., : self.kv_lora_rank],
+                k[..., self.kv_lora_rank :],
+            )
+        metadata = self.forward_metadata
+        local_lens = metadata.seq_lens_k
+        heads = layer.tp_q_head_num
+        q = q.reshape(-1, 1, heads, layer.head_dim)
+        rows = local_lens.numel()
+        padding = q.shape[0] - rows
+        if padding < 0:
+            raise ValueError("FlashMLA FP8 DCP metadata has more rows than queries.")
+        if rows == 0:
+            return (
+                q.new_zeros((padding, heads * layer.v_head_dim)),
+                q.new_full((padding, heads), -torch.inf, dtype=torch.float32),
+            )
+        q = q[:rows]
+        cache = self.kv_layers.read(layer.layer_id).key()
+        scale = (
+            layer.k_scale.reshape(1)
+            if layer.k_scale is not None
+            else q.new_ones((1,), dtype=torch.float32)
+        )
+        q_shape = q.shape
+        q, _ = scaled_fp8_quant(q.reshape(-1, q_shape[-1]), scale)
+
+        output, lse = self._call_flash_mla_with_kvcache(
+            q=q.reshape(q_shape),
+            k_cache=paged_view(cache, PAGE_SIZE),
+            block_table=metadata.block_kv_indices,
+            cache_seqlens=local_lens,
+            head_dim_v=self.kv_lora_rank,
+            tile_scheduler_metadata=metadata.flashmla_metadata,
+            num_splits=metadata.num_splits,
+            softmax_scale=layer.scaling,
+            causal=True,
+            descale_q=scale,
+            descale_k=scale,
+        )
+        # An empty shard contributes zero probability mass in the DCP merge.
+        empty = local_lens == 0
+        output = output.reshape(-1, heads * layer.v_head_dim)
+        lse = lse.reshape(-1, heads)
+        output = torch.where(empty[:, None], 0.0, output)
+        lse = torch.where(empty[:, None], -torch.inf, lse)
+        if padding:
+            output = torch.nn.functional.pad(output, (0, 0, 0, padding))
+            lse = torch.nn.functional.pad(lse, (0, 0, 0, padding), value=-torch.inf)
+        return output, lse
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -626,6 +797,10 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         forward_batch: ForwardBatch,
         save_kv_cache: bool = True,
     ):
+        if self.fp8_dcp:
+            return self._forward_fp8_dcp(
+                q, k, layer, forward_batch, save_kv_cache
+            )
 
         if k is not None:
             assert v is not None
@@ -752,6 +927,10 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         forward_batch: ForwardBatch,
         save_kv_cache: bool = True,
     ):
+        if self.fp8_dcp:
+            return self._forward_fp8_dcp(
+                q, k, layer, forward_batch, save_kv_cache
+            )
         if self.is_int8_kvcache:
             if (
                 forward_batch.forward_mode.is_target_verify()

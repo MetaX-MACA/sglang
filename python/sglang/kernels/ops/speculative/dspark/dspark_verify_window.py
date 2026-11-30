@@ -12,9 +12,7 @@ from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import swa_ring_rows
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
-from sglang.srt.utils import (
-    is_npu,
-)
+from sglang.srt.utils import is_maca, is_npu
 
 _is_npu = is_npu()
 
@@ -665,7 +663,7 @@ def build_commit_inject_layout_triton(
 class BuildOutTokens:
     @classmethod
     def execute(cls, *args, **kwargs) -> torch.Tensor:
-        if inputs_on_cuda(*args, **kwargs):
+        if inputs_on_cuda(*args, **kwargs) and not is_maca():
             return cls.triton(*args, **kwargs)
         return cls.torch(*args, **kwargs)
 

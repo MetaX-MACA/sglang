@@ -202,6 +202,12 @@ class DeepseekMLAForwardMixin:
             mode.is_decode()
             or mode.is_target_verify()
             or mode.is_draft_extend_v2()
+            or (
+                _is_maca
+                and self.kv_cache_dtype == "fp8_e4m3"
+                and self.current_attention_backend == "flashmla"
+                and mode.is_extend_without_speculative()
+            )
             # K3.1's sharded DSA prefill attends over the gathered KV instead; draft
             # extend covers ROCm's DSA draft, which shards KV like the target.
             or (self.use_dsa and mode.is_extend() and not dsa_shards_index_k())
@@ -1008,7 +1014,10 @@ class DeepseekMLAForwardMixin:
 
             flashmla_dcp_decode = (
                 self.current_attention_backend == "flashmla"
-                and self.kv_cache_dtype == "int8"
+                and (
+                    self.kv_cache_dtype == "int8"
+                    or (_is_maca and self.kv_cache_dtype == "fp8_e4m3")
+                )
                 and self.is_dcp_mla_decode_phase(forward_batch)
             )
             attn = (

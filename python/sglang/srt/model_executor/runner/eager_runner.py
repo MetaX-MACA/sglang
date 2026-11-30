@@ -317,6 +317,12 @@ class EagerRunner(BaseRunner):
                     model_runner.model, "prepare_context_parallel_metadata_for_dcp"
                 )
                 and forward_batch.extend_prefix_lens is not None
+                and not (
+                    model_runner.model_config.hf_config.architectures[0]
+                    == "KimiK3ForConditionalGeneration"
+                    and model_runner.kv_cache_dtype == torch.float8_e4m3fn
+                    and flashmla_prefill
+                )
                 # MLA target verify reads rank-local decode KV, not the gathered layout.
                 and not (
                     forward_batch.forward_mode.is_target_verify()

@@ -115,19 +115,19 @@ def prepare_decode_context_parallel_metadata(
     )
     # Each request restarts the ownership stride, including unaligned prefixes.
     # Host lengths avoid data-dependent GPU indexing during metadata planning.
-    prefix_lens_cpu = torch.as_tensor(
-        extend_prefix_lens_cpu, dtype=torch.int32, device="cpu"
-    )
-    dcp_local_prefix_kv_indices = filter_dcp_local_chunk_kv_indices(
-        dcp_prefix_kv_indices,
-        torch.zeros_like(prefix_lens_cpu),
-        prefix_lens_cpu,
-    )
+    local_prefix_ids = dcp_prefix_kv_indices
+    if extend_prefix_lens_sum:
+        prefix_lens_cpu = torch.as_tensor(
+            extend_prefix_lens_cpu, dtype=torch.int32, device="cpu"
+        )
+        local_prefix_ids = filter_dcp_local_chunk_kv_indices(
+            dcp_prefix_kv_indices,
+            torch.zeros_like(prefix_lens_cpu),
+            prefix_lens_cpu,
+        )
     # `get_mla_kv_buffer` is a read door with the caller-translates contract.
     runner_ids = get_attn_backend().runner_ids
-    dcp_local_prefix_kv_indices = runner_ids.translate_dcp_read_ids(
-        dcp_local_prefix_kv_indices
-    )
+    dcp_local_prefix_kv_indices = runner_ids.translate_dcp_read_ids(local_prefix_ids)
     dcp_kv_buffer = torch.empty(
         (
             seq_lens_sum,

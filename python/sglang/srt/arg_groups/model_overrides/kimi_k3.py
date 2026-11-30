@@ -132,15 +132,48 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
             return overrides
 
         prefill_backend, decode_backend = attention_backends_of(cfg)
+        maca = get_platform().is_maca
         if cfg.kv_cache_dtype == "int8":
             overrides.update(
                 prefill_attention_backend=prefill_backend or "flashmla",
                 decode_attention_backend="flashmla",
                 flashinfer_mla_disable_ragged=True,
             )
-        elif decode_backend == "cutedsl_mla" or (
-            decode_backend is None and not is_maca()
-        ):
+        elif maca and cfg.kv_cache_dtype == "fp8_e4m3":
+            if prefill_backend not in (None, "flashinfer", "flashmla") or (
+                decode_backend not in (None, "flashinfer", "flashmla")
+            ):
+                raise ValueError(
+                    "Kimi-K3 FP8 KV with DCP on MACA requires FlashMLA "
+                    "decode and FlashMLA or FlashInfer prefill."
+                )
+            if cfg.speculative_algorithm not in (None, "DSPARK"):
+                raise ValueError(
+                    "Kimi-K3 FP8 KV with DCP supports DSPARK speculation."
+                )
+            overrides.update(
+                prefill_attention_backend=prefill_backend or "flashmla",
+                decode_attention_backend="flashmla",
+                flashinfer_mla_disable_ragged=True,
+            )
+            if overrides["prefill_attention_backend"] == "flashmla":
+                from sglang.srt.model_executor.cuda_graph_config import (
+                    Backend,
+                    Phase,
+                    with_phase,
+                )
+
+                # The FlashMLA sharded prefill schedule has one row per live query.
+                graph_cfg = cfg.cuda_graph_config
+                if (
+                    graph_cfg is not None
+                    and graph_cfg.prefill.backend != Backend.DISABLED
+                ):
+                    logger.info("Kimi-K3 FP8 DCP uses eager FlashMLA prefill.")
+                    overrides["cuda_graph_config"] = with_phase(
+                        graph_cfg, Phase.PREFILL, backend=Backend.DISABLED
+                    )
+        elif decode_backend == "cutedsl_mla" or (decode_backend is None and not maca):
             _require_kimi_k3_cutedsl_dcp_support()
             logger.info(
                 "Kimi-K3 DCP keeps decode attention backend 'cutedsl_mla' "
@@ -164,17 +197,13 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
                 prefill_attention_backend=prefill_ab,
                 decode_attention_backend="aiter",
             )
-        elif (
-            decode_backend == "flashinfer" or decode_backend is None
-        ) and is_maca():
+        elif maca and decode_backend in (None, "flashinfer"):
             if cfg.speculative_algorithm == "DSPARK":
-                raise ValueError(
-                    "Kimi-K3 DCP + DSPARK is not supported with the MetaX "
-                    "FlashInfer MLA backend."
-                )
+                raise ValueError("Kimi-K3 DSPARK with DCP on MACA requires FP8 or INT8 KV.")
             overrides.update(
                 prefill_attention_backend="flashinfer",
                 decode_attention_backend="flashinfer",
+                flashinfer_mla_disable_ragged=True,
             )
         else:
             raise AssertionError(
