@@ -556,6 +556,8 @@ class Envs:
     # plane; off, or no such plane, keeps the NCCL all-gather.
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
+    # Optional physical expert capacity for a DeepSeek-V4 DSpark draft.
+    SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS = EnvInt(0)
     # whether dspark share embed and lmhead with target model
     SGLANG_DSPARK_SEPARATE_EMBED_AND_LMHEAD = EnvBool(False)
     # FlashInfer does not support the current DSpark temperature path yet.
@@ -747,6 +749,7 @@ class Envs:
     # ===================================================================
     # PD disaggregation optimization (Metax)
     # ===================================================================
+    MX_ENABLE_FUSE_MHC_PRE = EnvBool(False)
     MX_ENABLE_FUSE_RMSNORM_QUANT = EnvBool(False)
     MX_ENABLE_FUSE_SILUMUL_QUANT = EnvBool(False)
     MX_DEEPEP_DISPATCH_PACK_ALIGN_SIZE = EnvInt(256)
@@ -1349,6 +1352,8 @@ class Envs:
     # read by several call sites; do not use in new code.
     SGLANG_DEEPEP_BF16_DISPATCH = EnvBool(False)
     SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
+    # Size the shared low-latency buffer for the largest model using it.
+    SGLANG_DEEPEP_MAX_NUM_EXPERTS = EnvInt(0)
     # Per-rank buffer capacity, not a model token limit.
     SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     # 0 lets ElasticBuffer select its theoretical communication SM/QP counts.

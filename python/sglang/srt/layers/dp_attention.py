@@ -54,6 +54,18 @@ def deployment_attn_dp_size() -> int:
     return parallel.num_dp_ranks if parallel.attn_dp_enabled else 1
 
 
+def requires_engram_dp_token_counts(model_config: ModelConfig) -> bool:
+    """Whether row-sharded Engram needs per-rank token counts for its DP gather."""
+    return (
+        getattr(model_config, "use_engram", False)
+        and get_parallel().attn_dp_size > 1
+        and not (
+            envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get()
+            and envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get() == "shared"
+        )
+    )
+
+
 def dp_gather_width() -> int:
     """Return the DP gather width.
 

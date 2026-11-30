@@ -62,6 +62,7 @@ class HcConfig(NamedTuple):
     hidden: int
     pre_from_prev: bool
     cp_prefill: bool
+    maca_fused_pre: bool = False
 
 
 class HcSubLayer(NamedTuple):
@@ -378,7 +379,7 @@ def combine(
     hc: HcSubLayer,
     state: HcState,
     quantized: Optional[list] = None,
-) -> torch.Tensor:
+) -> torch.Tensor | tuple:
     """The sublayer's input: ``norm(sum_k pre[k] * R[k])``, short-circuited by
     whatever the previous post left in ``state.input``."""
     shortcut = state.input
@@ -388,14 +389,75 @@ def combine(
         return shortcut.rows
     if isinstance(shortcut, HcNormed):
         return shortcut.rows
+    if hc.cfg.maca_fused_pre and quantized is None and state.stats is None:
+        fused = _maca_fused_pre(hc, state)
+        if fused is not None:
+            return fused
     return _combine(hc, state, quantized)
+
+
+def _maca_fused_pre(hc: HcSubLayer, state: HcState) -> torch.Tensor | tuple | None:
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    cfg, norm = hc.cfg, hc.norm
+    x, previous_pre = state.residual, state.pre
+    if (
+        previous_pre is None
+        or x.shape[0] == 0
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or cfg.mult != 4
+        or cfg.hidden != 5120
+        or cfg.sinkhorn_iters != 20
+        or norm.weight.dtype != torch.bfloat16
+        or norm.cast_x_before_out_mul
+        or norm.variance_size_override is not None
+        or is_batch_invariant_mode_enabled()
+    ):
+        return None
+
+    from mcoplib.mhc import PACKED_INT8_ROW_ELEMENTS, mhc_pre
+
+    quant_mode = "none"
+    if norm.fused_quant:
+        if norm.packed_quant and norm.packed_size != PACKED_INT8_ROW_ELEMENTS:
+            return None
+        quant_mode = "pack_int8" if norm.packed_quant else "int8"
+
+    next_pre = torch.empty_like(previous_pre)
+    post_mix, comb, layer_input, *extras = mhc_pre(
+        residual=x,
+        fn=hc.fn,
+        hc_scale=hc.scale,
+        hc_base=hc.base,
+        rms_eps=cfg.rms_eps,
+        hc_pre_eps=cfg.eps,
+        hc_sinkhorn_eps=cfg.eps,
+        hc_post_mult_value=2.0,
+        sinkhorn_repeat=cfg.sinkhorn_iters,
+        norm_weight=norm.weight,
+        norm_eps=norm.variance_epsilon,
+        pre_mix_in=previous_pre,
+        pre_mix_out=next_pre,
+        quant_mode=quant_mode,
+    )
+    # The current post consumes these coefficients instead of running mix_stats.
+    state.stats = (next_pre, post_mix.squeeze(-1), comb)
+    if quant_mode == "int8":
+        scale, rows = extras
+        return layer_input, scale, rows
+    if quant_mode == "pack_int8":
+        scale, rows, int8_rows = extras
+        return layer_input, rows, (int8_rows, scale)
+    return layer_input
 
 
 def _combine(
     hc: HcSubLayer,
     state: HcState,
     quantized: Optional[list],
-) -> torch.Tensor:
+) -> torch.Tensor | tuple:
     """The combine computed from the residual's rows."""
     from sglang.kernels.ops.layernorm.mhc import hc_combine
 
