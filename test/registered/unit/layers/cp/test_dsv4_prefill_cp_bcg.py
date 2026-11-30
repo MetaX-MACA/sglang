@@ -14,22 +14,30 @@ from sglang.srt.layers.cp.bcg import (
     filter_prefill_cp_bcg_capture_num_tokens,
     supports_prefill_cp_bcg,
 )
+from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-class TestDSV4PrefillCPBCG(unittest.TestCase):
+class TestDSV4PrefillCPBCG(CustomTestCase):
     def tearDown(self):
         init_cp_strategy(enable_prefill_cp=False, cp_size=1, cp_strategy="zigzag")
 
-    def test_sparse_prefill_never_uses_cp_local_queries(self):
+    def test_sparse_prefill_gate_for_dsv4(self):
         from sglang.srt.layers.attention.deepseek_v4_backend import (
             DeepseekV4AttnBackend,
         )
 
+        backend = SimpleNamespace(is_dsv41=False)
         batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
         for cp_active in (False, True):
             for forced in (False, True):
@@ -51,11 +59,44 @@ class TestDSV4PrefillCPBCG(unittest.TestCase):
                             forced
                         )
                         selected = DeepseekV4AttnBackend._use_sparse_prefill(
-                            None, batch, num_qo_tokens=num_tokens
+                            backend, batch, num_qo_tokens=num_tokens
                         )
                     self.assertEqual(
                         selected, not cp_active and (forced or num_tokens > 11673)
                     )
+
+    def test_maca_dsv41_interleave_uses_sparse_prefill_in_eager(self):
+        from sglang.srt.layers.attention import deepseek_v4_backend as attn
+
+        backend = SimpleNamespace(is_dsv41=True)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            input_ids=torch.empty(32768, dtype=torch.int32),
+            extend_seq_lens_cpu=[32768],
+            attn_cp_metadata=InterleaveContextParallelMetadata(),
+        )
+        init_cp_strategy(enable_prefill_cp=True, cp_size=8, cp_strategy="interleave")
+        config = CudaGraphConfig(prefill=PhaseConfig(backend=Backend.DISABLED))
+        with (
+            patch.object(attn, "_is_maca", True),
+            patch.object(
+                attn, "get_platform", return_value=SimpleNamespace(is_sm120=False)
+            ),
+            patch("sglang.srt.model_executor.cuda_graph_config.get_exec") as get_exec,
+            attn.envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(True),
+        ):
+            get_exec.return_value.graph.cuda_graph_config = config
+            self.assertTrue(
+                attn.DeepseekV4AttnBackend._use_sparse_prefill(
+                    backend, batch, num_qo_tokens=4096
+                )
+            )
+            config.prefill.backend = Backend.BREAKABLE
+            self.assertFalse(
+                attn.DeepseekV4AttnBackend._use_sparse_prefill(
+                    backend, batch, num_qo_tokens=4096
+                )
+            )
 
     def test_sparse_metadata_rejects_short_query_buffer_before_launch(self):
         from sglang.srt.layers.attention.deepseek_v4_backend import (
@@ -77,6 +118,46 @@ class TestDSV4PrefillCPBCG(unittest.TestCase):
                 DeepseekV4AttnBackend._build_sparse_prefill_chunk_cache(
                     backend, batch, core_attn_metadata=None, num_qo_tokens=16384
                 )
+
+    def test_sparse_metadata_uses_local_queries_and_global_kv_lengths(self):
+        from sglang.srt.layers.attention import deepseek_v4_backend as attn
+
+        # Request 2 starts off the CP8 stride, so rank 0 owns 1025 + 3071 rows.
+        lengths = [8193, 24575]
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            input_ids=torch.empty(32768, dtype=torch.int32),
+            seq_lens_cpu=torch.tensor(lengths),
+            seq_lens=torch.tensor(lengths),
+            extend_seq_lens=torch.tensor(lengths, dtype=torch.int32),
+            extend_seq_lens_cpu=lengths,
+            req_pool_indices=torch.arange(2),
+        )
+        backend = SimpleNamespace(
+            forward_metadata=SimpleNamespace(late_layer_tail=None),
+            req_to_token=object(),
+            token_to_kv_pool=Mock(),
+        )
+        core = SimpleNamespace(
+            request_window_layout=None, seq_lens_casual=torch.arange(1, 4097)
+        )
+        init_cp_strategy(enable_prefill_cp=True, cp_size=8, cp_strategy="interleave")
+        with (
+            get_parallel().override(attn_cp_rank=0, attn_cp_size=8),
+            patch.object(
+                attn.SparsePrefillChunkCache, "build", side_effect=SimpleNamespace
+            ),
+        ):
+            with self.assertRaisesRegex(AssertionError, "allocated 4095.*4096"):
+                attn.DeepseekV4AttnBackend._build_sparse_prefill_chunk_cache(
+                    backend, batch, core_attn_metadata=None, num_qo_tokens=4095
+                )
+            cache = attn.DeepseekV4AttnBackend._build_sparse_prefill_chunk_cache(
+                backend, batch, core_attn_metadata=core, num_qo_tokens=4096
+            )
+        self.assertEqual(cache.query_lens.tolist(), [1025, 3071])
+        self.assertEqual(cache.extend_seq_lens.tolist(), lengths)
+        self.assertEqual(cache.seq_lens.tolist(), lengths)
 
     def test_inactive_cp_batch_cannot_replay_cp_body(self):
         from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (

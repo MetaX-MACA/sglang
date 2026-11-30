@@ -735,7 +735,10 @@ class ModelRunner:
             self.remote_instance_weight_transporter.init_engine()
 
     def maybe_init_expert_location_metadata(self):
-        if self.is_draft_worker:
+        if self.is_draft_worker and not (
+            self.spec_algorithm.is_dspark()
+            and envs.SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS.get() > 0
+        ):
             return
         expert_rank = get_parallel().moe_ep_rank + (
             get_parallel().ep_join_rank_offset

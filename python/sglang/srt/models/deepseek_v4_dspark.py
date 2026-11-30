@@ -19,6 +19,7 @@ from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -61,6 +62,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
+    resolve_dspark_num_logical_experts,
 )
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
@@ -92,6 +94,8 @@ def apply_rotary_emb(
 
 
 class DSparkAttention(MqaAttentionBase):
+    accepts_maca_int8_draft_input = True
+
     def __init__(
         self,
         config: DeepSeekV4Config,
@@ -252,23 +256,22 @@ class DSparkAttention(MqaAttentionBase):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        # Preserve the fused norm tuple for Q/KV projections and use its
+        # normalized BF16 tensor for shape queries and buffer allocation.
+        hidden_states_bf16 = (
+            hidden_states[2] if isinstance(hidden_states, tuple) else hidden_states
+        )
+
         # Idle ranks have no draft KV rows or attention metadata, but still
         # participate in the shared MoE forward later in the draft stage.
         if forward_batch.forward_mode.is_idle():
-            return torch.zeros_like(hidden_states)
+            return torch.zeros_like(hidden_states_bf16)
 
         from sglang.srt.model_executor.forward_context import get_attn_backend
 
         pool = _resolve_dspark_pool()
         attn_backend = get_attn_backend()
         rd = self.rope_head_dim
-
-        # Fused RMSNorm can return a quantized tuple. Keep that tuple as the
-        # input to the quantized linear layers, but use its BF16 tensor for
-        # shape queries and temporary buffer allocation.
-        hidden_states_bf16 = (
-            hidden_states[2] if isinstance(hidden_states, tuple) else hidden_states
-        )
 
         enable_multi_stream = (
             self.alt_streams is not None
@@ -284,9 +287,9 @@ class DSparkAttention(MqaAttentionBase):
             and self.n_local_heads in (8, 16, 32, 64, 128)
         ):
             q_out = torch.empty(
-                (hidden_states.shape[0], self.n_local_heads, self.head_dim),
+                (hidden_states_bf16.shape[0], self.n_local_heads, self.head_dim),
                 dtype=torch.float8_e4m3fn,
-                device=hidden_states.device,
+                device=hidden_states_bf16.device,
             )
         elif self.n_local_heads < _PAD_NUM_HEADS:
             q_padded = hidden_states_bf16.new_empty(
@@ -740,6 +743,20 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     precompile_kernels_after_loading = (
         DeepseekV4ForCausalLM.precompile_kernels_after_loading
     )
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        text_config = getattr(config, "text_config", None) or config
+        draft_config = parse_dspark_draft_config(draft_hf_config=text_config)
+        num_layers = (
+            len(draft_config.target_layer_ids)
+            if draft_config.target_layer_ids is not None
+            else int(getattr(text_config, "num_nextn_predict_layers", 1) or 1)
+        )
+        return ModelConfigForExpertLocation(
+            num_layers=num_layers,
+            num_logical_experts=resolve_dspark_num_logical_experts(config),
+        )
 
     @classmethod
     def shared_experts_fusion_disable_reason(

@@ -112,6 +112,7 @@ class RequestFuncOutput:
     cached_tokens: int = 0
     cached_tokens_details: Optional[Dict[str, Any]] = None
     spec_accept_length: float = 0.0
+    spec_verify_ct: int = 0
     spec_cap_length: float = 0.0
     spec_block_accept_length: float = 0.0
     spec_cap_lens_histogram: List[int] = field(default_factory=list)
@@ -759,6 +760,9 @@ async def async_request_sglang_generate(
                                 output.spec_accept_length = _meta_info[
                                     "spec_accept_length"
                                 ]
+                                output.spec_verify_ct = (
+                                    _meta_info.get("spec_verify_ct") or 0
+                                )
 
                             # NOTE: Some completion API might have a last
                             # usage summary response without a token so we
@@ -1636,7 +1640,20 @@ async def benchmark(
     if pbar is not None:
         pbar.close()
 
-    if "sglang" in backend:
+    spec_outputs = [
+        output for output in outputs if output.success and output.spec_verify_ct > 0
+    ]
+    spec_verify_ct = sum(output.spec_verify_ct for output in spec_outputs)
+    accept_length = None
+    accept_length_source = None
+    if spec_verify_ct:
+        # Use this run's final per-request counts across all Decode workers.
+        accept_length = sum(
+            output.spec_accept_length * output.spec_verify_ct
+            for output in spec_outputs
+        ) / spec_verify_ct
+        accept_length_source = "response"
+    elif "sglang" in backend:
         server_info = requests.get(
             base_url + "/server_info", headers=get_auth_headers()
         )
@@ -1651,12 +1668,8 @@ async def benchmark(
                 accept_length = server_info_json["internal_states"][0].get(
                     "avg_spec_accept_length", None
                 )
-            else:
-                accept_length = None
-        else:
-            accept_length = None
-    else:
-        accept_length = None
+                if accept_length is not None:
+                    accept_length_source = "server_info"
 
     # Compute metrics and print results
     benchmark_duration = time.perf_counter() - benchmark_start_time
@@ -1895,6 +1908,9 @@ async def benchmark(
             "p99_itl_ms": metrics.p99_itl_ms,
             "concurrency": metrics.concurrency,
             "accept_length": accept_length,
+            "accept_length_source": accept_length_source,
+            "num_spec_requests": len(spec_outputs),
+            "spec_verify_ct": spec_verify_ct,
             "max_output_tokens_per_s": metrics.max_output_tokens_per_s,
             "max_concurrent_requests": metrics.max_concurrent_requests,
         }
