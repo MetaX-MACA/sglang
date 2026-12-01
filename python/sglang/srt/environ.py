@@ -735,6 +735,22 @@ class Envs:
     # ===================================================================
     # PD disaggregation optimization (Metax)
     # ===================================================================
+<<<<<<< HEAD   (48ad13 fix: add an environment flag for Qwen runtime patches)
+=======
+    MX_ENABLE_WARMUP_OUTPUT = EnvBool(False)
+    MX_DSV4_PAGED_MQA_LOGITS_BACKEND = EnvStr("maca_c")
+    MX_OPT_DSV4_PREFILL_ATTN = EnvBool(True)
+    MX_ENABLE_NSA_FP8_KV_STORE = EnvBool(False)
+    MX_ENABLE_NSA_FP8_KV_OPTIMIZED_QDQ = EnvBool(False)
+    MX_ENABLE_NSA_FP8_KV_UNIQUE_SLOTS = EnvBool(False)
+    # Dequantize FP8 KV rows selected by top-k before the TileLang decode/verify
+    # kernel on platforms without a native-FP8 TileLang build (e.g. MACA C550).
+    MX_ENABLE_NSA_FP8_DEQUANT_TILELANG = EnvBool(False)
+    # MACA: Triton BF16->E4M3 cast (FA3 q, MHA KV). Drop when torch casts natively.
+    SGLANG_ENABLE_MACA_E4M3_CAST_OPT = EnvBool(False)
+    # MACA: fuse KV div into the E4M3 cast; ATen div+cast fallback.
+    SGLANG_ENABLE_MACA_FUSE_KV_DIV_CAST_OPT = EnvBool(False)
+>>>>>>> CHANGE (79cf1b perf: [MC3-17873] fuse KV division and FP8 cast)
     MX_ENABLE_FUSE_RMSNORM_QUANT = EnvBool(False)
     MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL = EnvBool(False)
     MX_ENABLE_GLM5_NEXT_MEGA_MHC = EnvBool(False)

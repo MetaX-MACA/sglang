@@ -2063,6 +2063,29 @@ class MHATokenToKVPool(KVCache):
         # HND and vectorized_5d are mutually exclusive; HND takes precedence.
         self.use_hnd = envs.SGLANG_USE_HND_KVCACHE.get()
         self.use_native_move_kv_cache = envs.SGLANG_NATIVE_MOVE_KV_CACHE.get()
+<<<<<<< HEAD   (48ad13 fix: add an environment flag for Qwen runtime patches)
+=======
+        self._use_maca_e4m3_cast_opt = (
+            _is_maca
+            and dtype == torch.float8_e4m3fn
+            and envs.SGLANG_ENABLE_MACA_E4M3_CAST_OPT.get()
+        )
+        self._use_maca_fuse_kv_div_cast_opt = (
+            _is_maca
+            and dtype == torch.float8_e4m3fn
+            and envs.SGLANG_ENABLE_MACA_FUSE_KV_DIV_CAST_OPT.get()
+        )
+        if self._use_maca_fuse_kv_div_cast_opt:
+            print_info_once(
+                "[MACA] SGLANG_ENABLE_MACA_FUSE_KV_DIV_CAST_OPT=1: fusing KV "
+                "division into the E4M3 cast."
+            )
+        elif self._use_maca_e4m3_cast_opt:
+            print_info_once(
+                "[MACA] SGLANG_ENABLE_MACA_E4M3_CAST_OPT=1: Triton BF16->E4M3 "
+                "cast for MHA KV writes."
+            )
+>>>>>>> CHANGE (79cf1b perf: [MC3-17873] fuse KV division and FP8 cast)
         if kv_cache_layout is not None:
             # Explicit physical-layout selector wins over the platform default.
             # This is a label only; layouts that change buffer identity (e.g. the
@@ -2651,12 +2674,34 @@ class MHATokenToKVPool(KVCache):
             return
 
         if cache_k.dtype != self.dtype:
+<<<<<<< HEAD   (48ad13 fix: add an environment flag for Qwen runtime patches)
             if k_scale is not None:
                 cache_k.div_(k_scale)
             if v_scale is not None:
                 cache_v.div_(v_scale)
             cache_k = cache_k.to(self.dtype)
             cache_v = cache_v.to(self.dtype)
+=======
+            if self._use_maca_fuse_kv_div_cast_opt:
+                from sglang.kernels.ops.quantization.maca_e4m3_cast import maca_kv_to_e4m3
+
+                cache_k, cache_v = maca_kv_to_e4m3(cache_k, cache_v, k_scale, v_scale)
+            else:
+                if k_scale is not None:
+                    cache_k.div_(k_scale)
+                if v_scale is not None:
+                    cache_v.div_(v_scale)
+                if self._use_maca_e4m3_cast_opt:
+                    from sglang.kernels.ops.quantization.maca_e4m3_cast import (
+                        maca_bf16_to_e4m3,
+                    )
+
+                    cache_k = maca_bf16_to_e4m3(cache_k)
+                    cache_v = maca_bf16_to_e4m3(cache_v)
+                else:
+                    cache_k = cache_k.to(self.dtype)
+                    cache_v = cache_v.to(self.dtype)
+>>>>>>> CHANGE (79cf1b perf: [MC3-17873] fuse KV division and FP8 cast)
 
         if self.store_dtype != self.dtype:
             cache_k = cache_k.view(self.store_dtype)
