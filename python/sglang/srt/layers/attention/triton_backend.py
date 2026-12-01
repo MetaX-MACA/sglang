@@ -35,6 +35,7 @@ from sglang.srt.layers.dcp import (
     create_triton_kv_indices_for_dcp_triton,
     get_dcp_lens,
 )
+from sglang.srt.layers.dp_attention import get_cuda_graph_max_batch_size
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -56,7 +57,6 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils import (
     get_bool_env_var,
-    get_cuda_graph_max_batch_size,
     get_device_core_count,
     get_int_env_var,
     is_cuda,
