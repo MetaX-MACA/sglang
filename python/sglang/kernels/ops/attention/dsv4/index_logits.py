@@ -20,23 +20,6 @@ from sglang.srt.utils.common import is_maca
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 
 
-def _align_score_rows(logits: torch.Tensor, align: int) -> torch.Tensor:
-    """Pad the row stride of ``logits`` to a multiple of ``align`` elements.
-
-    The fused top-k kernels load score rows with 16-byte vectorized reads
-    and reject a row stride that is not a multiple of 4 fp32 elements. The
-    tilelang int8 logits backends size the output by the tile's max window
-    (or ``max_seq_len``) instead of the caller's aligned width, so the
-    stride is not guaranteed to be aligned: copy only when it is not.
-    """
-    stride = logits.stride(0)
-    if stride % align == 0 and logits.shape[1] % align == 0:
-        return logits
-    padded = logits.new_empty((logits.shape[0], ceil_align(stride, align)))
-    padded[:, : logits.shape[1]].copy_(logits)
-    return padded
-
-
 def flat_index_logits_rows_per_tile(
     rows: int, width: int, *, heads: int, budget_bytes: int,
     scratch_row_bytes: int = 0, scratch_tile_bytes: int = 0
@@ -81,8 +64,6 @@ def flat_index_logits_tiles(
         from deep_gemm import int8_mqa_logits
         rows, heads = q.shape[0], q.shape[1]
     width = ceil_align(max(context_lengths, default=0), width_align)
-    if kind.is_int8 and width % 4:
-        width = ceil_align(width, 4)
     if rows == 0 or width == 0:
         return
     scratch_row_bytes, scratch_tile_bytes = scratch_bytes(width)
@@ -108,16 +89,18 @@ def flat_index_logits_tiles(
             )
             continue
         elif kind.is_int8 and is_maca():
-            logits = int8_mqa_logits(
-                q[tile],
-                kv,
-                weights[tile],
-                tile_starts,
-                tile_starts + lengths[tile],
-                False,
+            yield (
+                tile,
+                int8_mqa_logits(
+                    q[tile],
+                    kv,
+                    weights[tile],
+                    tile_starts,
+                    tile_starts + lengths[tile],
+                    clean_logits=False,
+                    max_seqlen_k=width,
+                ),
             )
-            yield tile, _align_score_rows(logits, width_align)
-            del logits
 
 
 def deep_gemm_fp4_paged_mqa_logits(
