@@ -1093,9 +1093,9 @@ def build_kv_layer_ids(
     Returns [] for pools that cannot report ids, leaving the peers on positional
     pairing.
     """
-    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MiniMaxSparseKVPool
 
-    if not isinstance(token_to_kv_pool, HybridLinearKVPool):
+    if not isinstance(token_to_kv_pool, (HybridLinearKVPool, MiniMaxSparseKVPool)):
         return []
     layer_ids = token_to_kv_pool.get_kv_layer_ids()
     if draft_token_to_kv_pool is None:
@@ -1483,13 +1483,23 @@ def setup_state_kv_args(
                 "PD disaggregation for MiniMax sparse layers with index value "
                 "(index_kv_pool) is not yet supported; only K-only sparse layers are."
             )
-        if token_to_kv_pool.index_k_pool is not None:
-            dp, dl, il = token_to_kv_pool.get_index_k_state_buf_infos()
-            append_state_component(kv_args, StateType.MINIMAX_INDEX_K, dp, dl, il)
+        # Keep both state slots aligned across PP stages, even if one is empty.
+        index_buffers = (
+            token_to_kv_pool.get_index_k_state_buf_infos()
+            if token_to_kv_pool.index_k_pool is not None
+            else ([], [], [])
+        )
+        append_state_component(
+            kv_args,
+            StateType.MINIMAX_INDEX_K,
+            *index_buffers,
+            layer_ids=token_to_kv_pool.get_index_k_state_layer_ids(),
+        )
         append_state_component(
             kv_args,
             StateType.MINIMAX_DENSE_KV,
             *token_to_kv_pool.get_dense_kv_state_buf_infos(),
+            layer_ids=token_to_kv_pool.get_dense_kv_state_layer_ids(),
         )
     elif hasattr(token_to_kv_pool, "get_state_buf_infos"):
         data_ptrs, data_lens, item_lens = token_to_kv_pool.get_state_buf_infos()
