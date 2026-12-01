@@ -814,7 +814,6 @@ class Envs:
     MX_FUSE_MOE_SUM_ADD = EnvBool(False)
     # GLM5.3 prefill MoE W8A8-Int8: quantize the shared/routed expert input once.
     MX_ENABLE_MOE_INT8_QUANT_ONCE = EnvBool(False)
-    MX_ENABLE_DSV4_BCG = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
