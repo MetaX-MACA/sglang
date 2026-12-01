@@ -447,13 +447,22 @@ class _AttnTpShardedLatentLinear(RowParallelLinear):
         )
         self.attn_tp_rank, self.attn_tp_size = resolve_linear_parallel_group("attn_tp")
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, None]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        gathered_input: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, None]:
         if self.attn_tp_size == 1:
             return self.quant_method.apply(self, x), None
         group = self.tp_group
-        with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
-            gathered = x.new_empty((x.shape[0] * self.attn_tp_size, self.input_size))
-        group.all_gather_into_tensor(gathered, x.contiguous())
+        gathered = gathered_input
+        if gathered is None:
+            with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
+                gathered = x.new_empty(
+                    (x.shape[0] * self.attn_tp_size, self.input_size)
+                )
+            group.all_gather_into_tensor(gathered, x.contiguous())
         input_start = self.attn_tp_rank * self.input_size_per_partition
         prepare_input = getattr(
             getattr(self, "scheme", None), "prepare_input_for_row_parallel", None
@@ -1386,17 +1395,6 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         self._shared_experts_tp_group.reduce_scatter_tensor(output, shared_output)
         return output
 
-    def _forward_shared_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Run TP-sharded shared experts while DeepEP tokens stay scattered."""
-        if not self._shared_experts_tp_comm:
-            return self.shared_experts(hidden_states)
-
-        gathered_hidden_states = self._gather_shared_expert_inputs(hidden_states)
-        gathered_shared_output = self.shared_experts(gathered_hidden_states)
-        return self._reduce_scatter_shared_experts(
-            gathered_shared_output, hidden_states
-        )
-
     def _can_overlap_shared_experts_npu(self, hidden_states: torch.Tensor) -> bool:
         if not (
             _is_npu
@@ -1460,20 +1458,26 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                     shared_input = self._gather_shared_expert_inputs(hidden_states)
                     shared_input.record_stream(self.alt_stream)
                 return
+            # Keep collectives on the current stream. Both projections can
+            # consume these gathered rows when their attention-TP groups match.
+            shared_input = (
+                self._gather_shared_expert_inputs(hidden_states)
+                if self._shared_experts_tp_comm
+                else hidden_states
+            )
             if self._sbo_shared_overlap:
                 current_stream = torch.cuda.current_stream()
-                # Keep HCCL collectives on the current stream. The alternate
-                # stream only executes the shared-expert MLP.
-                shared_input = hidden_states
-                if self._shared_experts_tp_comm:
-                    shared_input = self._gather_shared_expert_inputs(hidden_states)
                 shared_input.record_stream(self.alt_stream)
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
                     shared_output = self.shared_experts(shared_input)
                     shared_event = self.alt_stream.record_event()
             else:
-                shared_output = self._forward_shared_experts(hidden_states)
+                shared_output = self.shared_experts(shared_input)
+                if self._shared_experts_tp_comm:
+                    shared_output = self._reduce_scatter_shared_experts(
+                        shared_output, hidden_states
+                    )
 
         def run_experts(expert_input, topk_output):
             if not fine_grained_overlap:
@@ -1575,14 +1579,23 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             )
 
         if routed_input is None:
+            down_proj = self.routed_expert_down_proj
             if hidden_states.shape[0] == 0:
                 # Idle DP ranks must still enter the EP dispatch below so the
                 # active replicas can exchange routed tokens.  Ascend's
                 # quantized matmul does not accept an empty activation, so
                 # materialize its shape-only result without launching GEMM.
                 routed_input = hidden_states.new_empty((0, self.moe_hidden_size))
+            elif (
+                shared_input is not None
+                and self._shared_experts_tp_comm
+                and not fine_grained_overlap
+                and isinstance(down_proj, _AttnTpShardedLatentLinear)
+                and self._shared_experts_tp_group is down_proj.tp_group
+            ):
+                routed_input, _ = down_proj(hidden_states, gathered_input=shared_input)
             else:
-                routed_input, _ = self.routed_expert_down_proj(hidden_states)
+                routed_input, _ = down_proj(hidden_states)
         expert_output = run_experts(routed_input, topk_output)
         if expert_output.shape[0] == 0:
             # The EP combine returns one row per source token.  Keep the
