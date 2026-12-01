@@ -206,6 +206,9 @@ vsa = ["setuptools", "torch"]
 sglang = "sglang.cli.main:main"
 killall_sglang = "sglang.cli.killall:main"
 
+[project.entry-points."sglang.srt.plugins"]
+metax_qwen_patches = "sglang.srt.plugins.Qwen:register"
+
 [tool.setuptools.package-data]
 "sglang" = [
   "srt/**/*",

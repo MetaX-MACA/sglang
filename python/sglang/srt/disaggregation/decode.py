@@ -84,6 +84,7 @@ from sglang.srt.managers.schedule_policy import match_prefix_for_req
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
+from sglang.srt.mem_cache.allocation_sizing import get_alloc_len_per_decode
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     DecLockRefParams,
@@ -499,7 +500,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # per step and one page of allocation headroom.
                 draft = 1
                 decode_alloc = page
-            else:
+            elif args.disable_overlap_schedule:
                 draft = spec.speculative_num_draft_tokens or 1
                 decode_alloc = spec_decode_alloc_len_per_request(
                     page_size=page,
@@ -507,6 +508,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     speculative_eagle_topk=spec.speculative_eagle_topk,
                     speculative_num_draft_tokens=spec.speculative_num_draft_tokens,
                 )
+            else:
+                # Match compute_swa_request_cap's spec-v2 branch: overlap keeps
+                # 2 * alloc_len outstanding per request in eagle_prepare_for_decode.
+                draft = spec.speculative_num_draft_tokens or 1
+                decode_alloc = 2 * get_alloc_len_per_decode()
             # Same conservative live bound as compute_swa_request_cap, rounded
             # UP per request (not just after summing requests). No output-length
             # term: out-of-window SWA is recycled by the chunk-cache path.
@@ -519,10 +525,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     f"pool={self.token_to_kv_pool_allocator.size_swa}, "
                     f"required={self._dsv4_swa_live_cap}"
                 )
-            logger.debug(
-                "[DSV4_SWA_BUDGET_FIX] enabled: window=%s page=%s "
+            logger.info(
+                "[DSV4_SWA_BUDGET_FIX] enabled: overlap=%s window=%s page=%s "
                 "draft=%s eviction_interval=%s decode_alloc=%s "
                 "live_cap=%s pool=%s; full-KV budget unchanged",
+                not args.disable_overlap_schedule,
                 window,
                 page,
                 draft,
@@ -2122,6 +2129,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             len(self._dsv4_swa_live_reqs),
             self._active_req_count(extra_reserved_reqs),
         )
+        # The live set should cover prebuilt batches that have already left
+        # every queue. Count any stragglers explicitly and surface the tracking
+        # gap instead of silently admitting against a smaller request count.
+        last_batch = self.scheduler.last_batch
+        if last_batch is not None and last_batch.forward_mode.is_prebuilt():
+            untracked = sum(
+                1
+                for req in last_batch.reqs
+                if req.kv.holds_kv and id(req) not in self._dsv4_swa_live_reqs
+            )
+            if untracked:
+                logger.error(
+                    "[DSV4_SWA_LIVE] %d prebuilt reqs missing from the live set; "
+                    "counting them (n_active=%d, cap=%d)",
+                    untracked,
+                    n_active,
+                    cap,
+                )
+                n_active = max(n_active, len(self._dsv4_swa_live_reqs) + untracked)
 
         allocator = self.token_to_kv_pool_allocator
         available = allocator.swa_available_size()
