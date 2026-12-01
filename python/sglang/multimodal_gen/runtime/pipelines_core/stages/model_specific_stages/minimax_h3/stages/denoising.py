@@ -430,6 +430,42 @@ def _build_cube_attn_metadata(
     return metadata
 
 
+def _build_ab_attn_metadata(
+    server_args: ServerArgs,
+    *,
+    packed: dict[str, Any],
+    token_tags: torch.Tensor,
+    plan_epoch: int,
+    device: torch.device,
+):
+    """Build AB-Attention packed-varlen metadata when AB_ATTN is selected."""
+    transformer_backend = (server_args.component_attention_backends or {}).get(
+        "transformer", server_args.attention_backend
+    )
+    if str(transformer_backend).lower() != "ab_attn":
+        return None
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends.ab_attn import (
+        AbAttentionMetadataBuilder,
+    )
+
+    used = int(packed["cu_seqlens"][1])
+    tags = token_tags.view(-1)[:used]
+    sparse_idx = torch.nonzero(tags == 0).flatten().to(torch.long)
+    dense_idx = torch.nonzero((tags == 1) | (tags == 2)).flatten().to(torch.long)
+    if sparse_idx.numel() + dense_idx.numel() != used:
+        sparse_idx = dense_idx = None
+
+    return AbAttentionMetadataBuilder().build_packed_varlen(
+        used_local=used,
+        sparse_idx=sparse_idx,
+        dense_idx=dense_idx,
+        ab_cfg=server_args.attention_backend_config,
+        plan_epoch=plan_epoch,
+        device=device,
+    )
+
+
 def _precompute_refined_prompt_embeds(
     model: Any,
     positive: Any,
@@ -812,6 +848,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             audio_noise_aug=audio_noise_aug,
             stochastic_sampling=self.stochastic_sampling,
         )
+        self._ab_plan_epoch = getattr(self, "_ab_plan_epoch", 0) + 1
         attn_metadata = _build_cube_attn_metadata(
             server_args,
             packed=packed,
@@ -827,6 +864,14 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             attn_metadata = AscendFAMetadataBuilder().build(
                 attention_backend_config=server_args.attention_backend_config,
                 ring_degree=server_args.ring_degree,
+            )
+        if attn_metadata is None:
+            attn_metadata = _build_ab_attn_metadata(
+                server_args,
+                packed=packed,
+                token_tags=tags,
+                plan_epoch=self._ab_plan_epoch,
+                device=device,
             )
 
         placement_managed = self._component_residency_manager is not None
@@ -1112,7 +1157,9 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
         )
 
         route_steps = (
-            batch.extra.get("minimax_h3_warmup_route_steps") if batch.is_warmup else None
+            batch.extra.get("minimax_h3_warmup_route_steps")
+            if getattr(batch, "is_warmup", False)
+            else None
         )
         route_step = (
             route_steps[step_index]
