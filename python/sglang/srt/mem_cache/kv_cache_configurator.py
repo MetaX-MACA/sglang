@@ -4,6 +4,8 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import os
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -382,11 +384,41 @@ class KVCacheConfigurator:
 
         sizes = self._derive_pool_sizes(config=config)
 
-        pools = self._init_pools(
-            sizes=sizes,
-            req_to_token_pool=self.req_to_token_pool,
-            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+        # Opt-in startup workaround: keep RDMA-visible KV pools outside VMM.
+        # This changes the process-wide allocator; pool initialization must be
+        # serialized, without concurrent GPU allocations or role switching.
+        plain_kv = (
+            os.environ.get("SGLANG_KV_CACHE_NON_EXPANDABLE", "0") == "1"
+            and str(self.device).split(":")[0] == "cuda"
         )
+        if plain_kv:
+            allocator_settings = os.environ.get("PYTORCH_ALLOC_CONF") or os.environ.get(
+                "PYTORCH_CUDA_ALLOC_CONF", ""
+            )
+            plain_settings, replacements = re.subn(
+                r"(^|,)(\s*expandable_segments\s*:\s*)True(?=\s*(?:,|$))",
+                r"\1\2False",
+                allocator_settings,
+            )
+            if replacements != 1:
+                raise ValueError(
+                    "SGLANG_KV_CACHE_NON_EXPANDABLE=1 requires an explicit "
+                    "expandable_segments:True in PYTORCH_ALLOC_CONF"
+                )
+            if torch.cuda.memory.get_allocator_backend() != "native":
+                raise ValueError("The non-expandable KV workaround requires the native allocator")
+            torch.cuda.memory._set_allocator_settings(plain_settings)
+            logger.info("[plain-kv] Allocating KV pools with expandable_segments:False")
+        try:
+            pools = self._init_pools(
+                sizes=sizes,
+                req_to_token_pool=self.req_to_token_pool,
+                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+            )
+        finally:
+            if plain_kv:
+                torch.cuda.memory._set_allocator_settings(allocator_settings)
+                logger.info("[plain-kv] Restored startup allocator settings after KV allocation")
 
         swa_max_total_num_tokens = sizes.swa_max_total_num_tokens
         alloc = pools.token_to_kv_pool_allocator
