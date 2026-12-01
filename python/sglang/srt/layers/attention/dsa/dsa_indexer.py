@@ -1148,6 +1148,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights_raw = None
         if enable_dual_stream:
             current_stream = torch.cuda.current_stream()
+            # Keep the gate allocation on its consumer stream so it cannot be
+            # recycled on alt_stream while the gate scaling is still pending.
+            gate_buffer = (
+                x.new_empty(
+                    (x.shape[0], self.head_dim + self.n_heads), dtype=torch.bfloat16
+                )[:, self.head_dim :]
+                if is_maca() and self.use_dsa_indexer_fusion
+                else None
+            )
             self.alt_stream.wait_stream(current_stream)
 
             with deep_gemm_wrapper.configure_deep_gemm_num_sms(
@@ -1163,6 +1172,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             with torch.cuda.stream(self.alt_stream):
                 if self.use_dsa_indexer_fusion:
                     key, weights_raw = self._fused_k_weights(x)
+                    if gate_buffer is not None:
+                        weights_raw = gate_buffer.copy_(weights_raw)
                 else:
                     key, _ = self.wk(x)
                 key = self.k_norm(key)
