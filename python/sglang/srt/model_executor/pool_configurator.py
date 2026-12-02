@@ -869,9 +869,20 @@ def compute_swa_request_cap(
     draft_tokens = get_spec().speculative_num_draft_tokens or 1
     eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
 
+    from sglang.srt.mem_cache.allocation_sizing import swa_eviction_is_token_cadence
+
     # __________[padding][eviction_interval][window]
     # Padding to make sure eviction point is page-aligned.
-    trailing_tokens = window + eviction_interval * draft_tokens + page_size
+    if (
+        get_disagg().disaggregation_mode == "decode"
+        and swa_eviction_is_token_cadence()
+    ):
+        # Evicts once `eviction_interval` tokens have slid out of the window, so
+        # the dead zone never exceeds one interval plus the page-alignment lag.
+        trailing_tokens = window + eviction_interval + page_size
+    else:
+        # Forward-count cadence (AMD MegaMoE): up to `draft` tokens per forward.
+        trailing_tokens = window + eviction_interval * draft_tokens + page_size
     if get_spec().speculative_algorithm is None:
         decode_alloc = page_size
     elif get_schedule().disable_overlap_schedule:
@@ -892,8 +903,10 @@ def compute_swa_request_cap(
         max_running_requests = get_schedule().max_running_requests
     num_reqs = max(1, max_running_requests // attn_dp_size)
     if get_disagg().disaggregation_mode == "decode":
+        # Align per request before summing: a live envelope occupies whole
+        # pages, so `per_request * num_reqs` rounded once under-sizes the pool.
         return (
-            per_request * num_reqs
+            ceil_align(per_request, page_size) * num_reqs
             + (window + page_size) * get_disagg().disaggregation_decode_extra_slots
         )
     else:
