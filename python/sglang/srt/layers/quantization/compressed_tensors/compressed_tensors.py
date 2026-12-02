@@ -163,6 +163,14 @@ class CompressedTensorsConfig(QuantizationConfig):
     def get_name(self) -> str:
         return "compressed_tensors"
 
+    def can_fuse_shared_expert(self) -> bool:
+        # Routed experts may be packed int4 while shared experts stay int8.
+        linear = (self.target_scheme_map.get("Linear") or {}).get("weights")
+        moe = (self.target_scheme_map.get("FusedMoE") or {}).get("weights")
+        if linear is None or moe is None:
+            return True
+        return getattr(linear, "num_bits", None) == getattr(moe, "num_bits", None)
+
     def get_scaled_act_names(self) -> List[str]:
         return []
 
