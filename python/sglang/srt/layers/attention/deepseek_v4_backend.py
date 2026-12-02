@@ -673,9 +673,29 @@ def _low_ratio_source_projections(
     if run_indexer and layer.indexer is not None:
         # Only the captured consumers read these; a full top-k layer projects
         # once inside its eager break (_index_q_and_weights), so skip them there.
+        kind = dsv4_index_cache_kind()
         indexer = layer.indexer
-        put("q", indexer.queries(q_lora[:real], layer.freqs_cis[positions[:real]]))
-        put("w", indexer.head_weights(x[:real]))
+        if kind.is_fp4:
+            put("q", indexer.queries(q_lora[:real], layer.freqs_cis[positions[:real]]))
+            put("w", indexer.head_weights(x[:real]))
+        else:
+            from sglang.kernels.ops.attention.dsv4 import (
+                fused_q_indexer_rope_hadamard_quant,
+            )
+            q, _ =  indexer.wq_b(q_lora[:real])
+            q = q.view(-1, indexer.n_heads, indexer.index_head_dim)
+            q_int8, weights = fused_q_indexer_rope_hadamard_quant(
+                q,
+                indexer.head_weights_raw(x[:real]),
+                indexer.head_weight_scale,
+                layer.freqs_cis,
+                positions[:real],
+                torch.int8,
+                hadamard=False,
+            )
+            weights = weights.squeeze(-1).float()
+            put("q", q_int8)
+            put("w", weights)
 
 
 def _prefill_graph_full_topk(layer, x, q_lora, pos, table):
@@ -3852,8 +3872,13 @@ class DeepseekV4AttnBackend(
             zeros = lambda *shape, dtype: torch.zeros(
                 *shape, dtype=dtype, device=self.device
             )
+            kind = dsv4_index_cache_kind()
+            if kind.is_int8:
+                q_dtype = torch.int8
+            else:
+                q_dtype = torch.bfloat16
             bufs = {
-                "q": zeros(num_tokens, heads, dim, dtype=torch.bfloat16),
+                "q": zeros(num_tokens, heads, dim, dtype=q_dtype),
                 "w": zeros(num_tokens, heads, dtype=torch.bfloat16),
             }
             if ratio == 1:

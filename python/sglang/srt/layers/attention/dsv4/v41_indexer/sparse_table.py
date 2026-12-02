@@ -197,14 +197,22 @@ class SparseTableBackend:
             "must run under the same graph before its consumers"
         )
         indexer = inputs.indexer
-        q_fp4, q_sf = quantize_index_q(inputs.q)
-        rows = q_fp4.shape[0]
+        from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
+        kind = dsv4_index_cache_kind()
+        if kind.is_fp4:
+            q_fp4, q_sf = quantize_index_q(inputs.q)
+            q = q_fp4
+            rows = q_fp4.shape[0]
+        elif kind.is_int8:
+            q = inputs.q
+            q_sf = None
+            rows = q.shape[0]
         k_cache = get_index_k_cache(
             token_to_kv_pool=self.token_to_kv_pool,
             layer_id=inputs.layer_id,
             page_size=inputs.index_page_size,
         )
-        logits = _prefill_table_logits(published, q_fp4, q_sf, inputs.weights, k_cache)
+        logits = _prefill_table_logits(published, q, q_sf, inputs.weights, k_cache)
         topk = min(indexer.index_topk, published.blocks.shape[1] * CANDIDATE_BLOCK_SIZE)
 
         def transform(blocks: torch.Tensor, out: torch.Tensor) -> None:
