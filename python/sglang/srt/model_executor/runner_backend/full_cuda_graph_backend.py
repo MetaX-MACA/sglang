@@ -88,6 +88,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
     ) -> None:
         self._graphs: Dict[Any, torch.cuda.CUDAGraph] = {}
         self._outputs: Dict[Any, Any] = {}
+        self._deepep_low_latency_layouts: Dict[Any, Any] = {}
         self._pool = None
         self._cuda_graph_runner = cuda_graph_runner
         self._device_module = cuda_graph_runner.device_module
@@ -127,6 +128,8 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         # With --enable-profile-cuda-graph alone the runner leaves _profiler None
         # (its unscheduled profiler records the whole capture in one pass), so no
         # stepping happens here.
+        from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPBuffer
+
         runner = self._cuda_graph_runner
         profiler = (
             getattr(runner, "_profiler", None)
@@ -174,6 +177,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             graph_ctx = self._device_module.graph
 
         with (
+            DeepEPBuffer.capture_low_latency_layouts() as low_latency_layouts,
             graph_pool_capture_scope(),
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
         ):
@@ -192,6 +196,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
+        self._deepep_low_latency_layouts[shape_key] = tuple(low_latency_layouts.items())
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
@@ -206,6 +211,10 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
+        from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPBuffer
+
+        for buffer, layout in self._deepep_low_latency_layouts.get(shape_key, ()):
+            DeepEPBuffer.prepare_low_latency_buffer(buffer, *layout)
         with graph_pool_replay_scope():
             self._graphs[shape_key].replay()
         return self._outputs[shape_key]
@@ -215,5 +224,6 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             graph.reset()
         self._graphs.clear()
         self._outputs.clear()
+        self._deepep_low_latency_layouts.clear()
         self._output_buffer = None
         self._pool = None

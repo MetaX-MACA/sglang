@@ -746,6 +746,10 @@ def w8a8_block_fp8_matmul_deepgemm(
     # Deepgemm only supports output tensor type as bfloat16
     assert C.dtype == torch.bfloat16 and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
 
+    # DP idle ranks carry zero rows; the MetaX GEMM rejects an empty launch.
+    if M == 0:
+        return C
+
     deep_gemm_fp8_fp8_bf16_nt(A, As, B, Bs, C)
 
     return C

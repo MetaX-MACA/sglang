@@ -34,6 +34,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedGenerateReqInput,
     BlockReqInput,
     ElasticScaleUpdateReq,
+    FlushCacheReqInput,
     ProfileReq,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
@@ -43,6 +44,7 @@ from sglang.srt.managers.io_struct import (
     wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
+from sglang.srt.managers.prefix_cache_router import PrefixCacheRouter
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
@@ -55,6 +57,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_observability,
     get_parallel,
+    get_schedule,
     get_serving,
     publish,
 )
@@ -91,6 +94,7 @@ class LoadBalanceMethod(Enum):
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
+    PREFIX_CACHE = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -163,16 +167,19 @@ class DataParallelController:
 
         # Dispatch method
         self.round_robin_counter = 0
+        self.prefix_cache_router = PrefixCacheRouter(page_size=256)
         dispatch_lookup = {
             LoadBalanceMethod.ROUND_ROBIN: self.round_robin_scheduler,
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
+            LoadBalanceMethod.PREFIX_CACHE: self.prefix_cache_scheduler,
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
         self.refresh_load_budget_on_dispatch = self.load_balance_method in (
             LoadBalanceMethod.TOTAL_REQUESTS,
             LoadBalanceMethod.TOTAL_TOKENS,
+            LoadBalanceMethod.PREFIX_CACHE,
         )
 
         self.launch_dp_size: int = get_parallel().dp_size
@@ -186,7 +193,11 @@ class DataParallelController:
             self.max_dp_size - self.launch_dp_size
         )
 
-        self.dp_budget = DPBudget(get_parallel().dp_size)
+        self.dp_budget = DPBudget(
+            self.max_dp_size
+            if self.load_balance_method == LoadBalanceMethod.PREFIX_CACHE
+            else get_parallel().dp_size
+        )
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -234,6 +245,10 @@ class DataParallelController:
                 sock_send(worker, obj)
 
     def send_control_message(self, obj):
+        if isinstance(obj, FlushCacheReqInput):
+            # Worker caches are being invalidated. Retaining dispatch history
+            # here would spread the next cold/warm pair over stale owners.
+            self.prefix_cache_router.clear()
         for i in self._active_workers[:: self.control_message_step]:
             worker = self.workers[i]
             if worker is not None:
@@ -780,6 +795,33 @@ class DataParallelController:
             return
         target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
         sock_send(self.workers[target_worker], req)
+
+    def prefix_cache_scheduler(self, req: Req):
+        namespace = (
+            getattr(req, "extra_key", None),
+            getattr(req, "cache_salt", None),
+            getattr(req, "lora_id", None),
+        )
+        if self.maybe_external_dp_rank_routing(req):
+            self.prefix_cache_router.record(
+                req.input_ids, namespace, req.routed_dp_rank
+            )
+            return
+        loads = {
+            rank: self.dp_budget.total_requests[rank]
+            for rank in self._active_workers
+            if self.status[rank] and self.workers[rank] is not None
+        }
+        max_requests = get_schedule().max_running_requests
+        limit = (
+            max(1, max_requests // get_parallel().dp_size)
+            if max_requests is not None
+            else None
+        )
+        rank = self.prefix_cache_router.choose(req.input_ids, namespace, loads, limit)
+        self.dp_budget.total_requests[rank] += 1
+        self.dp_budget.total_tokens[rank] += len(req.input_ids)
+        sock_send(self.workers[rank], req)
 
     def total_tokens_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):

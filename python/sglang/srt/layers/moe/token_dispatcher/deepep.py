@@ -3,9 +3,10 @@ from __future__ import annotations
 import inspect
 import logging
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple, Union
+from weakref import WeakKeyDictionary
 
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -202,6 +203,51 @@ class DeepEPBuffer:
     """Managing facade for the process-wide DeepEP comm buffer; the state
     itself lives on ``ctx.resources`` (one entry per process)."""
 
+    # Target and draft runtime contexts may share one physical comm buffer.
+    # Track its actual low-latency layout independently of the current context.
+    _low_latency_layouts = WeakKeyDictionary()
+    _low_latency_capture_stack = []
+
+    @classmethod
+    @contextmanager
+    def capture_low_latency_layouts(cls):
+        layouts = {}
+        cls._low_latency_capture_stack.append(layouts)
+        try:
+            yield layouts
+        finally:
+            cls._low_latency_capture_stack.pop()
+
+    @classmethod
+    def prepare_low_latency_buffer(
+        cls, buffer, num_max_dispatch_tokens_per_rank, hidden_size, num_experts
+    ):
+        layout = (num_max_dispatch_tokens_per_rank, hidden_size, num_experts)
+        if torch.cuda.is_current_stream_capturing():
+            if cls._low_latency_layouts.get(buffer) != layout:
+                raise RuntimeError(
+                    "DeepEP low-latency layout must be prepared before graph capture"
+                )
+            for captured in cls._low_latency_capture_stack:
+                previous = captured.get(buffer)
+                if previous is not None and previous != layout:
+                    raise RuntimeError(
+                        "One CUDA graph cannot use two layouts of the same DeepEP buffer"
+                    )
+                captured[buffer] = layout
+            return
+        if cls._low_latency_layouts.get(buffer) == layout:
+            return
+
+        # The old layout can still have local or remote RDMA accesses in flight.
+        # Neither the fences nor the layout-dependent clean may enter a graph.
+        torch.cuda.synchronize()
+        dist.barrier(group=buffer.group)
+        buffer.clean_low_latency_buffer(*layout)
+        torch.cuda.synchronize()
+        dist.barrier(group=buffer.group)
+        cls._low_latency_layouts[buffer] = layout
+
     @classmethod
     def _state(cls):
         from types import SimpleNamespace
@@ -345,16 +391,19 @@ class DeepEPBuffer:
             state.hidden_size,
             state.num_experts,
         )
+        cls._low_latency_layouts.pop(state.buffer, None)
 
     @classmethod
     def set_dispatch_mode_as_normal(cls):
-        cls._state().dispatch_mode = DeepEPDispatchMode.NORMAL
+        state = cls._state()
+        state.dispatch_mode = DeepEPDispatchMode.NORMAL
+        if state.buffer is not None:
+            cls._low_latency_layouts.pop(state.buffer, None)
 
     @classmethod
     def set_dispatch_mode_as_low_latency(cls):
         state = cls._state()
-        if state.dispatch_mode == DeepEPDispatchMode.NORMAL:
-            cls.clean_buffer()
+        # The following eager dispatch or graph replay prepares its own layout.
         state.dispatch_mode = DeepEPDispatchMode.LOW_LATENCY
 
     @classmethod
@@ -701,6 +750,14 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         else:
             hidden_states_scale = None
 
+        # DeepGEMM owns scatter/gather and consumes token-major dispatch output.
+        # The vendor permutation below belongs to runners using seg_indptr.
+        if get_moe_runner_backend().is_deep_gemm():
+            return DeepEPNormalDispatchOutput(
+                hidden_states, hidden_states_scale, topk_ids, topk_weights,
+                num_recv_tokens_per_expert, None, None,
+            )
+
         if SGLANG_DEEPEP_MODE_NORMAL_USE_INT8_QUANT:
             if hidden_states.shape[0] > 0:
                 reorder_topk_ids, seg_indptr, hidden_states = self._deepep_permute(
@@ -993,6 +1050,12 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         # )
 
         buffer = self._get_buffer()
+        DeepEPBuffer.prepare_low_latency_buffer(
+            buffer,
+            self.num_max_dispatch_tokens_per_rank,
+            self.hidden_size,
+            self.num_experts,
+        )
         _deepep_precompile_tp_barrier()
         # npu_mxfp_quantization_opts = self._get_npu_mxfp_quantization_kwargs(buffer)
         packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (

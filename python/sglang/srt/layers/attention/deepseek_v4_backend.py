@@ -1013,7 +1013,8 @@ def _tail_rows(
     t: torch.Tensor, *, token_indices: torch.Tensor, contiguous_start: Optional[int]
 ) -> torch.Tensor:
     if contiguous_start is not None:
-        return t[contiguous_start:]
+        # The TP-aligned input can have padding after the logical tail.
+        return t.narrow(0, contiguous_start, token_indices.numel())
     return t[token_indices]
 
 

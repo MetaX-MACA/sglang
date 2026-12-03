@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     PoolTransferResult,
 )
+from sglang.srt.mem_cache.pd_decode_radix import decode_retransfers_swa_tail
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
     FreeComponentHostSlot,
@@ -321,6 +322,13 @@ class SWAComponent(TreeComponent):
     def create_match_validator(
         self, match_device_only: bool = False
     ) -> Callable[[UnifiedTreeNode], bool]:
+        allocator = self.cache.token_to_kv_pool_allocator
+        if decode_retransfers_swa_tail(allocator.get_kvcache(), allocator):
+            # FULL's validator still requires live compressed KV/indexer pages.
+            # Decode caps reuse before its fresh SWA tail and releases the old
+            # SWA lock; requiring old tree SWA here would discard valid FULL hits.
+            return lambda node: True
+
         sliding_window_size = self.sliding_window_size
         ct = self.component_type
         state = {"len": float("inf")}
