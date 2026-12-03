@@ -276,6 +276,12 @@ def get_attn_backend(
                     "cross-attention"
                 )
             continue
+        if (
+            selected_from_global_cli
+            and _component_allows_global_backend_fallback()
+            and candidate_backend.is_sparse
+        ):
+            continue
         explicit_candidate = selection_is_explicit and candidate_index == 0
         if (
             automatic_backends

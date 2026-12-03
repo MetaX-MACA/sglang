@@ -684,11 +684,96 @@ class LoRAPipeline(ComposedPipelineBase):
             )
         return merge_mode
 
+    @torch.no_grad()
+    def _bf16_merge_zeroed_fraction(
+        self,
+        lora_layers: dict[str, BaseLayerWithLoRA],
+        nickname: str,
+        strength: float,
+    ) -> float | None:
+        """Estimate the fraction of nonzero LoRA deltas rounded to zero in bf16."""
+        adapter = self.lora_adapters.get(nickname)
+        if not adapter or strength == 0.0:
+            return None
+        adapter_alpha = self.loaded_adapter_alphas.get(nickname)
+        total_zeroed = 0
+        total_nz = 0
+        sampled = 0
+        for name, layer in lora_layers.items():
+            if sampled >= 4:
+                break
+            lora_A = adapter.get(f"{name}.lora_A")
+            lora_B = adapter.get(f"{name}.lora_B")
+            if not isinstance(lora_A, torch.Tensor) or not isinstance(
+                lora_B, torch.Tensor
+            ):
+                continue
+            w = layer.weight
+            if isinstance(w, DTensor):
+                continue
+            if w is not None and w.numel() <= 1:
+                w = getattr(layer.base_layer, "_packed_weight_cpu", None)
+            if (
+                w is None
+                or w.dtype != torch.bfloat16
+                or w.device.type == "meta"
+                or w.ndim < 2
+            ):
+                continue
+            rank = int(lora_A.shape[-2])
+            alpha_t = adapter.get(f"{name}.alpha")
+            alpha = (
+                int(alpha_t.item())
+                if alpha_t is not None
+                else (adapter_alpha if adapter_alpha is not None else rank)
+            )
+            scale = float(strength) * (alpha / rank if alpha != rank else 1.0)
+            try:
+                a_s = layer.slice_lora_a_weights(lora_A)
+                b_s = layer.slice_lora_b_weights(lora_B)
+            except Exception:
+                continue
+            if not isinstance(b_s, torch.Tensor):
+                b_s = b_s[0]
+            if a_s.dim() == 3 and b_s.dim() == 3:
+                a_sub, b_sub = a_s[0], b_s[0, :64]
+            elif a_s.dim() == 2 and b_s.dim() == 2:
+                a_sub, b_sub = a_s, b_s[:64]
+            else:
+                continue
+            w_2d = w.detach().reshape(-1, w.shape[-1]) if w.ndim > 2 else w.detach()
+            w_sub = w_2d[: b_sub.shape[0]]
+            if b_sub.shape[1] != a_sub.shape[0] or tuple(w_sub.shape) != (
+                b_sub.shape[0],
+                a_sub.shape[1],
+            ):
+                continue
+            delta = (
+                b_sub.to(device=w_sub.device, dtype=torch.float32)
+                @ a_sub.to(device=w_sub.device, dtype=torch.float32)
+            ) * scale
+            nz = delta != 0
+            n_nz = int(nz.sum().item())
+            if n_nz == 0:
+                continue
+            rounded_zero = int(
+                (((w_sub.float() + delta).to(torch.bfloat16) == w_sub) & nz)
+                .sum()
+                .item()
+            )
+            total_zeroed += rounded_zero
+            total_nz += n_nz
+            sampled += 1
+        return total_zeroed / total_nz if total_nz > 0 else None
+
     def _should_merge_lora_for_layers(
         self,
         module_name: str,
         lora_layers: dict[str, BaseLayerWithLoRA],
         merge_mode: str,
+        *,
+        lora_nicknames: list[str] | None = None,
+        strengths: list[float] | None = None,
     ) -> bool:
         if merge_mode == "dynamic":
             return False
@@ -709,6 +794,31 @@ class LoRAPipeline(ComposedPipelineBase):
                     module_name,
                 )
                 return False
+            if lora_nicknames and len(lora_nicknames) == 1 and strengths:
+                zeroed = self._bf16_merge_zeroed_fraction(
+                    lora_layers, lora_nicknames[0], strengths[0]
+                )
+                underflow = zeroed is not None and zeroed >= 0.5
+                if dist.is_initialized() and dist.get_world_size() > 1:
+                    flag = torch.tensor(
+                        int(underflow),
+                        dtype=torch.int32,
+                        device=(
+                            get_local_torch_device()
+                            if dist.get_backend() != "gloo"
+                            else "cpu"
+                        ),
+                    )
+                    dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+                    underflow = bool(flag.item())
+                if underflow:
+                    logger.info(
+                        "Using dynamic LoRA for %s because merging into bfloat16 would "
+                        "round %.1f%% of LoRA deltas to zero (pass --lora-merge-mode merge to force).",
+                        module_name,
+                        (zeroed or 0.0) * 100.0,
+                    )
+                    return False
             return True
         if has_unmergeable_weights:
             raise ValueError(
@@ -1148,7 +1258,11 @@ class LoRAPipeline(ComposedPipelineBase):
             # Since all modules for the same target apply the same config, checking one is sufficient
             first_module_name, first_lora_layers_dict = target_modules[0]
             first_effective_merge_weights = self._should_merge_lora_for_layers(
-                first_module_name, first_lora_layers_dict, merge_mode
+                first_module_name,
+                first_lora_layers_dict,
+                merge_mode,
+                lora_nicknames=tgt_nicknames,
+                strengths=tgt_strengths,
             )
             if not first_effective_merge_weights and len(tgt_nicknames) > 1:
                 raise ValueError(
@@ -1162,7 +1276,11 @@ class LoRAPipeline(ComposedPipelineBase):
                     first_effective_merge_weights
                     if module_name == first_module_name
                     else self._should_merge_lora_for_layers(
-                        module_name, lora_layers_dict, merge_mode
+                        module_name,
+                        lora_layers_dict,
+                        merge_mode,
+                        lora_nicknames=tgt_nicknames,
+                        strengths=tgt_strengths,
                     )
                 )
 
@@ -1362,8 +1480,17 @@ class LoRAPipeline(ComposedPipelineBase):
 
         with self._weight_update_context(target_modules):
             for module_name, lora_layers_dict in target_modules:
+                stored = self.cur_adapter_config.get(module_name)
+                stored_nicknames = stored[0] if stored else None
+                stored_strengths = (
+                    [strength] * len(stored_nicknames) if stored_nicknames else None
+                )
                 if not self._should_merge_lora_for_layers(
-                    module_name, lora_layers_dict, self.server_args.lora_merge_mode
+                    module_name,
+                    lora_layers_dict,
+                    self.server_args.lora_merge_mode,
+                    lora_nicknames=stored_nicknames,
+                    strengths=stored_strengths,
                 ):
                     for layer in lora_layers_dict.values():
                         if layer.lora_A is None:
