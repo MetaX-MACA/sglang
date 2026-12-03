@@ -1,13 +1,19 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import asyncio
 import json
 import math
+from itertools import groupby
 from typing import List, Tuple, Union
 
 import numpy as np
 import torch
 
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
-from sglang.srt.managers.schedule_batch import Modality, MultimodalProcessorOutput
+from sglang.srt.managers.schedule_batch import (
+    Modality,
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
+)
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
 from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
 from sglang.srt.multimodal.processors.base_processor import (
@@ -16,7 +22,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
-from sglang.srt.utils import GLM_MEDIA_CONFIG_KEYS
+from sglang.srt.utils import GLM_MEDIA_CONFIG_KEYS, is_maca
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 try:
@@ -435,6 +441,8 @@ def _passthrough_video_metadata(video, video_config):
 
 
 class Glm4vImageProcessor(SGLangBaseProcessor):
+    # A loaded MACA decode worker can exhaust the queues needed by the JPEG decoder.
+    gpu_image_decode = not is_maca()
     smart_rgb_conversion = True
     video_preprocessing_device = "cpu"
     models = [
@@ -534,6 +542,114 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             attention_mask=attention_mask,
         )
         return mrope_positions.squeeze(1), mrope_position_delta
+
+    def get_mm_data(
+        self,
+        prompt,
+        embeddings,
+        *,
+        img_grid_thw=None,
+        video_grid_thw=None,
+        glm_video_metadata=None,
+        **kwargs,
+    ):
+        video_inputs = None
+        if video_grid_thw is not None:
+            from transformers.video_utils import VideoMetadata
+
+            if glm_video_metadata is None or len(glm_video_metadata) != len(
+                video_grid_thw
+            ):
+                raise ValueError("GLM EPD requires metadata for every encoded video")
+            video_inputs = {
+                "video_grid_thw": video_grid_thw,
+                "video_metadata": [VideoMetadata(**item) for item in glm_video_metadata],
+            }
+        if isinstance(prompt, str):
+            bos = getattr(self._tokenizer, "bos_token", None)
+            prompt = self._tokenizer.encode(
+                prompt,
+                add_special_tokens=not (
+                    self._tokenizer_auto_adds_specials and bos and prompt.startswith(bos)
+                ),
+            )
+
+        media = {
+            self.IM_TOKEN_ID: (Modality.IMAGE, img_grid_thw),
+            self.VIDEO_TOKEN_ID: (Modality.VIDEO, video_grid_thw),
+        }
+        item_indices = {modality: 0 for modality, _ in media.values()}
+        embedding_offsets = item_indices.copy()
+        input_ids, mm_items = [], []
+        for token in prompt:
+            if token not in media:
+                input_ids.append(token)
+                continue
+            modality, grid = media[token]
+            item_idx = item_indices[modality]
+            if grid is None or item_idx >= len(grid):
+                raise ValueError(f"Missing GLM encoder grid for {modality.name}")
+            size = int(grid[item_idx].prod()) // self.spatial_merge_size**2
+            start = len(input_ids)
+            if modality == Modality.IMAGE:
+                input_ids.extend([token] * size)
+                offsets = [(start, start + size - 1)]
+            else:
+                video_prompt = self._processor.replace_video_token(
+                    video_inputs, item_idx
+                )
+                video_tokens = self._tokenizer.encode(
+                    video_prompt, add_special_tokens=False
+                )
+                # GLM emits one span of image tokens per timestamped video frame.
+                offsets = []
+                for is_frame, frame in groupby(
+                    enumerate(video_tokens, start),
+                    key=lambda entry: entry[1] == self.IM_TOKEN_ID,
+                ):
+                    if is_frame:
+                        indices = [index for index, _ in frame]
+                        offsets.append((indices[0], indices[-1]))
+                if sum(end - begin + 1 for begin, end in offsets) != size:
+                    raise ValueError("GLM video tokens do not match the encoder grid")
+                input_ids.extend(video_tokens)
+
+            offset = embedding_offsets[modality]
+            mm_items.append(
+                MultimodalDataItem(
+                    modality=modality,
+                    offsets=offsets,
+                    precomputed_embeddings=embeddings[modality][offset : offset + size],
+                )
+            )
+            item_indices[modality] += 1
+            embedding_offsets[modality] += size
+        for modality, grid in media.values():
+            if grid is not None and (
+                item_indices[modality] != len(grid)
+                or embedding_offsets[modality] != len(embeddings[modality])
+            ):
+                raise ValueError(
+                    f"GLM placeholders do not match encoded {modality.name} inputs"
+                )
+
+        positions, delta = MRotaryEmbedding.get_rope_index_glm4v(
+            input_ids=torch.tensor(input_ids, dtype=torch.long).unsqueeze(0),
+            hf_config=self.hf_config,
+            image_grid_thw=img_grid_thw,
+            video_grid_thw=video_grid_thw,
+            attention_mask=None,
+        )
+        return MultimodalProcessorOutput(
+            input_ids=input_ids,
+            mm_items=mm_items,
+            im_start_id=self.IM_START_TOKEN_ID,
+            im_end_id=self.IM_END_TOKEN_ID,
+            im_token_id=self.IM_TOKEN_ID,
+            video_token_id=self.mm_tokens.video_token_id,
+            mrope_positions=positions.squeeze(1),
+            mrope_position_delta=delta,
+        )
 
     async def process_mm_data_async(
         self,

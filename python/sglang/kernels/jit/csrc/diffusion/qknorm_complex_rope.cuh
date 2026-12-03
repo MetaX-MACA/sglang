@@ -1,3 +1,4 @@
+/* 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved. */
 // Bit-exact 128-wide RMSNorm + complex RoPE for Qwen-Image-2.1 attention prep.
 //
 // Eager chain reproduced for bf16 activations:

@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -40,6 +41,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_maca,
     is_musa,
     is_npu,
     is_xpu,
@@ -104,6 +106,7 @@ if _is_cuda:
     def gelu_tanh_and_mul(input: torch.Tensor, out=None) -> torch.Tensor:
         return _act_and_mul(_jit_gelu_tanh_and_mul, _sgl_gelu_tanh_and_mul, input, out)
 
+    from sgl_kernel import fused_silu_mul_dq_quant
 elif _is_xpu:
     from sgl_kernel import gelu_and_mul, gelu_tanh_and_mul, silu_and_mul
 elif _is_hip:
@@ -127,6 +130,25 @@ if is_npu():
 logger = logging.getLogger(__name__)
 
 
+def fused_silu_mul_int8_quant_enabled() -> bool:
+    if not is_maca() or not envs.MX_ENABLE_FUSE_SILUMUL_QUANT.get():
+        return False
+    import mcoplib.sgl_kernel  # noqa: F401
+
+    return hasattr(torch.ops.sgl_kernel, "fused_silu_mul_dq_nomask_quant_nopack")
+
+
+def fused_silu_mul_int8_quant(
+    x: torch.Tensor, limit: Optional[float]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    output = torch.empty((x.shape[0], x.shape[1] // 2), device=x.device, dtype=torch.int8)
+    scale = torch.empty((x.shape[0], 1), device=x.device, dtype=torch.float32)
+    torch.ops.sgl_kernel.fused_silu_mul_dq_nomask_quant_nopack.default(
+        output, scale, x, limit, None
+    )
+    return output, scale
+
+
 class SiluAndMul(BaseFusedOp):
     def __init__(self, fused_quant=False, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -145,10 +167,7 @@ class SiluAndMul(BaseFusedOp):
 
     def forward_cuda(self, x: torch.Tensor, limit: Optional[float]=None) -> torch.Tensor:
         if self.fused_quant:
-            output = torch.empty((x.shape[0], x.shape[1] // 2), device=x.device, dtype=torch.int8)
-            scale = torch.empty((x.shape[0],1), device=x.device, dtype=torch.float32)
-            torch.ops.sgl_kernel.fused_silu_mul_dq_nomask_quant_nopack.default(output, scale, x, limit, None)
-            return (output, scale)
+            return fused_silu_mul_int8_quant(x, limit)
         else:
             d = x.shape[-1] // 2
             output_shape = x.shape[:-1] + (d,)

@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import logging
@@ -45,6 +46,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_cuda,
     is_hip,
+    is_maca,
     is_musa,
     is_npu,
 )
@@ -202,6 +204,11 @@ def _should_use_masked_standard_layout(
     quant_info: DeepGemmMoeQuantInfo,
     hidden_states: torch.Tensor,
 ) -> bool:
+    if quant_info.use_fp4_w4a8:
+        # MACA's MXFP4 masked kernels (BF16xFP4 W4A16 and FP8xFP4 W4A8) require
+        # masked inputs; the contiguous DeepGEMM API only supports FP8 weights.
+        return True
+
     # Preserve the Oakhaven WideEP escape hatch while adopting upstream's
     # memory-budget-based auto policy. CUDA graph capture remains masked.
     if (
@@ -326,6 +333,7 @@ class DeepGemmMoeCompressedInfo(MoeQuantInfo):
     a13_scale: Optional[torch.Tensor] = None
     a2_scale: Optional[torch.Tensor] = None
     block_shape: Optional[List[int]] = None
+    use_packed_int8_dispatch: bool = False
 
 @dataclass
 class DeepGemmMoeQuantInfo(MoeQuantInfo):
@@ -339,6 +347,11 @@ class DeepGemmMoeQuantInfo(MoeQuantInfo):
     is_fp4_experts: bool = False
     use_mxfp8: bool = False
     use_int4_w4a8: bool = False
+    use_fp4_w4a8: bool = False
+    w13_scale_b: Optional[torch.Tensor] = None
+    w13_scale_t: Optional[torch.Tensor] = None
+    w2_scale_b: Optional[torch.Tensor] = None
+    w2_scale_t: Optional[torch.Tensor] = None
 
     def __post_init__(self):
         if self.use_mxfp8:
@@ -393,6 +406,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         assert self.config.is_gated
         self.swiglu_limit = self.config.swiglu_limit
         self.use_fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+        self.use_masked_int8_pack = envs.SGLANG_QWEN38_ENABLE_MASKED_INT8_PACK.get()
         # SM120's contiguous GEMM only consumes standard-layout activations, so
         # it opts out of swizzle regardless of the a2a backend.
         self.use_swizzle = (
@@ -422,6 +436,14 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                         "Use DeepEP with --deepep-mode low_latency."
                     )
                 hidden_states = self._run_masked_int8_int4_gemm(
+                    runner_input, quant_info, running_state
+                )
+            elif getattr(quant_info, "use_fp4_w4a8", False):
+                if not runner_input.use_masked_gemm:
+                    raise NotImplementedError(
+                        "DeepGEMM MXFP4 W4A8 currently requires a masked expert layout."
+                    )
+                hidden_states = self._run_masked_fp4_fp8_gemm(
                     runner_input, quant_info, running_state
                 )
             elif not runner_input.use_masked_gemm:
@@ -1148,6 +1170,88 @@ class DeepGemmRunnerCore(MoeRunnerCore):
 
         return down_output
 
+    def _run_masked_fp4_fp8_gemm(
+        self,
+        runner_input: DeepGemmRunnerInput,
+        quant_info: DeepGemmMoeQuantInfo,
+        running_state: dict,
+    ) -> torch.Tensor:
+        from sglang.srt.layers import deep_gemm_wrapper
+
+        hidden_states = runner_input.hidden_states
+        hidden_states_scale = runner_input.hidden_states_scale
+        masked_m = runner_input.masked_m
+        expected_m = runner_input.expected_m
+
+        w13_weight = quant_info.w13_weight
+        w2_weight = quant_info.w2_weight
+        w13_scale_b = quant_info.w13_scale_b
+        w13_scale_t = quant_info.w13_scale_t
+        w2_scale_b = quant_info.w2_scale_b
+        w2_scale_t = quant_info.w2_scale_t
+
+        hidden_states_device = running_state["hidden_states_device"]
+        scale_block_size = 128
+
+        # GroupGemm-0
+        num_groups, m, _ = hidden_states.shape
+        n = w13_weight.size(1)
+        gateup_output = torch.empty(
+            (num_groups, m, n), device=hidden_states_device, dtype=torch.bfloat16
+        )
+
+        deep_gemm_wrapper.grouped_gemm_nt_fp4fp8_masked(
+            (hidden_states, hidden_states_scale),
+            (w13_weight, w13_scale_b, w13_scale_t),
+            gateup_output,
+            masked_m,
+            expected_m,
+        )
+        dispose_tensor(hidden_states)
+        dispose_tensor(hidden_states_scale)
+
+        # Act
+        if self.config.activation == "situ":
+            down_input, down_input_scale = _varlen_deep_gemm_situ_mul_quant(
+                gateup_output,
+                masked_m,
+                group_size=scale_block_size,
+                topk=self.config.top_k,
+                beta=self.config.gemm1_alpha,
+                linear_beta=self.config.gemm1_clamp_limit,
+            )
+        else:
+            down_input, down_input_scale = _varlen_deep_gemm_silu_mul_quant(
+                gateup_output,
+                masked_m,
+                group_size=scale_block_size,
+                topk=self.config.top_k,
+                swiglu_limit=self.swiglu_limit,
+                swizzle=self.use_swizzle,
+                gemm1_alpha=self.config.gemm1_alpha,
+                gemm1_clamp_limit=self.config.gemm1_clamp_limit,
+            )
+        del gateup_output
+
+        # GroupGemm-1
+        n = w2_weight.shape[1]
+        with use_symmetric_memory(
+            get_tp_group(), disabled=not is_allocation_symmetric()
+        ):
+            down_output = torch.empty(
+                (num_groups, m, n), device=hidden_states_device, dtype=torch.bfloat16
+            )
+
+        deep_gemm_wrapper.grouped_gemm_nt_fp4fp8_masked(
+            (down_input, down_input_scale),
+            (w2_weight, w2_scale_b, w2_scale_t),
+            down_output,
+            masked_m,
+            expected_m,
+        )
+
+        return down_output
+
     def _run_masked_bf16_gemm(
         self,
         runner_input: DeepGemmRunnerInput,
@@ -1226,6 +1330,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         )
         from sglang.kernels.ops.quantization.int8_kernel import (
             per_token_quant_int8,
+            per_token_quant_int8_masked_pack,
         )
 
         hidden_states = runner_input.hidden_states
@@ -1245,9 +1350,18 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         gateup_output = torch.empty(
             (num_groups, m, n), device=hidden_states_device, dtype=torch.bfloat16
         )
+        activation_is_packed = self.use_fused_quant or getattr(
+            quant_info, "use_packed_int8_dispatch", False
+        )
+        if activation_is_packed:
+            gateup_input = hidden_states
+        elif self.use_masked_int8_pack:
+            # Pack the scales in the same kernel and skip the unused expert rows.
+            gateup_input = per_token_quant_int8_masked_pack(hidden_states, masked_m)
+        else:
+            gateup_input = per_token_quant_int8(hidden_states)
         deep_gemm_wrapper.grouped_gemm_nt_int8int8bf16_masked(
-            hidden_states if self.use_fused_quant
-            else per_token_quant_int8(hidden_states),
+            gateup_input,
             (w13_weight, w13_scale),
             gateup_output,
             masked_m,
@@ -1264,14 +1378,34 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         down_output = torch.empty(
             (num_groups, m, n), device=hidden_states_device, dtype=torch.bfloat16
         )
-        deep_gemm_wrapper.grouped_gemm_nt_int8int8bf16_masked(
+        down_gemm_overlap_args = running_state.get("down_gemm_overlap_args", None)
+        if down_gemm_overlap_args is None:
+            gemm_overlap_args_dict = {}
+        else:
+            down_gemm_overlap_args.start_event.record()
+            max_block_n = 128
+            gemm_overlap_args_dict = {
+                "overlap_args": down_gemm_overlap_args,
+                "max_block_n": max_block_n,
+            }
+        # if self.config.gemm1_clamp_limit is not None:
+        #     gemm_overlap_args_dict["clamp_limit"] = self.config.gemm1_clamp_limit
+        #     down_input = per_token_quant_int8(down_input)
+
+        deep_gemm_return_value = deep_gemm_wrapper.grouped_gemm_nt_int8int8bf16_masked(
             down_input,
             (w2_weight, w2_scale),
             down_output,
             masked_m,
             expected_m,
+            **gemm_overlap_args_dict,
         )
 
+        meta_overlap_args = running_state.get("meta_overlap_args", None)
+        if meta_overlap_args is not None:
+            block_m, threshold = deep_gemm_return_value
+            meta_overlap_args["block_m"] = block_m
+            meta_overlap_args["threshold"] = threshold
         return down_output
 
     @property
@@ -1911,7 +2045,7 @@ def _varlen_deep_gemm_silu_mul_quant(
 
     # Only explicit precision requests opt additional callers into this kernel;
     # the generic fused quantizer rounds its SiLU intermediates to BF16.
-    if swiglu_limit is not None or swizzle or silu_mul_keep_fp32:
+    if swizzle or silu_mul_keep_fp32:
         assert N % 4 == 0 and G % 4 == 0 and D // 8 >= E, (
             "DSV4 JIT activation requires N % 4 == 0, G % 4 == 0 and "
             f"D // 8 >= num_experts, got N={N} G={G} D={D} E={E}"
@@ -1939,6 +2073,37 @@ def _varlen_deep_gemm_silu_mul_quant(
         )
         if packed_ue8m0:
             down_input_scale = down_input_scale.transpose(-1, -2)
+        return down_input, down_input_scale
+
+    if (
+        is_maca()
+        and envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get()
+        and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+    ):
+        from mcoplib.op import (
+            fused_silu_mul_dq_mask_quant_fp8_nopack as _mcoplib_silu_mul_mask_quant,
+        )
+
+        column_major_scales = envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
+        down_input = torch.empty(
+            (E, N, D), device=hidden_states_device, dtype=torch.float8_e4m3fn
+        )
+        down_input_scale = torch.empty(
+            (E, G, N) if column_major_scales else (E, N, G),
+            device=hidden_states_device,
+            dtype=torch.float32,
+        )
+        if column_major_scales:
+            down_input_scale = down_input_scale.transpose(-1, -2)
+        _mcoplib_silu_mul_mask_quant(
+            down_input,
+            down_input_scale,
+            gateup_output,
+            masked_m,
+            group_size,
+            swiglu_limit,
+            *([True] if column_major_scales else []),
+        )
         return down_input, down_input_scale
 
     # Default plain-silu path: the unified JIT masked fused quant. It allocates

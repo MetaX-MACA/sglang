@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 from abc import ABC
@@ -255,7 +256,8 @@ class AttentionBackend(ABC):
         Here, we need to redo the computation of all metadata of the attention backend
         that depends on tree mask and position buffers.
         """
-        raise NotImplementedError()
+        pass
+        # raise NotImplementedError()
 
     @debug_kernel_api
     def forward(

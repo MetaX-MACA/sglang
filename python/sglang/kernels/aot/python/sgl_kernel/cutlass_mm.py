@@ -1,17 +1,22 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from typing import Optional
 
 import torch
 from sgl_kernel.platform import is_maca
 
 
-def _scaled_mm(a, b, scale_a, scale_b, out_dtype, bias):
+def _scaled_mm(a, b, scale_a, scale_b, out_dtype, bias, out=None):
     maca = is_maca()
     if maca and out_dtype != torch.bfloat16:
         raise NotImplementedError(
             "MACA W8A8 GEMM requires BF16 output: mctlassEx does not support FP16 output"
         )
 
-    out = torch.empty((*a.shape[:-1], b.shape[-1]), device=a.device, dtype=out_dtype)
+    if out is None:
+        out = torch.empty((*a.shape[:-1], b.shape[-1]), device=a.device, dtype=out_dtype)
+    else:
+        assert out.shape == (*a.shape[:-1], b.shape[-1]) and out.dtype == out_dtype
+        assert out.device == a.device and out.is_contiguous()
     if not maca:
         torch.ops.sgl_kernel.cutlass_scaled_mm.default(
             out, a, b, scale_a, scale_b, bias
@@ -86,9 +91,10 @@ def cutlass_scaled_mm(
     scale_b: torch.Tensor,
     out_dtype: torch.dtype,
     bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """INT8 GEMM with per-token activation and per-channel weight scales."""
     assert a.ndim == b.ndim == 2 and a.shape[1] == b.shape[0]
     assert out_dtype in (torch.bfloat16, torch.float16)
     assert bias is None or (bias.numel() == b.shape[1] and bias.dtype == out_dtype)
-    return _scaled_mm(a, b, scale_a, scale_b, out_dtype, bias)
+    return _scaled_mm(a, b, scale_a, scale_b, out_dtype, bias, out)

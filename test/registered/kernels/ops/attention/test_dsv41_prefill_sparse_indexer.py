@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """The DeepGEMM two-level indexer on the dense prefill path against the torch
 block selection and the dense implementation of the same protocol."""
 

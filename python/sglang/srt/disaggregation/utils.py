@@ -1,5 +1,8 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
+import logging
+import os
 import random
 from collections import deque
 from contextlib import nullcontext
@@ -27,6 +30,8 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils import is_npu
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.base.conn import KVArgs, StateType
@@ -188,14 +193,80 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
                 polls[i] = int(KVPoll.Transferring)
 
 
+_POLL_PAD_CAPACITY = int(os.getenv("SGLANG_DISAGG_POLL_CAPACITY", "2048"))
+_POLL_STRICT = os.getenv("SGLANG_DISAGG_POLL_STRICT", "0") == "1"
+_POLL_PAD_VALUE = 255  # "unknown", neutral under ReduceOp.MIN
+
+
 def _all_reduce_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
-    """MIN-reduce poll states so no rank commits ahead of its peers."""
+    """MIN-reduce poll states so no rank commits ahead of its peers.
+
+    COLLECTIVE SAFETY
+    -----------------
+    Every rank in ``group`` must issue exactly the same number of collectives,
+    in the same order, with the same tensor shape per scheduler tick. All call
+    sites therefore invoke this unconditionally (no early return on an empty
+    queue), and the tensor is padded to a fixed capacity so that differing
+    per-rank queue lengths cannot change the wire shape either.
+
+    Without both invariants a single rank can skip or shorten one all_reduce,
+    every later collective is then off by one, and the group hangs forever
+    (gloo/nccl have no default timeout).
+    """
     if dist.get_world_size(group) == 1:
         return polls
 
-    tensor_to_reduce = torch.tensor(polls, dtype=torch.uint8, device="cpu")
+    n = len(polls)
+    if n > _POLL_PAD_CAPACITY:
+        raise RuntimeError(
+            f"DISAGG poll list length {n} exceeds SGLANG_DISAGG_POLL_CAPACITY="
+            f"{_POLL_PAD_CAPACITY}; increase that env var"
+        )
+
+    buf = [int(p) for p in polls] + [_POLL_PAD_VALUE] * (_POLL_PAD_CAPACITY - n)
+    tensor_to_reduce = torch.tensor(buf, dtype=torch.uint8, device="cpu")
     dist.all_reduce(tensor_to_reduce, op=dist.ReduceOp.MIN, group=group)
-    return tensor_to_reduce.tolist()
+    out = tensor_to_reduce.tolist()[:n]
+
+    if _POLL_STRICT:
+        # Same number of collectives on every rank, so this probe is safe.
+        count = torch.tensor([n], dtype=torch.int64, device="cpu")
+        dist.all_reduce(count, op=dist.ReduceOp.MAX, group=group)
+        if int(count[0]) != n:
+            logger.error(
+                "DISAGG poll queue length diverged across ranks: local=%d max=%d "
+                "(a rank is dropping/keeping a request differently)",
+                n,
+                int(count[0]),
+            )
+    return out
+
+
+def collective_min_max_int(value: int, group: dist.ProcessGroup):
+    """Return (min, max) of ``value`` across ``group`` using ONE collective.
+
+    Used purely for divergence detection: every caller in the event loop runs on
+    every rank exactly once per tick, so the shape/order invariant holds.
+    """
+    if group is None or dist.get_world_size(group) == 1:
+        return int(value), int(value)
+    t = torch.tensor([int(value), -int(value)], dtype=torch.int64, device="cpu")
+    dist.all_reduce(t, op=dist.ReduceOp.MIN, group=group)
+    return int(t[0].item()), -int(t[1].item())
+
+
+def log_divergence_if_any(name: str, value: int, group: dist.ProcessGroup) -> None:
+    """Loudly report helper for the queue-length invariant."""
+    lo, hi = collective_min_max_int(value, group)
+    if lo != hi:
+        logger.error(
+            "DISAGG DIVERGENCE %s differs across ranks: min=%d max=%d. "
+            "A rank-local decision changed the queue contents; the next "
+            "collective will pair different ranks and hang.",
+            name,
+            lo,
+            hi,
+        )
 
 
 def poll_and_all_reduce(
@@ -844,6 +915,50 @@ def compute_mamba_state_slice_blocks(
         src_off += src_sub
         dst_off += dst_sub
     return blocks
+
+
+def resolve_linear_state_shards(
+    *,
+    prefill_attn_tp_size: int,
+    prefill_attn_tp_rank: int,
+    prefill_attn_cp_size: int,
+    prefill_attn_cp_rank: int,
+    decode_attn_tp_size: int,
+    decode_tp_rank: int,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Map a prefill TP/CP head shard to decode TP; return None for disjoint ranges."""
+    values = {
+        "prefill_attn_tp_size": prefill_attn_tp_size,
+        "prefill_attn_cp_size": prefill_attn_cp_size,
+        "decode_attn_tp_size": decode_attn_tp_size,
+    }
+    for name, value in values.items():
+        if value <= 0:
+            raise ValueError(f"{name} must be positive, got {value}")
+
+    src_shard_size = prefill_attn_tp_size * prefill_attn_cp_size
+    src_shard_rank = prefill_attn_cp_rank * prefill_attn_tp_size + prefill_attn_tp_rank
+    dst_shard_size = decode_attn_tp_size
+    dst_shard_rank = decode_tp_rank % decode_attn_tp_size
+
+    if not 0 <= src_shard_rank < src_shard_size:
+        raise ValueError(
+            f"Prefill linear-state shard rank {src_shard_rank} is outside "
+            f"[0, {src_shard_size})"
+        )
+    if max(src_shard_size, dst_shard_size) % min(src_shard_size, dst_shard_size):
+        raise ValueError(
+            "Linear-state shard sizes must divide each other, got "
+            f"prefill={src_shard_size}, decode={dst_shard_size}"
+        )
+
+    if src_shard_size >= dst_shard_size:
+        overlaps = src_shard_rank * dst_shard_size // src_shard_size == dst_shard_rank
+    else:
+        overlaps = dst_shard_rank * src_shard_size // dst_shard_size == src_shard_rank
+    if not overlaps:
+        return None
+    return src_shard_size, src_shard_rank, dst_shard_size, dst_shard_rank
 
 
 def compute_mamba_state_slice_byte_blocks(

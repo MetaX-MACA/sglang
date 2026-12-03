@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -909,6 +910,10 @@ class ChatCompletionRequest(BaseModel):
         "models that expose a maximum-effort tier above 'high'; models that don't "
         "support it treat it the same as 'high'.",
     )
+    # Internal flag set by OpenAIServingChat when a GLM-5.3 request carries
+    # enable_thinking=false / reasoning_effort=none (mapped to "low"). Tells the
+    # response path to stop emitting reasoning_content. Not part of the API.
+    glm53_reasoning_disabled: bool = False
     task: Optional[
         Literal["action", "query", "authority", "domain", "title", "read_url"]
     ] = Field(

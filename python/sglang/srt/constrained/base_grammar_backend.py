@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -72,6 +73,11 @@ class BaseGrammarObject:
 
     def rollback(self, k: int):
         raise NotImplementedError()
+
+    def try_accept_tokens(self, tokens: List[int]) -> bool:
+        """Accept all of ``tokens`` if the grammar allows them; otherwise leave the
+        state untouched and return False. Backends that cannot probe return False."""
+        return False
 
     def is_terminated(self):
         return False

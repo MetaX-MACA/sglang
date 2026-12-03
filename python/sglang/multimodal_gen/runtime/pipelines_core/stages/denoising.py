@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 # SPDX-License-Identifier: Apache-2.0
@@ -2309,6 +2310,19 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
             cfg_parallel=server_args.enable_cfg_parallel,
         )
 
+    def _next_ab_plan_epoch(self, step_index: int) -> int:
+        """Serial that increments once per request so AB plan caches reset.
+
+        The AB attention impls cache per-layer sampling plans keyed by the
+        anchor step; a new request (warmup or real) must not reuse the
+        previous request's plans even when the step indices repeat. Every
+        request starts at step_index 0, which is exactly the per-request
+        boundary.
+        """
+        if step_index == 0:
+            self._ab_epoch = getattr(self, "_ab_epoch", 0) + 1
+        return getattr(self, "_ab_epoch", 0)
+
     def _build_attn_metadata(
         self,
         i: int,
@@ -2433,6 +2447,30 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                 prompt_length=prompt_length,
                 cache=cache,
                 calculate_density=False,  # only need density when doing head load balancing
+            )
+        elif self.attn_backend.get_enum() == AttentionBackendEnum.AB_ATTN:
+            ab_cfg = server_args.attention_backend_config or {}
+            patch_size = server_args.pipeline_config.dit_config.patch_size
+            if isinstance(patch_size, list):
+                patch_size = tuple(patch_size)
+            if isinstance(patch_size, int):
+                patch_size_t = getattr(
+                    server_args.pipeline_config.dit_config, "patch_size_t", None
+                )
+                if patch_size_t is not None:
+                    patch_size = (patch_size_t, patch_size, patch_size)
+            attn_metadata = self.attn_metadata_builder.build(
+                step_index=i,
+                current_timestep=(
+                    int(timestep_value) if timestep_value is not None else 0
+                ),
+                raw_latent_shape=batch.raw_latent_shape,
+                patch_size=patch_size,
+                dense_steps=ab_cfg.get("ab_dense_steps", 10),
+                dense_layers=ab_cfg.get("ab_dense_layers", -1),
+                refresh_interval=ab_cfg.get("ab_refresh_interval", 4),
+                sample_pages=ab_cfg.get("ab_sample_pages", 64),
+                plan_epoch=self._next_ab_plan_epoch(i),
             )
         elif self.attn_backend.get_enum() == AttentionBackendEnum.VMOBA_ATTN:
             moba_params = server_args.attention_backend_config.moba_config.copy()

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Packed GLM/DeepSeek DSA cache rows: quantized NoPE, FP32 scales, BF16 RoPE.
 
 The packed row has 512 quantized NoPE bytes followed by four FP32 scales.

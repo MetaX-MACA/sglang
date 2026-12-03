@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2025 XunhaoLai. All rights reserved.
 
 from typing import Optional
@@ -11,7 +12,6 @@ from sglang.srt.utils import is_gfx95_supported
 from ..common.utils import (
     check_sparse_kv_fp8,
     get_cu_seqblocks,
-    robust_allocator,
     sparse_out_dtype,
     unit_scale,
 )
@@ -22,6 +22,23 @@ def _sparse_subk(block_size_k: int) -> int:
     if "metax" in torch.__version__:
         return min(64, block_size_k)
     return 64 if is_gfx95_supported() and block_size_k == 128 else 0
+
+
+def _prune_subtile_configs(configs, nargs, **kwargs):
+    if "metax" not in torch.__version__:
+        return configs
+    block_size = kwargs["BLOCK_SIZE_K"]
+    small_warp_shape = (
+        kwargs["BLOCK_SIZE_Q"] == 1
+        and nargs["gqa_group_size"] == 16
+        and block_size == 64
+    )
+    return [
+        c
+        for c in configs
+        if block_size % c.kwargs["SUB_K"] == 0
+        and (c.num_warps not in (1, 2) or small_warp_shape)
+    ]
 
 
 @triton.heuristics(
@@ -43,38 +60,49 @@ def _sparse_subk(block_size_k: int) -> int:
 @triton.autotune(
     # Keep the additional configs on gfx95; gfx942 retains the original set.
     configs=[
-        *([triton.Config({}, num_warps=nw, num_stages=ns) for nw in (2, 4, 8) for ns in (1, 2)] if "metax" in torch.__version__ else [
-        # CDNA sub-tiled MFMA configs; NVIDIA's Triton rejects these launch kwargs.
         *(
-            [
-                triton.Config(
-                    {"matrix_instr_nonkdim": 16, "kpack": 2},
-                    num_warps=1,
-                    num_stages=1,
-                ),
-                triton.Config(
-                    {"matrix_instr_nonkdim": 16, "kpack": 2},
-                    num_warps=2,
-                    num_stages=1,
-                ),
+            [triton.Config({"SUB_K": 16}, num_warps=nw, num_stages=1) for nw in (1, 2)]
+            + [
+                triton.Config({"SUB_K": sk}, num_warps=nw, num_stages=ns)
+                for sk in (16, 32, 64)
+                for nw in (4, 8)
+                for ns in (1, 2)
             ]
-            if is_gfx95_supported()
-            else []
+            if "metax" in torch.__version__
+            else [
+                # CDNA sub-tiled MFMA configs; NVIDIA's Triton rejects these launch kwargs.
+                *(
+                    [
+                        triton.Config(
+                            {"matrix_instr_nonkdim": 16, "kpack": 2},
+                            num_warps=1,
+                            num_stages=1,
+                        ),
+                        triton.Config(
+                            {"matrix_instr_nonkdim": 16, "kpack": 2},
+                            num_warps=2,
+                            num_stages=1,
+                        ),
+                    ]
+                    if is_gfx95_supported()
+                    else []
+                ),
+                *[
+                    triton.Config({}, num_warps=nw, num_stages=ns)
+                    for nw in (2, 4, 8)
+                    for ns in (2, 3, 4)
+                ],
+            ]
         ),
-        *[
-            triton.Config({}, num_warps=nw, num_stages=ns)
-            for nw in (2, 4, 8)
-            for ns in (2, 3, 4)
-        ],
-        ]),
     ],
     key=[
-        # "BLOCK_SIZE_Q",
-        # "BLOCK_SIZE_K",
+        "BLOCK_SIZE_Q",
+        "BLOCK_SIZE_K",
         "qk_head_dim",
         "v_head_dim",
         "gqa_group_size",
     ],
+    prune_configs_by={"early_config_prune": _prune_subtile_configs},
 )
 @triton.jit
 def _gqa_share_sparse_fwd_kernel(
@@ -153,9 +181,8 @@ def _gqa_share_sparse_fwd_kernel(
     q_block_len = tl.load(cu_seqblocks_q + pid_b + 1) - q_block_start
     seq_len = tl.load(seq_lens + pid_b)
     prefix_len = tl.load(prefix_lens + pid_b)
-    sid = (
-        tl.load(slot_ids + pid_b).to(tl.int64) + max_slots
-    ) % max_slots  # safety against negative
+    sid_raw = tl.load(slot_ids + pid_b).to(tl.int64)
+    sid = tl.where(sid_raw < 0, sid_raw + max_slots, sid_raw)
     if pid_q * num_q_loop >= q_block_len:
         return
     real_q_loop = min(num_q_loop, q_block_len - pid_q * num_q_loop)
@@ -245,7 +272,7 @@ def _gqa_share_sparse_fwd_kernel(
                             mask=pos_mask_s,
                             other=0,
                         ).to(tl.int64)
-                    slots_s = (slots_s + max_slots) % max_slots
+                    slots_s = tl.where(slots_s < 0, slots_s + max_slots, slots_s)
                     k_s = tl.load(
                         k_cache_ptr
                         + slots_s[None, :] * stride_ks
@@ -256,6 +283,14 @@ def _gqa_share_sparse_fwd_kernel(
                     )
                     if IS_FP8:
                         k_s = k_s.to(q.dtype)
+                    v_s = tl.load(
+                        v_cache_ptr
+                        + slots_s[:, None] * stride_vs
+                        + pid_kh * stride_vh
+                        + off_vd[None, :] * stride_vd,
+                        mask=pos_mask_s[:, None] & vd_mask[None, :],
+                        other=0.0,
+                    )
                     off_q_s = (
                         tl.arange(0, BLOCK_SIZE_Q)[:, None]
                         + pid_q_j * BLOCK_SIZE_Q
@@ -273,14 +308,6 @@ def _gqa_share_sparse_fwd_kernel(
                     p_s = tl.exp2(qk_s - m_ij[:, None])
                     l_ij = tl.sum(p_s, axis=1)
                     acc_o = acc_o * tl.exp2(m_i - m_ij)[:, None]
-                    v_s = tl.load(
-                        v_cache_ptr
-                        + slots_s[:, None] * stride_vs
-                        + pid_kh * stride_vh
-                        + off_vd[None, :] * stride_vd,
-                        mask=pos_mask_s[:, None] & vd_mask[None, :],
-                        other=0.0,
-                    )
                     if IS_FP8:
                         v_s = v_s.to(q.dtype)
                     p_s = p_s.to(v_s.dtype)
@@ -308,7 +335,9 @@ def _gqa_share_sparse_fwd_kernel(
                         mask=pos_mask,
                         other=0,
                     ).to(tl.int64)
-                slots = (slots + max_slots) % max_slots  # safety against negative
+                slots = tl.where(
+                    slots < 0, slots + max_slots, slots
+                )  # safety against negative
                 # k shape: [BLOCK_SIZE_KD, BLOCK_SIZE_K] (transposed for tl.dot)
                 k = tl.load(
                     k_cache_ptr
@@ -324,6 +353,15 @@ def _gqa_share_sparse_fwd_kernel(
                     # caches), no-op with fp8 Q (fp8 attn-GEMM mode) so tl.dot runs
                     # fp8x8. Compiled out when the cache is bf16.
                     k = k.to(q.dtype)
+                # paged load V
+                v = tl.load(
+                    v_cache_ptr
+                    + slots[:, None] * stride_vs
+                    + pid_kh * stride_vh
+                    + off_vd[None, :] * stride_vd,
+                    mask=pos_mask[:, None] & vd_mask[None, :],
+                    other=0.0,
+                )
                 # compute qk
                 qk = tl.zeros(
                     (BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32
@@ -343,15 +381,6 @@ def _gqa_share_sparse_fwd_kernel(
                 # scale acc_o
                 acc_o_scale = tl.exp2(m_i - m_ij)
                 acc_o = acc_o * acc_o_scale[:, None]
-                # paged load V
-                v = tl.load(
-                    v_cache_ptr
-                    + slots[:, None] * stride_vs
-                    + pid_kh * stride_vh
-                    + off_vd[None, :] * stride_vd,
-                    mask=pos_mask[:, None] & vd_mask[None, :],
-                    other=0.0,
-                )
                 if IS_FP8:
                     # Cast V to the compute dtype: widening with bf16/fp16 Q (so
                     # `p.to(v.dtype)` keeps P in the compute dtype), no-op with fp8
@@ -376,6 +405,7 @@ def _gqa_share_sparse_fwd_kernel(
             order=(2, 1, 0),
         )
         tl.store(o_ptrs, acc_o.to(o_ptr.dtype.element_ty), boundary_check=(0, 1, 2))
+
 
 @torch.no_grad()
 def flash_prefill_with_gqa_share_sparse(
@@ -487,7 +517,11 @@ def flash_prefill_with_gqa_share_sparse(
         o.stride(2),
         req_to_token.stride(0),
         BLOCK_SIZE_Q=BLOCK_SIZE_Q,
-        SUB_K=_sparse_subk(BLOCK_SIZE_K),
+        **(
+            {}
+            if "metax" in torch.__version__
+            else {"SUB_K": _sparse_subk(BLOCK_SIZE_K)}
+        ),
         BLOCK_SIZE_K=BLOCK_SIZE_K,
         USE_TMA=use_tma,
         IS_FP8=is_fp8,

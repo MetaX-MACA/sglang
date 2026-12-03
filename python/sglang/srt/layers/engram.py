@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Engram: gated n-gram hash memory added to the hc residual stream.
 
 The token map, hash multipliers and prime layout must match
@@ -14,7 +15,7 @@ import mmap
 import os
 import re
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import numpy as np
@@ -53,6 +54,9 @@ from sglang.srt.models.deepseek_common.online_rotation import (
 from sglang.srt.runtime_context import get_model, get_parallel, get_serving
 from sglang.srt.utils import add_prefix, is_cuda, is_maca, load_library_fn
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.engram_sharing.shard import SharedEngramShard
 
 logger = logging.getLogger(__name__)
 # MADV_HUGEPAGE is part of the Linux userspace ABI (value 14), but some Python
@@ -592,7 +596,7 @@ class _HostTable:
         if layout not in ("shared", "per_rank"):
             raise ValueError(
                 f"Invalid SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT={layout!r}; expected "
-                "'shared' or 'per_rank'"
+                "'shared', 'per_rank' or 'node_shared_per_rank'"
             )
         self.layout = layout
         self.nbytes = nbytes
@@ -625,7 +629,10 @@ class _HostTable:
         if layout == "per_rank":
             # Cached checkpoint pages, left by a previous server or by the loader,
             # make the 512 MiB huge-page faults fall back, so empty them first.
-            _drop_page_cache_once("before pre-faulting the per-rank shard")
+            # Page cache is node-wide: only the node leader drops it, others wait.
+            if self.group.local_rank == 0:
+                _drop_page_cache_once("before pre-faulting the per-rank shard")
+            self.group.barrier()
             np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
         if layout == "shared":
             # Every rank holds the fd before rank 0 continues; the /proc path only
@@ -726,8 +733,8 @@ class EngramEmbedding(nn.Module):
 
     Rows are sharded over the TP group in device memory; with
     SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE they live in host memory instead, as
-    one shared copy or one shard per rank (see _HostTable). Loading is sharded
-    in every layout: a rank writes only its own row range.
+    a full shared table or one shard per TP rank. With node_shared_per_rank,
+    corresponding ranks in colocated instances map the same read-only shard.
     """
     _DTYPE_MAP = {
         0: (torch.float8_e4m3fn, torch.float8_e8m0fnu,  FP8_BLOCK_SIZE),
@@ -745,7 +752,7 @@ class EngramEmbedding(nn.Module):
         self.use_int8 = use_int8
         w_dtype, s_dtype, block_size = self._DTYPE_MAP[use_int8]
         self.quant_block_size = block_size
-        self.host_table: Optional[_HostTable] = None
+        self.host_table: _HostTable | SharedEngramShard | None = None
         if envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get():
             self._init_host_table(num_embeddings, dim, layer_id)
         else:
@@ -762,6 +769,43 @@ class EngramEmbedding(nn.Module):
         layout = envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get()
         n = num_embeddings if layout == "shared" else self.rows
         w_dtype, s_dtype, block_size = self._DTYPE_MAP[self.use_int8]
+        if layout == "node_shared_per_rank":
+            if not _is_maca:
+                raise RuntimeError(
+                    "node_shared_per_rank is currently supported on MACA"
+                )
+            from sglang.srt.layers.engram_sharing.shard import (
+                SharedEngramShard,
+                rank_numa_nodes,
+            )
+
+            shapes = {"weight": (n, dim), "scale": (n, dim // block_size)}
+            dtypes = {"weight": w_dtype, "scale": s_dtype}
+            tp_rank = get_parallel().tp_rank
+            if n:
+                self.host_table = SharedEngramShard(
+                    model_path=get_model().model_path,
+                    revision=get_model().revision,
+                    layer=layer_id,
+                    rank=tp_rank,
+                    tp_size=self.tp_size,
+                    row_start=self.row_start,
+                    shapes=shapes,
+                    dtypes=dtypes,
+                    block_size=block_size,
+                    socket_path=envs.SGLANG_DSV41_ENGRAM_BROKER_SOCKET.get(),
+                    nodes=rank_numa_nodes(
+                        envs.SGLANG_DSV41_ENGRAM_NUMA_NODES.get(), self.tp_size, tp_rank
+                    ),
+                )
+            # Loaders inspect parameter shapes before the broker publishes both
+            # components. The placeholders use one CPU element each.
+            for name, shape in shapes.items():
+                storage = torch.zeros((), dtype=dtypes[name], device="cpu").expand(
+                    shape
+                )
+                setattr(self, name, nn.Parameter(storage, requires_grad=False))
+            return
         w_bytes = n * dim
         s_bytes = n * (dim // block_size) * s_dtype.itemsize
         self.host_table = _HostTable(
@@ -782,6 +826,15 @@ class EngramEmbedding(nn.Module):
 
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         rows = slice(self.row_start, self.row_start + self.rows)
+        if self.host_table is not None and self.host_table.layout == "node_shared_per_rank":
+            if param is self.weight:
+                part = "weight"
+            elif param is self.scale:
+                part = "scale"
+            else:
+                raise ValueError("Unknown shared Engram parameter")
+            self.host_table.load(part, loaded_weight[rows])
+            return
         if self._shared:
             param.data[rows].copy_(loaded_weight[rows])
         else:
@@ -792,7 +845,10 @@ class EngramEmbedding(nn.Module):
     def finish_load(self, label: str):
         """Collective in the shared layout: every rank calls it after loading."""
         if self.host_table is not None:
-            self.host_table.finish_load(label)
+            if self.host_table.layout == "node_shared_per_rank":
+                self.host_table.finish(self, label)
+            else:
+                self.host_table.finish_load(label)
 
     def forward(
         self,

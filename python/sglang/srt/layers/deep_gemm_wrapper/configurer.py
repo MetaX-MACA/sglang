@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import logging
 
 from sglang.srt.environ import envs
@@ -66,18 +67,18 @@ DEEPGEMM_NEED_TMA_ALIGNED_SCALES = not (DEEPGEMM_SCALE_UE8M0 or _is_maca or _is_
 
 
 def _supports_paged_sparse_mqa_logits() -> bool:
-    if not DEEPGEMM_BLACKWELL:
-        return False
-    if dsv4_index_cache_kind().is_int8:
-        # The int8 index cache would need an int8 sparse paged MQA-logits
-        # kernel; DeepGEMM does not expose one yet, so the candidate sparse
-        # table falls back to the dense blocks.
-        logger.info(
-            "int8 paged sparse MQA logits are not implemented; "
-            "the candidate indexer falls back to dense blocks"
-        )
+    if (not DEEPGEMM_BLACKWELL) and (not _is_maca):
         return False
     import deep_gemm
+
+    if dsv4_index_cache_kind().is_int8 and is_maca():
+        return all(
+            callable(getattr(deep_gemm, name, None))
+            for name in (
+                "get_paged_sparse_mqa_logits_metadata",
+                "int8_paged_sparse_mqa_logits",
+            )
+        )
 
     return all(
         callable(getattr(deep_gemm, name, None))

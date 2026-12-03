@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -110,6 +111,23 @@ class XGrammarGrammar(BaseGrammarObject):
     def rollback(self, k: int):
         self.matcher.rollback(k)
         self.accepted_tokens = self.accepted_tokens[:-k]
+
+    def try_accept_tokens(self, tokens: List[int]) -> bool:
+        if self.is_terminated():
+            return False
+        current_token = self.current_token
+        accepted = 0
+        for token in tokens:
+            # A rejected token leaves the xgrammar matcher state unchanged.
+            if not self.matcher.accept_token(token):
+                if accepted:
+                    self.rollback(accepted)
+                self.current_token = current_token
+                return False
+            self.accepted_tokens.append(token)
+            self.current_token = token
+            accepted += 1
+        return True
 
     def is_terminated(self):
         return self.matcher.is_terminated()

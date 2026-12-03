@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """FlashInfer-based kernels for GDN (Gated Delta Network) linear attention.
 
 Both SM90 and SM100 use the same pool layout: [pool, HV, V, K] (K-last).
@@ -123,18 +124,21 @@ def _get_flashinfer_gdn_kernels():
                 gated_delta_rule_decode_pretranspose,
                 gated_delta_rule_mtp,
             )
-            # from flashinfer.gdn_kernels.gdn_decode_bf16_state import (
-            #     gated_delta_rule_mtp as gated_delta_rule_mtp_bf16,
-            # )
+            # The MACA wheel exposes the FP32-state MTP API in gdn_decode.
+            # Its NVIDIA-only BF16-state module is not packaged.
+            gated_delta_rule_mtp_bf16 = None
+            if not is_maca():
+                from flashinfer.gdn_kernels.gdn_decode_bf16_state import (
+                    gated_delta_rule_mtp as gated_delta_rule_mtp_bf16,
+                )
             from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
             _flashinfer_chunk_gated_delta_rule = chunk_gated_delta_rule
             _flashinfer_gated_delta_rule_mtp = gated_delta_rule_mtp
-            # _flashinfer_gated_delta_rule_mtp_bf16 = gated_delta_rule_mtp_bf16
-            _flashinfer_gated_delta_rule_mtp_bf16 = None
+            _flashinfer_gated_delta_rule_mtp_bf16 = gated_delta_rule_mtp_bf16
             _flashinfer_gated_delta_rule_decode = gated_delta_rule_decode_pretranspose
             _flashinfer_gdn_available = (
-                (is_cuda() and torch.cuda.get_device_capability()[0] >= 9) or (is_maca())
+                (is_cuda() and torch.cuda.get_device_capability()[0] >= 9) or is_maca()
             )
             if _flashinfer_gdn_available:
                 logger.info("FlashInfer GDN kernels loaded successfully")
@@ -195,7 +199,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # The SM120 chunked-prefill kernel only accepts float32 initial
         # states; SM100 accepts the state-pool dtype directly.
         self._prefill_needs_fp32_state = sm_major >= 12
-        self.supports_target_verify = sm_major in (9, 10)
+        self.supports_target_verify = sm_major in (9, 10) or is_maca()
         self._aligned_input_buffers: dict[tuple, torch.Tensor] = {}
         self._aligned_parameter_cache: dict[
             tuple, tuple[torch.Tensor, torch.Tensor]
@@ -548,7 +552,13 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             if num_state_checkpoints > 0
             else None
         )
-        output_fi, output_state_fi = self._prefill_fn(
+        prefill_fn = self._prefill_fn
+        prefill_kwargs = {}
+        # Request segment final states when the wrapper cannot emit checkpoints.
+        if is_maca() and num_state_checkpoints > 0:
+            prefill_fn = self._prefill_with_checkpoints_maca
+            prefill_kwargs["checkpoint_indices"] = kwargs.get("state_checkpoint_indices")
+        output_fi, output_state_fi = prefill_fn(
             q=q_fi,
             k=k_fi,
             v=v_fi,
@@ -564,6 +574,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             state_checkpoints=state_checkpoints,
             checkpoint_cu_starts=state_checkpoint_cu_starts,
             checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
+            **prefill_kwargs,
         )
 
         # Write back state to pool
@@ -579,6 +590,56 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # Match Triton's [1, checkpoints, H, V, K] intermediate-state layout.
         h = state_checkpoints.unsqueeze(0) if state_checkpoints is not None else None
         return core_attn_out, None, h
+
+    def _prefill_with_checkpoints_maca(
+        self, *, q, k, v, g, beta, scale, initial_state, output_final_state,
+        cu_seqlens, use_qk_l2norm_in_kernel, output, output_state,
+        state_checkpoints, checkpoint_cu_starts, checkpoint_every_n_tokens,
+        checkpoint_indices=None,
+    ):
+        # The FLA prefill wrapper exposes only the final state. End a segment
+        # at each tracked checkpoint and leave unused checkpoint slots alone.
+        if output is None:
+            output = torch.empty_like(v)
+        offsets = cu_seqlens.tolist()
+        checkpoint_offsets = checkpoint_cu_starts.tolist()
+        # Tracking supplies offsets into the packed checkpoint buffer.
+        selected = (
+            set(checkpoint_indices.tolist())
+            if checkpoint_indices is not None else None
+        )
+        for row, (begin, end) in enumerate(zip(offsets, offsets[1:])):
+            state = initial_state[row : row + 1]
+            first, last = checkpoint_offsets[row : row + 2]
+            if last - first != (end - begin) // checkpoint_every_n_tokens:
+                raise ValueError("MACA GDN checkpoint count does not match the plan")
+            # Map each segment end to its checkpoint slot.
+            boundaries = {
+                begin + (index - first + 1) * checkpoint_every_n_tokens: index
+                for index in range(first, last)
+                if selected is None or index in selected
+            }
+            start = begin
+            for stop in sorted(set(boundaries) | {end}):
+                if stop == start:
+                    continue
+                segment_cu = cu_seqlens.new_tensor([0, stop - start])
+                # Carry the final state into the next segment without replay.
+                segment_output, state = self._prefill_fn(
+                    q=q[start:stop], k=k[start:stop], v=v[start:stop],
+                    g=g[start:stop], beta=beta[start:stop], scale=scale,
+                    initial_state=state.contiguous(), output_final_state=True,
+                    cu_seqlens=segment_cu,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                    output=output[start:stop],
+                    output_state=torch.empty_like(state),
+                )
+                output[start:stop].copy_(segment_output)
+                if stop in boundaries:
+                    state_checkpoints[boundaries[stop]].copy_(state[0])
+                start = stop
+            output_state[row].copy_(state[0])
+        return output, output_state
 
     # ---- target_verify (MTP) ----
 

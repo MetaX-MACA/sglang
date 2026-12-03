@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import logging
@@ -66,6 +67,7 @@ from sglang.srt.state_capturer.indexer_topk import (
 )
 from sglang.srt.utils import BumpAllocator, is_maca
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils import BumpAllocator,get_bool_env_var
 
 logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
@@ -107,7 +109,7 @@ def _uses_dcp_sharded_mla(attn, forward_batch: ForwardBatch) -> bool:
     return is_dcp_mla_decode_phase(forward_batch) or (
         get_parallel().dcp_enabled
         and attn.current_attention_backend == "flashmla"
-        and attn.kv_cache_dtype == "int8"
+        and attn.kv_cache_dtype in ("int8", "fp8_e4m3", "fp8_e5m2")
         and forward_batch.forward_mode.is_extend_without_speculative()
     )
 
@@ -121,7 +123,39 @@ if _is_cuda:
         from mctlassEx import ScaledGEMM
         from sgl_kernel import scaled_int8_quant
 
-        scaled_gemm_int8 = ScaledGEMM()
+        _scaled_gemm_int8 = ScaledGEMM()
+
+        def _scaled_gemm_int8_fake_impl(
+            M: int,
+            N: int,
+            K: int,
+            A: torch.Tensor,
+            B: torch.Tensor,
+            C: torch.Tensor,
+            scale_a: torch.Tensor,
+            scale_b: torch.Tensor,
+            bias: Optional[torch.Tensor],
+        ) -> None:
+            return
+
+        @register_custom_op(
+            mutates_args=["C"], fake_impl=_scaled_gemm_int8_fake_impl
+        )
+        def scaled_gemm_int8(
+            M: int,
+            N: int,
+            K: int,
+            A: torch.Tensor,
+            B: torch.Tensor,
+            C: torch.Tensor,
+            scale_a: torch.Tensor,
+            scale_b: torch.Tensor,
+            bias: Optional[torch.Tensor],
+        ) -> None:
+            gemm_shapes = [M, N, K]
+            _scaled_gemm_int8(gemm_shapes, A, B, C, scale_a, scale_b, bias)
+            return
+
     try:
         from sglang.kernels.ops.gemm import bmm_fp8
     except:
@@ -322,7 +356,11 @@ class DeepseekMLAForwardMixin:
         # block; also suppresses the duplicate split/rope on that path.
         self._q8kv8_qprep_overlap_pending = False
         attention_output_gate = (
-            self.prepare_attention_output_gate(hidden_states)
+            self.prepare_attention_output_gate(
+                hidden_states[2]
+                if isinstance(hidden_states, tuple) and len(hidden_states) == 3
+                else hidden_states
+            )
             if hasattr(self, "prepare_attention_output_gate")
             else None
         )
@@ -343,6 +381,15 @@ class DeepseekMLAForwardMixin:
         if q_replicate_active:
             # force standard absorb so the full-head w_kc bmm runs
             fuse_bmm_attention = False
+        if isinstance(hidden_states, tuple):
+            q_len = hidden_states[0].shape[0]
+            q_input = torch.empty([q_len, self.num_local_heads, self.kv_lora_rank + self.qk_rope_head_dim],
+                                dtype=torch.bfloat16, device=hidden_states[0].device)
+        else:
+            q_len = hidden_states.shape[0]
+            q_input = hidden_states.new_empty(
+                q_len, self.num_local_heads, self.kv_lora_rank + self.qk_rope_head_dim
+            )
         q_lora = None
         topk_indices = None
         q_nope = None
@@ -362,7 +409,12 @@ class DeepseekMLAForwardMixin:
 
             # overlap qk norm
             overlap_qk_norm = envs.OVERLAP_QK_NORM.get()
-            if overlap_qk_norm and self.alt_stream is not None and get_is_capture_mode():
+            if (
+                overlap_qk_norm
+                and self.alt_stream is not None
+                and not envs.MX_DISABLE_INDEXER_ALT_STREAM.get()
+                and get_is_capture_mode()
+            ):
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
                 q = self.q_a_layernorm(q)
@@ -376,11 +428,12 @@ class DeepseekMLAForwardMixin:
             # q_lora needed by indexer
             if self.use_dsa:
                 if q_lora is None:
-                    q_lora = q
+                    q_lora = q[2] if isinstance(q, tuple) and len(q) == 3 else q
 
             # overlap q_b_proj and indexer during decode
             if (
                 self.alt_stream is not None
+                and not envs.MX_DISABLE_INDEXER_ALT_STREAM.get()
                 and get_is_capture_mode()
                 and forward_batch.forward_mode.is_decode_or_idle()
                 and q_lora is not None
@@ -393,7 +446,9 @@ class DeepseekMLAForwardMixin:
                     q = self.q_b_proj_forward(q)
                 if self.should_run_indexer(prev_topk_indices):
                     topk_indices = self.indexer(
-                        x=hidden_states,
+                        x=hidden_states[2]
+                        if isinstance(hidden_states, tuple) and len(hidden_states) == 3
+                        else hidden_states,
                         q_lora=q_lora,
                         positions=positions,
                         forward_batch=forward_batch,
@@ -410,7 +465,10 @@ class DeepseekMLAForwardMixin:
                 k_nope = k_nope.unsqueeze(1)
                 if q_replicate_active:
                     # full-head Q from the gathered weight (skips Q all-gather)
-                    q = torch.nn.functional.linear(q, self.q_b_proj_qrep_weight).view(
+                    q = torch.nn.functional.linear(
+                        q[2] if isinstance(q, tuple) and len(q) == 3 else q,
+                        self.q_b_proj_qrep_weight,
+                    ).view(
                         -1,
                         self.num_local_heads * get_parallel().attn_dcp_size,
                         self.qk_head_dim,
@@ -439,6 +497,7 @@ class DeepseekMLAForwardMixin:
                     and _ENABLE_DSA_Q8KV8_BORN_FP8_Q
                     and fusion_plan is None
                     and self.alt_stream is not None
+                    and not envs.MX_DISABLE_INDEXER_ALT_STREAM.get()
                     and q_lora is not None
                     and self.rotary_emb is not None
                 ):
@@ -468,7 +527,10 @@ class DeepseekMLAForwardMixin:
                 if q_lora is not None:
                     if self.should_run_indexer(prev_topk_indices):
                         topk_indices = self.indexer(
-                            x=hidden_states,
+                            x=hidden_states[2]
+                            if isinstance(hidden_states, tuple)
+                            and len(hidden_states) == 3
+                            else hidden_states,
                             q_lora=q_lora,
                             positions=positions,
                             forward_batch=forward_batch,
@@ -789,7 +851,7 @@ class DeepseekMLAForwardMixin:
 
             flashmla_dcp_decode = (
                 self.current_attention_backend == "flashmla"
-                and self.kv_cache_dtype == "int8"
+                and self.kv_cache_dtype in ("int8", "fp8_e4m3", "fp8_e5m2")
                 and _uses_dcp_sharded_mla(self, forward_batch)
             )
             attn = self.attn_mqa_for_dcp_decode if flashmla_dcp_decode else self.attn_mqa
@@ -925,7 +987,9 @@ class DeepseekMLAForwardMixin:
                 device=attn_output.device,
             )
             scaled_gemm_int8(
-                [num_tokens, v_head_dim, kv_lora],
+                num_tokens,
+                v_head_dim,
+                kv_lora,
                 attn_output_quant_val,
                 self.w_vc,
                 attn_bmm_output,

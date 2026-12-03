@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Kimi-K3 multimodal model: KimiLinear text backbone + MoonViT3d vision tower.
 # Based on kimi_linear.py with K3-specific features:
 #   - Attention Residual (attn_res_block_size)
@@ -87,7 +88,11 @@ from sglang.srt.managers.schedule_batch import (
     MultimodalDataItem,
     MultimodalInputs,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    PPProxyTensors,
+    compute_local_num_token_non_padded,
+)
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
@@ -1204,10 +1209,8 @@ class KimiK3MoE(nn.Module):
             return False
         if self.gate.e_score_correction_bias is None:
             return False
-        # K3 calls self.topk() without a padding mask or EPLB dispatch info, so
-        # select_experts' post-processing collapses to the capture hook and the
-        # recorder -- both of which build_precomputed_topk_output runs. Bail out
-        # if that ever stops holding rather than silently dropping the remap.
+        # The merged EP front masks padded rows before calling the capture
+        # hook and recorder. All other TopK post-processing must be a no-op.
         if not precomputed_topk_postprocess_is_noop(cfg):
             return False
         if get_exec().deterministic.enable_deterministic_inference:
@@ -1232,7 +1235,9 @@ class KimiK3MoE(nn.Module):
             and self._routing_contract_ok
         )
 
-    def _ep_front(self, hidden_states: torch.Tensor):
+    def _ep_front(
+        self, hidden_states: torch.Tensor, valid_token_count: Optional[torch.Tensor]
+    ):
         """Merged front: returns ``(topk_output, routed_input)``, or None when the
         shape is not covered and the caller should run the unmerged path."""
         if not self._ep_front_eligible:
@@ -1271,9 +1276,29 @@ class KimiK3MoE(nn.Module):
                 self.layer_idx,
                 hidden_states.shape[0],
             )
+        if valid_token_count is not None:
+            rows = torch.arange(i.shape[0], device=i.device)
+            padding = rows[:, None] >= valid_token_count
+            i.masked_fill_(padding, -1)
+            w.masked_fill_(padding, 0.0)
         return build_precomputed_topk_output(w, i, cfg, self.layer_idx), routed
 
-    def _ep_front_overlap(self, hidden_states: torch.Tensor):
+    def _select_topk(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        valid_token_count: Optional[torch.Tensor],
+    ):
+        if valid_token_count is not None and hidden_states.shape[0] == 0:
+            return self.topk.empty_topk_output(hidden_states.device)
+        topk_output = self.topk(
+            hidden_states, router_logits, num_token_non_padded=valid_token_count
+        )
+        return topk_output
+
+    def _ep_front_overlap(
+        self, hidden_states: torch.Tensor, valid_token_count: Optional[torch.Tensor]
+    ):
         """Overlap the exact fp32 gate+top-k with the latent down projection.
 
         The side stream is joined before returning. It is then free for the
@@ -1297,8 +1322,9 @@ class KimiK3MoE(nn.Module):
         self.alt_stream.wait_stream(current_stream)
         with torch.cuda.stream(self.alt_stream):
             router_logits = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
-
+            topk_output = self._select_topk(
+                hidden_states, router_logits, valid_token_count
+            )
         routed_input, _ = self.routed_expert_down_proj(hidden_states)
         current_stream.wait_stream(self.alt_stream)
         # Top-k tensors were allocated on alt_stream but are consumed by the
@@ -1399,6 +1425,7 @@ class KimiK3MoE(nn.Module):
         hidden_states: torch.Tensor,
         *,
         prefix_sum: Optional[torch.Tensor],
+        valid_token_count: Optional[torch.Tensor],
     ) -> torch.Tensor:
         """Front section with three separate GEMMs, each reading
         hidden_states: shared-expert MLP, router gate, latent down-proj."""
@@ -1508,9 +1535,9 @@ class KimiK3MoE(nn.Module):
 
         # Front: gate + TopK (+ latent down-proj when merged). Strategy table:
         # kernels/ops/moe/moe_front.py.
-        routed_input = self._ep_front(hidden_states)
+        routed_input = self._ep_front(hidden_states, valid_token_count)
         if routed_input is None and not fine_grained_overlap:
-            routed_input = self._ep_front_overlap(hidden_states)
+            routed_input = self._ep_front_overlap(hidden_states, valid_token_count)
         topk_output = None
         if routed_input is not None:
             topk_output, routed_input = routed_input
@@ -1519,7 +1546,9 @@ class KimiK3MoE(nn.Module):
             # or tiny_gemm_bf16); non-CUDA falls back to F.linear (bf16). The
             # fp32 logits reach the radix router from moe_fused_gate.
             router_logits = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
+            topk_output = self._select_topk(
+                hidden_states, router_logits, valid_token_count
+            )
         if (
             routed_input is None
             and self._attn_tp_sharded_front
@@ -1805,6 +1834,7 @@ class KimiK3MoE(nn.Module):
         *,
         prefix_sum: Optional[torch.Tensor] = None,
         forward_batch: Optional[ForwardBatch] = None,
+        input_on_attn_tp_shard: bool = False,
     ) -> torch.Tensor:
         """A pending prefix_sum is always consumed here: folded into the
         3-way JIT tail add when covered, plain adds otherwise (bit-identical
@@ -1828,10 +1858,37 @@ class KimiK3MoE(nn.Module):
             hidden_states = get_global_dp_buffer(get_parallel().tp_group)
             dp_gather_replicate(hidden_states, local_hidden_states, forward_batch)
             dp_prefix_sum, prefix_sum = prefix_sum, None
+        valid_token_count = None
+        if (
+            forward_batch is not None
+            and get_moe_a2a_backend().is_deepep()
+            and get_platform().is_cuda
+            and get_parallel().attn_cp_size == 1
+        ):
+            attn_tp_size = get_parallel().attn_tp_size
+            if (
+                attn_tp_size == 1
+                or input_on_attn_tp_shard == forward_batch.attn_tp_sequence_sharded
+            ):
+                valid_token_count = forward_batch.moe_num_token_non_padded()
+            else:
+                # The standard residual path and uneven-row fallback can
+                # retain the full batch even when the runner localized its count.
+                valid_token_count = forward_batch.global_num_token_non_padded
+                if valid_token_count is not None and input_on_attn_tp_shard:
+                    valid_token_count = compute_local_num_token_non_padded(
+                        valid_token_count,
+                        hidden_states.shape[0] * attn_tp_size,
+                        sharded=True,
+                    )
         if hidden_states.shape[0] > 0 and self._eligible_for_fused_front:
             out = self._forward_fused(hidden_states, prefix_sum=prefix_sum)
         else:
-            out = self._forward_unfused(hidden_states, prefix_sum=prefix_sum)
+            out = self._forward_unfused(
+                hidden_states,
+                prefix_sum=prefix_sum,
+                valid_token_count=valid_token_count,
+            )
         if use_dp:
             global_out = out
             out = get_local_dp_buffer(_dp_local_buffer_group())
@@ -2452,10 +2509,6 @@ class KimiK3DeltaAttention(nn.Module):
 
         if not forward_batch.logical_forward_mode.is_decode():
             forget_gate = forget_gate.unflatten(-1, (-1, self.head_dim))
-            if not forward_batch.forward_mode.is_target_verify():
-                # Only chunk_kda (extend) wants pre-activated beta; the verify
-                # kernel sigmoids it in-kernel like decode.
-                beta = beta.float().sigmoid()
             forget_gate = forget_gate.unsqueeze(0)
         beta = beta.unsqueeze(0)
 
@@ -3177,9 +3230,17 @@ class KimiK3DecoderLayer(nn.Module):
 
         # ---- MLP (consumes +prefix_sum: MoE folds it into the 3-way tail
         # add, dense adds it after down_proj) ----
-        out = self.mlp(
-            hidden_states, prefix_sum=prefix_sum, forward_batch=forward_batch
-        )
+        if shard_lo >= 0:
+            out = self.mlp(
+                hidden_states,
+                prefix_sum=prefix_sum,
+                forward_batch=forward_batch,
+                input_on_attn_tp_shard=True,
+            )
+        else:
+            out = self.mlp(
+                hidden_states, prefix_sum=prefix_sum, forward_batch=forward_batch
+            )
         if shard_lo >= 0:
             if keep_sharded:
                 return out, None, True

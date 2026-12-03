@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Symmetric-memory ``multimem.st`` all-gather along the hidden (last) dim.
 
@@ -16,6 +17,7 @@ import torch.distributed._symmetric_memory as symm_mem
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
@@ -446,6 +448,40 @@ def recommended_max_tokens(include_prefill: bool, floor: int = 0) -> int:
         return floor
 
 
+
+
+def _tp_clique_peer_ok(tp_group):
+    '''True iff every pair of dies in the TP group is bidirectional P2P.
+    Collective-safe: every rank computes the same boolean via all_reduce on
+    an int flag, so all ranks agree to enable/disable multimem together
+    (avoids partial-rank symm_mem.rendezvous hang on non-clique topologies).'''
+    try:
+        ws = tp_group.world_size
+        if ws <= 1:
+            return True
+        local_ok = 1
+        try:
+            import torch.distributed as dist
+            my_rank = tp_group.rank_in_group
+            cur = torch.cuda.current_device()
+            for peer in range(ws):
+                if peer == my_rank:
+                    continue
+                try:
+                    if not torch.cuda.can_device_access_peer(cur, peer):
+                        local_ok = 0
+                        break
+                except Exception:
+                    local_ok = 0
+                    break
+        except Exception:
+            local_ok = 0
+        t = torch.tensor(local_ok, dtype=torch.int32, device="cuda")
+        dist.all_reduce(t, group=tp_group.device_group, op=dist.ReduceOp.MIN)
+        return int(t.item()) == 1
+    except Exception:
+        return False
+
 class MultimemAllGatherer:
     """Guarded multimem all-gather (last dim) with NCCL fallback; the single
     entry point for every caller. Owns one symmetric buffer built lazily on the
@@ -465,8 +501,12 @@ class MultimemAllGatherer:
     ):
         self._max_tokens = int(max_tokens)
         self._skip_entry_sync = skip_entry_sync
-        # None => always NCCL; _UNINIT => build on first eager call.
-        self._state = self._UNINIT if enabled else None
+        # Use lazy multicast setup unless regular all-gather was requested.
+        self._state = (
+            self._UNINIT
+            if enabled and not envs.SGLANG_DISABLE_MULTIMEM_ALL_GATHER.get()
+            else None
+        )
         if self._state is self._UNINIT:
             # Lazy import avoids a module-load dependency on the distributed facade.
             from sglang.srt.distributed.parallel_state import (
@@ -533,6 +573,11 @@ class MultimemAllGatherer:
 
             tp_group = get_tp_group()
             if tp_group.world_size <= 1:
+                return None
+            if not _tp_clique_peer_ok(tp_group):
+                logger.warning(
+                    "multimem all-gather disabled (TP group not a P2P clique); fallback to NCCL (patch-sglang-p2p)"
+                )
                 return None
             state = create_state(
                 group=tp_group.device_group,

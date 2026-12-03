@@ -1,7 +1,9 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
@@ -84,6 +86,9 @@ class FlashKDAKernel(LinearAttnKernelBase):
     It is prefill-only, bf16, K == V == 128, HV == H (no GVA), and requires the
     safe (bounded) gate (``lower_bound`` set). The non-safe path and sequences
     outside [chunk_size, max_seq_len] fall back to Triton ``chunk_kda``.
+    SGLANG_FLASHKDA_DISABLE_LENGTH_FALLBACK skips only the length heuristic;
+    unbounded gates, speculative decoding and intermediate states still
+    fall back.
     Requires an SM90+ GPU with the ``flash_kda`` package.
     """
 
@@ -188,6 +193,10 @@ class FlashKDAKernel(LinearAttnKernelBase):
         # gate them here rather than relying on the decode/target_verify stubs.
         if is_spec_decode:
             return True
+        # An explicit opt-in bypasses only the performance heuristic, not
+        # the state/gate correctness constraints above or in extend().
+        if envs.SGLANG_FLASHKDA_DISABLE_LENGTH_FALLBACK.get():
+            return False
         # Short sequences (< chunk size) and long sequences (> the crossover
         # where Triton's chunked prefill wins) are faster on Triton. Read the
         # per-request lengths from the CPU-side extend_seq_lens to avoid a

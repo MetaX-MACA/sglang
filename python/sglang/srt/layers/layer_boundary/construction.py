@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -292,8 +293,12 @@ def _bind_stage(declaration, norm, incoming, outgoing, **options):
             declaration.update.at_producer
             and TokenAxis.ATTN_CP
             in edge.produced.layout.sharded - edge.need.layout.sharded
+            and not _gathers_over_attention_cp()
         ):
             raise NotImplementedError("MHC with a gather over attention CP")
+        # DSA/MLA gathers the already-read FFN input, retaining mHC residual
+        # and coefficients on this CP shard. Its output move returns the FFN
+        # contribution to that shard before OutputBoundary applies the update.
         handoff = None
         if declaration.kind is StageKind.ATTENTION:
             handoff = (

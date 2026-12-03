@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """The candidate scheme carried by a DeepGEMM sparse table (SM100): a source
 publishes its blocks with the schedule ``fp8_fp4_paged_sparse_mqa_logits`` needs,
 a consumer scores only those blocks out of the index-K pool."""
@@ -292,7 +293,6 @@ class SparseTableBackend:
             blocks=blocks,
             schedule=schedule,
             phys_blocks=torch.cat(phys_block_chunks),
-            valid_lens=torch.cat(valid_len_chunks),
             ready=ready,
         )
 
@@ -304,14 +304,18 @@ class SparseTableBackend:
         assert published is not None
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         torch.cuda.current_stream().wait_event(published.ready)
-        q_fp4, q_sf = data.query_rows()
+        if data.kind.is_fp4:
+            q, q_sf = data.query_rows()
+        else:
+            q, q_sf = data.query_rows(), None
         logits = sparse_logits(
-            q_fp4,
+            q,
             q_sf,
             data.k_cache,
-            data.weights.to(torch.bfloat16),
+            data.weights,
             published.schedule,
             published.blocks.shape[1],
+            published.valid_lens,
         )
         topk_transform_sparse(
             logits, published.valid_lens, published.phys_blocks, inputs.out_page_indices
@@ -387,6 +391,11 @@ def _row_pair_ids(rows_per_request: List[int], *, device: torch.device) -> torch
 
 
 # TODO(dark): support fusion of publish + topk of publish layer
+def _block_keys_row_bytes(width: int) -> int:
+    width_blocks = (width + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
+    return 4 * ((width_blocks + 3) // 4 * 4)
+
+
 def publish_prefill_table(
     *,
     data: DeepGEMMPrefillData,
@@ -406,7 +415,7 @@ def publish_prefill_table(
     blocks = torch.empty(rows, topk_blocks, dtype=torch.int32, device=device)
     zero_offsets = torch.zeros(rows, dtype=torch.int32, device=device)
     # the block keys read the score rows through 32-byte vectors
-    for tile, logits in score_tiles(data, kv, width_align=8):
+    for tile, logits in score_tiles(data, kv, width_align=8, scratch_bytes=lambda w: (_block_keys_row_bytes(w), 0)):
         lens = data.compress_lens[tile]
         topk_transform_ragged_v2(
             logits,
@@ -427,6 +436,7 @@ def publish_prefill_table(
             out_offsets=zero_offsets[: logits.shape[0]],
             out_indices=blocks[tile],
         )
+        del logits, keys
     return _build_prefill_table(
         blocks=blocks,
         compress_lens=data.compress_lens,
@@ -447,14 +457,19 @@ def select_prefill_table(
     out_positions: torch.Tensor,
 ) -> None:
     rows, heads = data.num_rows, data.num_heads
-    q_fp4, q_sf = data.query_rows()
+    if data.kind.is_fp4:
+        q_fp4, q_sf = data.query_rows()
+        q, q_sf = q_fp4.view(rows, 1, heads, 64), q_sf.view(rows, 1, heads)
+    else:
+        q, q_sf = data.query_rows().view(rows, 1, heads, -1), None
     logits = sparse_logits(
-        q_fp4.view(rows, 1, heads, 64),
-        q_sf.view(rows, 1, heads),
+        q,
+        q_sf,
         k_cache,
-        data.weights.to(torch.bfloat16),
+        data.weights,
         table.schedule,
         table.blocks.shape[1],
+        table.valid_lens,
     )
     # request-relative compressed positions, -1 padded
     topk_transform_sparse(logits, table.valid_lens, table.blocks, out_positions)

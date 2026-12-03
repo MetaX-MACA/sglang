@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """
 Multi-modality utils
 """
@@ -663,6 +664,7 @@ def general_mm_embed_routine(
     placeholder_tokens: Optional[dict[Modality, List[int]]] = None,
     use_deepstack: Dict[Modality, bool] = {},
     feature_dtypes: Optional[Dict[Modality, torch.dtype]] = None,
+    return_input_embeds: bool = False,
     **kwargs,
 ) -> torch.Tensor:
     """
@@ -676,6 +678,7 @@ def general_mm_embed_routine(
         placeholder_tokens: Token IDs for multimodal placeholders
         use_deepstack: Whether to use deepstack embeddings for each modality, default False
         feature_dtypes: Optional per-modality dtypes for preparing CUDA features before cache lookup.
+        return_input_embeds: Return merged embeddings before the language model, for CP input sharding.
         **kwargs: Additional arguments passed to language model
 
     Returns:
@@ -808,6 +811,9 @@ def general_mm_embed_routine(
             input_embeds = forward_batch.input_embeds
     else:
         input_embeds = None
+
+    if return_input_embeds:
+        return input_embeds
 
     with torch.profiler.record_function("sglang.vlm.language_model_prefill"):
         hidden_states = language_model(

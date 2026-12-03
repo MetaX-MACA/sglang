@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -51,7 +52,6 @@ from mcoplib.custom_ops import (
 )
 from sgl_kernel import (
     rms_norm_dynamic_per_token_quant_custom,
-    rms_norm_dynamic_per_group_quant_custom,
 )
 
 # Register mcoplib op as torch.library custom op for torch.compile / PCG.
@@ -495,6 +495,41 @@ def _fp8_static_input_scale(linear) -> Optional[torch.Tensor]:
     return input_scale
 
 
+def mx_can_use_group_fp8_quant(quant_config) -> bool:
+    """The producer must match a group-128 block-FP8 consumer."""
+    from sglang.srt.layers import deep_gemm_wrapper
+
+    return (
+        quant_config is not None
+        and getattr(quant_config, "weight_block_size", None) == [128, 128]
+        and quant_config.get_name() == "fp8"
+        and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+    )
+
+
+def _mx_rms_norm_group_fp8(input, weight, eps, residual=None):
+    """Call the registered op directly; column scales require trans_scale support."""
+    hidden = input.shape[-1]
+    x = input.contiguous().reshape(-1, hidden)
+    r = residual.reshape(-1, hidden) if residual is not None else None
+    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    bf16 = torch.empty_like(x)
+    groups = hidden // 128
+    column = envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
+    op = torch.ops.sgl_kernel.rms_norm_dynamic_per_group_quant.default
+    scale = torch.empty(
+        (groups, x.shape[0]) if column else (x.shape[0], groups),
+        device=input.device, dtype=torch.float32,
+    )
+    if column:
+        scale = scale.transpose(-1, -2)
+    op(
+        q, bf16, x, weight, scale, 128, eps, None, r,
+        *([True] if column else []),
+    )
+    return q, bf16, scale
+
+
 def _is_static_per_tensor_fp8_linear(quant_method, linear) -> bool:
     try:
         from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
@@ -603,19 +638,17 @@ class RMSNorm(BaseFusedOp):
             self.return_quant_tuple
             and envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get()
         ):
+            assert x.shape[-1] % 128 == 0, (
+                "Fused group-FP8 RMSNorm requires hidden size divisible by 128"
+            )
             if residual is not None:
                 if post_residual_addition is not None:
                     residual = residual + post_residual_addition
                 if not residual.is_contiguous():
                     residual = residual.contiguous()
             original_shape = x.shape
-            fp8_out, bf16_out, scales = rms_norm_dynamic_per_group_quant_custom(
-                x,
-                self.weight.data,
-                self.variance_epsilon,
-                torch.float8_e4m3fn,
-                128,
-                residual=residual,
+            fp8_out, bf16_out, scales = _mx_rms_norm_group_fp8(
+                x, self.weight.data, self.variance_epsilon, residual
             )
             quant_tuple = (
                 fp8_out.reshape(original_shape),
@@ -626,20 +659,27 @@ class RMSNorm(BaseFusedOp):
                 return quant_tuple, residual
             return quant_tuple
 
-        if self.fused_quant: 
+        if self.fused_quant:
             if self.packed_quant:
-                packed_out, residual, out, quant_out, quant_scale = \
+                # The mHC path invokes post-attention RMSNorm without carrying
+                # a separate residual tensor.  The packed kernel is an add +
+                # RMSNorm kernel, so use a zero residual in that case to retain
+                # the exact RMSNorm(x) semantics while still producing the
+                # packed DeepEP/DeepGEMM input.
+                has_residual = residual is not None
+                kernel_residual = residual if has_residual else torch.zeros_like(x)
+                packed_out, kernel_residual, out, quant_out, quant_scale = \
                     fused_add_rms_norm_dynamic_per_token_quant_padding_output(
                         x,
-                        residual,
+                        kernel_residual,
                         self.weight.data,
                         self.packed_size,
                         self.variance_epsilon,
                     )
-                if residual is not None:
-                    return (packed_out, out, (quant_out, quant_scale)), residual
-                else:
-                    return (packed_out, out, (quant_out, quant_scale))
+                packed_result = (packed_out, out, (quant_out, quant_scale))
+                if has_residual:
+                    return packed_result, kernel_residual
+                return packed_result
             else:
                 quant_out, out, quant_scale = rms_norm_dynamic_per_token_quant_custom(
                     x.contiguous(),

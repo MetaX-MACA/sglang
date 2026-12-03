@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import functools
@@ -917,7 +918,10 @@ def invoke_fused_moe_kernel(
             assert (
                 per_channel_quant
             ), "int8 quantization only supports channel-wise quantization except for block-wise quantization"
-            A, A_scale = per_token_quant_int8(A)
+            if A.dtype != torch.int8 or A_scale is None:
+                A, A_scale = per_token_quant_int8(A)
+            else:
+                assert A.is_contiguous() and A_scale.shape == (A.shape[0], 1)
         else:
             # activation block-wise int8 quantization
             assert len(block_shape) == 2

@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -158,7 +159,11 @@ def handle_attention_fa3(attn, forward_batch):
 
 
 def handle_attention_flashmla(attn, forward_batch):
-    return _handle_attention_backend(attn, forward_batch, "flashmla")
+    if attn.kv_cache_dtype in ('fp8_e4m3', 'fp8_e5m2'):
+        # FP8 FlashMLA requires MLA-absorbed Q; generic MHA prefill emits raw
+        # 192-dim Q.
+        return _dispatch_mla_subtype(attn, forward_batch)
+    return _handle_attention_backend(attn, forward_batch, 'flashmla')
 
 
 def handle_attention_fa4(attn, forward_batch):
@@ -217,7 +222,7 @@ def handle_attention_dsa(attn, forward_batch):
     backend = get_attn_backend()
     if isinstance(backend, TboAttnBackend):  # if enable tbo, get primary backend
         backend = backend.primary
-    if hasattr(backend, "use_mha") and backend.use_mha:
+    if hasattr(backend, "use_mha") and backend.use_mha and not forward_batch.forward_mode.is_idle():
         return AttnForwardMethod.MHA_ONE_SHOT
     return AttnForwardMethod.MLA
 

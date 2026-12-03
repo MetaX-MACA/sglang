@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Adapted from https://github.com/vllm-project/vllm/tree/main/vllm/model_executor/layers/quantization/compressed_tensors
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
@@ -904,7 +905,9 @@ class CompressedTensorsConfig(QuantizationConfig):
             return CompressedTensorsW8A8Fp8MoE(weight_quant, input_quant)
         elif not _is_npu and self._is_dynamic_token_int8_w8a8(weight_quant, input_quant):
             logger.info_once("Using CompressedTensorsW8A8Int8DynamicMoE")
-            return CompressedTensorsW8A8Int8DynamicMoE(weight_quant, input_quant)
+            return CompressedTensorsW8A8Int8DynamicMoE(
+                weight_quant, input_quant, hf_config=(self.config or {}).get("hf_config")
+            )
         elif self._is_dynamic_token_w8a8(weight_quant, input_quant):
             if _is_npu:
                 logger.info_once("Using NPUCompressedTensorsW8A8Int8DynamicMoE")
@@ -1310,7 +1313,9 @@ class CompressedTensorsFusedMoEMethod(FusedMoEMethodBase):
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
-        return layer.scheme.create_moe_runner(layer, moe_runner_config)
+        layer.scheme.create_moe_runner(layer, moe_runner_config)
+        self.runner = layer.scheme.runner
+        return
 
     def get_triton_quant_info(self, layer: torch.nn.Module):
         return layer.scheme.get_triton_quant_info(layer)
