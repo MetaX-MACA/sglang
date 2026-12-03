@@ -219,9 +219,10 @@ def deep_gemm_fp4_paged_mqa_logits(
     deep_gemm_metadata,
     max_seq_len: int,
     indices: Optional[torch.Tensor] = None,
+    next_n: Optional[int] = None,
 ) -> torch.Tensor:
     """DeepGEMM paged fp4 logits; no hadamard, the reference does not apply one.
-
+    
     With ``indices`` (the request of each query row, see
     :func:`deep_gemm_paged_varlen`) the rows are varlen tokens with per-row
     ``seq_lens`` / ``page_table`` and ``deep_gemm_metadata`` was built with the
@@ -235,15 +236,18 @@ def deep_gemm_fp4_paged_mqa_logits(
     kind = dsv4_index_cache_kind()
     maca = is_maca()
     backend = maca_fp4_mqa_backend() if maca else None
-    if maca and indices is None and q[0].shape[1] > 2:
+    if next_n is None:
+        next_n = q[0].shape[1] if kind.is_fp4 else 1
+    if maca and indices is None and next_n > 2:
         # MACA DeepGEMM supports next_n <= 2. Flatten long DSPARK verify groups
         # into independent queries, retaining request-major order and each
         # token's own causal length.
         if kind.is_fp4:
-            next_n = q[0].shape[1]
             q = tuple(t.flatten(0, 1).unsqueeze(1) for t in q)
-        elif kind.is_int8:
-            next_n = q.shape[1]
+        else:
+            assert q.dim() == 4 and q.shape[1] == next_n, (
+                f"int8 q {tuple(q.shape)} is not [requests, {next_n}, heads, dim]"
+            )
             q = q.flatten(0, 1).unsqueeze(1)
         sl = sl.reshape(-1, 1).contiguous()
         page_table = page_table.repeat_interleave(next_n, dim=0)
@@ -255,6 +259,10 @@ def deep_gemm_fp4_paged_mqa_logits(
             deep_gemm_metadata = get_paged_mqa_logits_metadata(
                 sl, k_cache.shape[1], get_num_sms()
             )
+    if kind.is_int8 and q.dim() == 3:
+        q = q.unsqueeze(1)
+        if sl.dim() == 1:
+            sl = sl.unsqueeze(-1)
     # deep_gemm FP4 paged MQA requires contiguous block_table; DSPARK verify
     # and some slicing paths hand us non-contiguous views.  (eager path: safe copy)
     page_table = page_table.contiguous()

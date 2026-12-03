@@ -298,6 +298,7 @@ class SparseTableBackend:
             metadata.deep_gemm_metadata,
             metadata.max_compressed_seq_len,
             indices=indices,
+            next_n=metadata.rows_per_request,
         )
         main_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(main_stream)
@@ -377,6 +378,7 @@ class SparseTableBackend:
                 plan,
                 metadata.max_compressed_seq_len,
                 indices=indices,
+                next_n=metadata.rows_per_request,
             )
             topk_transform_paged_from_metadata(
                 logits,
