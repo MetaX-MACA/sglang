@@ -100,6 +100,37 @@ def _is_fa3_supported() -> bool:
     return False
 
 
+def flash_attn_varlen_with_maca_sinks(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    softmax_scale: float,
+    window_size: tuple[int, int],
+    sinks: torch.Tensor,
+) -> torch.Tensor:
+    from flash_attn_3.flash_attn_interface import flash_attn_varlen_func
+
+    output, lse = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_k=cu_seqlens,
+        max_seqlen_q=max_seqlen,
+        max_seqlen_k=max_seqlen,
+        softmax_scale=softmax_scale,
+        window_size=window_size,
+        return_attn_probs=True,
+    )[:2]
+    # MACA FA3 lacks 128-dim sink support. A zero-value sink changes only the
+    # softmax denominator, by the factor exp(lse) / (exp(lse) + exp(sink)).
+    gain = torch.sigmoid(lse.float() - sinks.float().unsqueeze(-1))
+    return (output.float() * gain.transpose(0, 1).unsqueeze(-1)).to(output.dtype)
+
+
 @debug_kernel_api
 def flash_attn_with_kvcache(
     q,

@@ -6,6 +6,7 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_maca
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -53,6 +54,7 @@ def _usp_merge_heads_cuda(x: torch.Tensor) -> torch.Tensor:
 def can_use_usp_merge_heads(x: torch.Tensor) -> bool:
     return (
         torch.version.hip is None
+        and not is_maca()
         and x.is_cuda
         and x.dtype in _SUPPORTED_DTYPES
         and x.numel() > 0
