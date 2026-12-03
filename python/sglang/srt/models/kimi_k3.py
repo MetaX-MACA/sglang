@@ -712,14 +712,12 @@ class KimiK3MoE(nn.Module):
         self.layer_idx = layer_idx
         self.alt_stream = alt_stream
         self._dp_attention = is_dp_attention_enabled()
+        # Each TP rank must see the same complete token rows before sharding.
         self._maca_moe_prefill_shard_tail = (
             is_maca()
-            and get_parallel().pp_size == 4
-            and self.tp_size == 8
-            and get_parallel().attn_tp_size == self.tp_size
+            and self.tp_size > 1
             and get_parallel().attn_cp_size == 1
             and not get_parallel().dcp_enabled
-            and not self._dp_attention
             and not require_mlp_sync()
             and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
             and not get_lora().enable_lora
@@ -1935,9 +1933,8 @@ class KimiK3MoE(nn.Module):
         if hidden_states.shape[0] > 0 and self._eligible_for_fused_front:
             shard_tail = (
                 self._maca_moe_prefill_shard_tail
-                and num_tokens == 8192
+                and num_tokens % self.tp_size == 0
                 and hidden_states.dtype == torch.bfloat16
-                and self.fuse_ar_norm
                 and isinstance(self.routed_expert_up_proj, ReplicatedLinear)
                 and isinstance(
                     self.routed_expert_up_proj.quant_method, UnquantizedLinearMethod
@@ -2666,9 +2663,6 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         )
         self._maca_prefill_ragged_short = (
             is_maca()
-            and get_parallel().pp_size == 4
-            and get_parallel().tp_size == 8
-            and get_parallel().attn_tp_size == 8
             and get_parallel().attn_cp_size == 1
             and not get_parallel().dcp_enabled
             and not require_mlp_sync()
@@ -2838,13 +2832,9 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         if (
             batch.forward_mode != ForwardMode.EXTEND
             or batch._original_forward_mode not in (None, ForwardMode.EXTEND)
-            or batch.batch_size not in (3, 4)
-            or batch.extend_num_tokens != 8192
             or batch.spec_info is not None
             or (batch.spec_algorithm is not None and not batch.spec_algorithm.is_none())
-            or batch.attn_dcp_metadata is not None
             or batch.attn_tp_sequence_sharded
-            or batch.defer_logits_to_eager
             or get_is_capture_mode()
             or is_in_tc_piecewise_cuda_graph()
             or is_in_breakable_cuda_graph()
