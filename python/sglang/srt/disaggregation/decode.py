@@ -3484,9 +3484,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             assert len(decode_req.req.output_ids) > 0, decode_req.req.rid
         else:
             if _is_fake_transfer(decode_req.req):
-                committed_output_id = _generate_fake_prefill_handoff_output_id(
-                    decode_req.req
-                )
+                if envs.MX_ENABLE_WARMUP_OUTPUT.get():
+                    committed_output_id = output_id[0].item()
+                else:
+                    committed_output_id = _generate_fake_prefill_handoff_output_id(
+                        decode_req.req
+                    )
             else:
                 committed_output_id = output_id[0].item()
                 customized_info = self.metadata_buffers.get_customized_info(idx)
