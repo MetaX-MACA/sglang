@@ -715,6 +715,8 @@ class Envs:
     SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT = EnvInt(1)
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
+    # A fake Decode peer leaves real GPU KV on the Prefill worker.
+    SGLANG_PD_FAKE_ENABLE_RADIX_CACHE = EnvBool(False)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
     # A wedged RDMA stack fails startup here instead of at the scheduler watchdog.
     SGLANG_DISAGGREGATION_ENGINE_INIT_TIMEOUT = EnvInt(60)

@@ -1749,9 +1749,16 @@ def moe_ep_deepgemm_preprocess(
     output_dtype: torch.dtype = torch.float8_e4m3fn,
     use_mxfp8: bool = False,
     expert_start: int = 0,
+    max_tokens_per_expert: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # For masked grouped GEMM, shape M should be multiple of the block M (current block M: {block_m}) https://github.com/deepseek-ai/DeepGEMM/blob/main/deep_gemm/jit_kernels/m_grouped_gemm.py#L165
     m_max = (hidden_states.size(0) // 256 + 1) * 256
+    if max_tokens_per_expert is not None:
+        # DeepEP normal already returns host-side expert counts (including
+        # alignment padding), an upper bound on each expert's actual rows.
+        if max_tokens_per_expert < 0:
+            raise ValueError("max_tokens_per_expert must be nonnegative")
+        m_max = min(m_max, max(256, ceil_div(max_tokens_per_expert, 256) * 256))
     if (
         envs.SGLANG_OPT_DG_MASKED_M_CAP.get()
         and not torch.cuda.is_current_stream_capturing()

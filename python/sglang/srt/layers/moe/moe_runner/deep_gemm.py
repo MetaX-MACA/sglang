@@ -48,6 +48,7 @@ from sglang.srt.utils import (
     is_hip,
     is_maca,
     is_musa,
+    is_maca,
     is_npu,
 )
 from sglang.srt.distributed import get_tp_group
@@ -420,6 +421,8 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         running_state: dict,
         hooks: Optional[Any] = None,
     ) -> DeepGemmRunnerOutput:
+        if running_state.get("normal_fp4_empty", False):
+            return DeepGemmRunnerOutput(hidden_states=runner_input.hidden_states)
         weight_dtype = quant_info.w13_weight.dtype
         if self.config.silu_mul_keep_fp32 and weight_dtype != torch.float8_e4m3fn:
             raise ValueError("silu_mul_keep_fp32 requires FP8 expert weights")
@@ -1806,16 +1809,47 @@ def pre_permute_deepep_normal_to_deep_gemm(
 ) -> DeepGemmRunnerInput:
     from sglang.kernels.ops.moe.ep_moe_kernels import ep_scatter
 
-    (
-        hidden_states,
-        hidden_states_scale,
-        topk_ids,
-        topk_weights,
-        num_recv_tokens_per_expert,
-        _,
-        _
-    ) = dispatch_output
+    hidden_states = dispatch_output.hidden_states
+    hidden_states_scale = dispatch_output.hidden_states_scale
+    topk_ids = dispatch_output.topk_ids
+    topk_weights = dispatch_output.topk_weights
+    num_recv_tokens_per_expert = dispatch_output.num_recv_tokens_per_expert
     assert runner_config.activation in ("silu", "situ")
+    if dispatch_output.reorder_topk_ids is not None:
+        raise ValueError("DeepGEMM normal dispatch requires token-major activations")
+
+    if is_maca() and quant_info.is_fp4_experts:
+        from sglang.kernels.ops.moe.ep_moe_kernels import moe_ep_deepgemm_preprocess
+
+        if hidden_states.dtype != torch.bfloat16 or hidden_states_scale is not None:
+            raise ValueError("MetaX FP4 normal dispatch requires BF16 activations without scales")
+        # The masked preprocess and post-reorder kernels use flat token rows.
+        # DeepEP outputs may be views into padded receive buffers.
+        hidden_states = hidden_states.contiguous()
+        topk_ids = topk_ids.contiguous()
+        topk_weights = topk_weights.contiguous()
+        running_state["normal_fp4"] = True
+        running_state["hidden_states_shape"] = hidden_states.shape
+        running_state["hidden_states_device"] = hidden_states.device
+        running_state["topk_ids"] = topk_ids
+        running_state["topk_weights"] = topk_weights
+        running_state["normal_fp4_empty"] = hidden_states.shape[0] == 0
+        if hidden_states.shape[0] == 0:
+            return DeepGemmRunnerInput(
+                hidden_states=hidden_states, hidden_states_scale=None,
+                use_masked_gemm=True,
+            )
+        masked_m, expected_m, src2dst, packed, scales = moe_ep_deepgemm_preprocess(
+            topk_ids, runner_config.num_local_experts, hidden_states,
+            runner_config.top_k, quant_info.block_shape,
+            output_dtype=torch.bfloat16,
+            max_tokens_per_expert=max(num_recv_tokens_per_expert, default=0),
+        )
+        running_state["src2dst"] = src2dst
+        return DeepGemmRunnerInput(
+            hidden_states=packed, hidden_states_scale=scales,
+            use_masked_gemm=True, masked_m=masked_m, expected_m=expected_m,
+        )
 
     all_tokens = sum(num_recv_tokens_per_expert)
     running_state["all_tokens"] = all_tokens
@@ -1915,6 +1949,24 @@ def post_permute_deep_gemm_to_deepep_normal(
     hidden_states = runner_output.hidden_states
     topk_ids = running_state["topk_ids"]
     topk_weights = running_state["topk_weights"]
+    if running_state.get("normal_fp4", False):
+        from sglang.kernels.ops.moe.ep_moe_kernels import post_reorder_deepgemm
+
+        gather_out = torch.empty(
+            running_state["hidden_states_shape"],
+            device=running_state["hidden_states_device"],
+            dtype=torch.bfloat16,
+        )
+        if not running_state["normal_fp4_empty"]:
+            # DeepEP normal combine expects routing weights applied exactly once.
+            post_reorder_deepgemm(
+                hidden_states, gather_out, running_state["src2dst"],
+                topk_ids, topk_weights, runner_config.top_k,
+                gather_out.shape[0], gather_out.shape[1], 1.0,
+            )
+        return DeepEPNormalCombineInput(
+            hidden_states=gather_out, topk_ids=topk_ids, topk_weights=topk_weights,
+        )
     output_index = running_state["output_index"]
 
     gather_out = torch.empty(

@@ -4553,7 +4553,8 @@ def _scatter_tail_rows(
     # Rows outside the tail are never read (see _check_late_layer_tail_readers).
     full = rows.new_empty((num_tokens, rows.shape[1]))
     if tail.contiguous_start is not None:
-        full[tail.contiguous_start :].copy_(rows)
+        count = tail.token_indices.numel()
+        full.narrow(0, tail.contiguous_start, count).copy_(rows[:count])
     else:
         full[tail.token_indices] = rows[: tail.token_indices.shape[0]]
     return full
