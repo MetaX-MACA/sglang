@@ -35,6 +35,9 @@ from sglang.srt.model_executor.runner import (
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
     maybe_flashinfer_autotune_speculative_draft,
 )
+from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+    FullCudaGraphBackend,
+)
 from sglang.srt.model_executor.runner_backend.utils import resolve_decode_backend
 from sglang.srt.model_executor.runner_backend_utils import (
     CUDA_GRAPH_CAPTURE_FAILED_MSG,
@@ -284,6 +287,14 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.buffers.share_buffers()
 
         self.backend = resolve_decode_backend(self)
+        self.capture_unseeded_draft = (
+            envs.MX_DRAFT_RECOMPUTE_TOPK_GRAPH.get()
+            and envs.MX_DRAFT_SEED_GRAPH.get()
+            and self.require_mlp_sync
+            and self.buffers.dsa_seed_topk is not None
+            and self.eagle_worker.index_share_for_mtp_iteration
+            and isinstance(self.backend, FullCudaGraphBackend)
+        )
 
         # Capture
         try:
@@ -350,8 +361,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         return torch.int64
 
     def _make_graph_key(self, bs, stream_idx=None, variant_label=None):
-        # EAGLE doesn't use stream_idx / lora variants.
-        return ShapeKey(size=bs)
+        return ShapeKey(size=bs, variant_label=variant_label)
+
+    def _use_unseeded_graph(self, forward_batch: ForwardBatch) -> bool:
+        # The existing DP vote selects the same path on every rank.
+        return self.capture_unseeded_draft and not forward_batch.can_run_dp_draft_cuda_graph
 
     # -----------------------------------------------------------------
     # can_run_graph
@@ -384,7 +398,10 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             is_bs_supported = (
                 is_bs_supported
                 and forward_batch.can_run_decode_cuda_graph
-                and forward_batch.can_run_dp_draft_cuda_graph
+                and (
+                    forward_batch.can_run_dp_draft_cuda_graph
+                    or self._use_unseeded_graph(forward_batch)
+                )
             )
 
         return is_bs_supported
@@ -557,6 +574,23 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 capture_inputs=None,
                 post_warmup_hook=post_warmup_hook,
             )
+            if self.capture_unseeded_draft:
+                def run_unseeded():
+                    # Use the eager first step's real indexer, then reuse its
+                    # top-k for the remaining steps exactly as in draft_forward.
+                    seed = spec_info.dsa_topk_indices
+                    spec_info.dsa_topk_indices = None
+                    try:
+                        return run_once()
+                    finally:
+                        spec_info.dsa_topk_indices = seed
+
+                self.backend.capture_one(
+                    self._make_graph_key(num_seqs, variant_label="unseeded"),
+                    run_unseeded,
+                    capture_inputs=None,
+                    post_warmup_hook=post_warmup_hook,
+                )
 
     def _postprocess_output_to_raw_bs(self, out, raw_bs):
         parent_list, top_scores_index, draft_tokens, draft_probs = (
@@ -753,7 +787,10 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.bs = bs
 
         # Replay via backend
-        shape_key = self._make_graph_key(bs)
+        unseeded = self._use_unseeded_graph(forward_batch)
+        shape_key = self._make_graph_key(
+            bs, variant_label="unseeded" if unseeded else None
+        )
         with device_timer_ctx(self.model_runner.device_timer, "eagle_draft"):
             out = self._replay_graph(shape_key, forward_batch)
         if self.buffers.dsa_seed_topk is not None:
