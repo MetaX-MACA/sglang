@@ -1614,6 +1614,8 @@ class Envs:
     SGLANG_DSV41_TORCH_PREFILL_INDEXER = EnvBool(False)
     # Use the DeepGEMM dense indexer bypassing the SM check.
     SGLANG_DSV41_FORCE_DEEPGEMM_INDEXER = EnvBool(False)
+    # C600-U mHC BF16x3 prefill/verify/draft fast path; 0 restores the original path.
+    SGLANG_DSV41_MHC_BF16X3 = EnvBool(True)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
 

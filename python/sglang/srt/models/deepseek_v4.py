@@ -3320,10 +3320,49 @@ class DeepseekV4DecoderLayer(nn.Module):
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
         stats_stream: Optional[torch.cuda.Stream] = None,
+        *,
+        allow_maca_mhc_stats: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from sglang.kernels.ops.layernorm.mhc import hc_mix_stats, hc_mix_stats_sinkhorn
 
         x_flat = x.flatten(1)
+        if (
+            allow_maca_mhc_stats
+            and envs.SGLANG_DSV41_MHC_BF16X3.get()
+            and self.config.model_type == "deepseek_v41"
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x_flat.is_contiguous()
+            and 0 < x_flat.shape[0] <= 65536
+            and x_flat.shape[1] == 20480
+            and self.hc_mult == 4
+            and hc_fn.is_contiguous()
+            and hc_fn.dtype == torch.float32
+        ):
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+            from sglang.srt.utils import is_maca
+
+            if (
+                is_maca()
+                and torch.cuda.get_device_capability(x.device) == (8, 7)
+                and not is_batch_invariant_mode_enabled()
+            ):
+                from sglang.kernels.ops.layernorm.mhc import (
+                    hc_mix_stats_sinkhorn_bf16x3,
+                    split_bf16_hc_weight,
+                )
+
+                # Approximate FP32 weights with three BF16 terms and use
+                # the native BF16 dot path for C600-U prefill and target verification.
+                return hc_mix_stats_sinkhorn_bf16x3(
+                    x_flat,
+                    split_bf16_hc_weight(hc_fn),
+                    hc_scale,
+                    hc_base,
+                    self.hc_sinkhorn_iters,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                )
 
         if (
             x.is_cuda
@@ -3565,6 +3604,15 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
 
         stats_stream = self._get_hc_stats_stream(hidden_states, forward_batch)
+        mode = forward_batch.forward_mode
+        allow_maca_mhc_stats = (
+            mode.is_extend_without_speculative() and hidden_states.shape[0] >= 32
+        ) or (
+            mode.is_target_verify()
+            and get_parallel().tp_size == 8
+            and get_parallel().attn_dp_size == 1
+            and 12 <= hidden_states.shape[0] <= 384
+        )
         residual = hidden_states
         attn_quantized: Optional[list] = (
             [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
@@ -3576,6 +3624,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             self.hc_attn_scale,
             self.hc_attn_base,
             stats_stream,
+            allow_maca_mhc_stats=allow_maca_mhc_stats,
         )
         x = self._hc_combine(
             hidden_states,
@@ -3697,6 +3746,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             self.hc_ffn_scale,
             self.hc_ffn_base,
             stats_stream,
+            allow_maca_mhc_stats=allow_maca_mhc_stats,
         )
         x = self._hc_combine(
             hidden_states,
