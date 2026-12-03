@@ -893,6 +893,7 @@ class DSparkV4Stage(DeepseekV4DecoderLayer):
             self.hc_attn_scale,
             self.hc_attn_base,
             stats_stream,
+            allow_maca_mhc_stats=True,
         )
         if stats_stream is not None:
             torch.cuda.current_stream().wait_stream(stats_stream)
@@ -909,6 +910,7 @@ class DSparkV4Stage(DeepseekV4DecoderLayer):
             self.hc_ffn_scale,
             self.hc_ffn_base,
             stats_stream,
+            allow_maca_mhc_stats=True,
         )
         if stats_stream is not None:
             torch.cuda.current_stream().wait_stream(stats_stream)
