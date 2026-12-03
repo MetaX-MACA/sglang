@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import logging
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
@@ -690,6 +691,16 @@ class DSparkWorkerV2(BaseSpecWorker):
         batch_output.new_seq_lens = new_seq_lens
         if on_publish is not None:
             on_publish(batch_output.new_seq_lens)
+        if getattr(logits_output, "skip_dspark_prefill_injection", False):
+            # The final chunk injects the real, recomputed SWA tail. Avoid
+            # projecting or writing this intermediate chunk's placeholders.
+            logits_output.hidden_states = None
+            logits_output.hidden_states_token_indices = None
+            batch_output.next_draft_input = make_next_draft_input(
+                bonus_tokens=next_token_ids,
+                new_seq_lens=new_seq_lens,
+            )
+            return batch_output
 
         if logits_output.hidden_states is None:
             raise RuntimeError(

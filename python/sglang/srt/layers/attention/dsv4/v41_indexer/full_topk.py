@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """The full top-k of the ratio-1/2 index layers outside the candidate scheme:
 DeepGEMM on SM100, torch elsewhere."""
 

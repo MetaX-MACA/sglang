@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """CPU contract checks for the MACA 0.5.21 ports, using stubbed GPU operators.
 
 Run directly with Python. These tests execute the production control flow via
@@ -273,29 +274,30 @@ class TestMacaMergeContracts(unittest.TestCase):
 
     def test_dsa_index_cache_dtype_selection_and_storage(self):
         source = "python/sglang/srt/layers/attention/dsa/utils.py"
-        for maca, configured, expected in (
-            (True, None, "int8"),
-            (True, "fp8_e4m3fn", "fp8"),
-            (True, "bf16", "bf16"),
-            (False, None, "fp8"),
-            (False, "int8", "int8"),
+
+        def setting(value):
+            return NS(is_set=lambda: value is not None, get=lambda: value or "int8")
+
+        for maca, configured, legacy, expected in (
+            (True, None, None, "int8"),
+            (True, "fp8_e4m3fn", None, "fp8"),
+            (True, "bf16", None, "bf16"),
+            (False, None, None, "fp8"),
+            (False, None, "int8", "fp8"),
+            (False, "int8", None, "int8"),
+            (True, None, "fp8", "fp8"),
+            (True, "int8", "fp8", "int8"),
         ):
-            with self.subTest(maca=maca, configured=configured):
+            with self.subTest(maca=maca, configured=configured, legacy=legacy):
                 ns = {
-                    "os": os,
                     "is_maca": lambda: maca,
                     "envs": NS(
-                        MX_NSA_INDEXER_CACHE_DTYPE=NS(get=lambda: configured or "int8")
+                        MX_NSA_INDEXER_CACHE_DTYPE=setting(configured),
+                        SGLANG_DSA_INDEX_CACHE_TYPE=setting(legacy),
                     ),
                 }
                 selector = load(source, "get_nsa_index_cache_dtype", ns)
-                env = (
-                    {}
-                    if configured is None
-                    else {"MX_NSA_INDEXER_CACHE_DTYPE": configured}
-                )
-                with patch.dict(os.environ, env, clear=True):
-                    self.assertEqual(selector(), expected)
+                self.assertEqual(selector(), expected)
 
         storage = load(
             source, "get_nsa_index_cache_storage_dtype", {"torch": TorchStub}
@@ -303,6 +305,61 @@ class TestMacaMergeContracts(unittest.TestCase):
         self.assertIs(storage("int8"), DType.INT8)
         self.assertIs(storage("fp8"), DType.UINT8)
         self.assertIs(storage("bf16"), DType.BF16)
+
+    def test_flashmla_receives_packed_kv_flag_after_optional_dequantization(self):
+        flash = Mock()
+        flash.get_mla_metadata.return_value = (object(), None)
+        flash.flash_mla_with_kvcache.return_value = (object(), None)
+        cache, indices, query = MagicMock(), MagicMock(), MagicMock()
+        indices.unsqueeze.return_value.shape = (1, 1, 64)
+        indices.unsqueeze.return_value.__ne__.return_value = Mock()
+        query.view.return_value.shape = (1, 1, 64, 512)
+        query.view.return_value.__getitem__.return_value.shape = (1, 1, 64, 512)
+        for fp8, int8, mma, rope_dim, expected_packed in (
+            (False, True, False, 64, True),
+            (False, True, False, 0, False),
+            (True, False, False, 64, False),
+            (True, False, True, 64, True),
+            (False, False, False, 64, False),
+        ):
+            for optimized in (False, True):
+                with self.subTest(fp8=fp8, int8=int8, mma=mma, optimized=optimized):
+                    dequantize = Mock(return_value=(cache, indices))
+                    forward = load(
+                        "python/sglang/srt/layers/attention/dsa_backend.py",
+                        "_forward_flashmla_kv_maca",
+                        {
+                            "torch": Mock(),
+                            "_support_fp8_mma": lambda _: mma,
+                            "_dequantize_selected_kv_cache_for_flashmla_kv": dequantize,
+                            "get_bool_env_var": lambda *a, **kw: optimized,
+                        },
+                        owner="DeepseekSparseAttnBackend",
+                    )
+                    backend = NS(
+                        dsa_kv_cache_store_fp8=fp8,
+                        dsa_kv_cache_store_int8=int8,
+                        qk_rope_head_dim=rope_dim,
+                        kv_lora_rank=512,
+                        flashmla_kv_num_q_heads=64,
+                        real_page_size=64,
+                        dsa_index_topk=64,
+                    )
+                    with patch.dict(sys.modules, {"flash_mla": flash}):
+                        forward(
+                            backend, query, cache, 512, 1.0,
+                            NS(tp_q_head_num=64, head_dim=512),
+                            NS(dsa_cache_seqlens_int32=None), indices,
+                        )
+                    self.assertEqual(
+                        dequantize.called, (fp8 and not mma) or (int8 and rope_dim == 0)
+                    )
+                    kwargs = flash.flash_mla_with_kvcache.call_args.kwargs
+                    self.assertEqual(kwargs["is_fp8_kvcache"], expected_packed)
+                    self.assertEqual(
+                        "indices_all_valid_per_q" in kwargs,
+                        optimized,
+                    )
 
     def test_precomputed_flashmla_contract_in_fused_and_fallback_replay(self):
         precomputed_type = load(

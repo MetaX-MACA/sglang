@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
@@ -70,6 +71,8 @@ class StandardDispatchOutput(NamedTuple):
     # either a (q, scale) pair (per-token-group-128 fp8, q rows padded to a
     # multiple of 4) or an ``Mxfp8RoutedInputPreQuant``.
     hidden_states_pre_quant: Optional[Tuple] = None
+    # MX_FUSE_MOE_SUM_ADD: shared-expert output fused into the top-k reduction.
+    shared_output: Optional[torch.Tensor] = None
 
     @property
     def format(self) -> DispatchOutputFormat:

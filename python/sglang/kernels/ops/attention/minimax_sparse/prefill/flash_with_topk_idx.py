@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2025 XunhaoLai. All rights reserved.
 """Standalone prefill sparse-attention kernels (bf16 / fp16 only).
 
@@ -11,7 +12,7 @@ attend only to the selected top-k blocks with the main head.
 No fp8, no sglang, no project utils. Paged KV via ``req_to_token`` / ``slot_ids``.
 """
 
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 import triton
@@ -35,6 +36,27 @@ _MAX_PER_PAGE_SLOT_UNROLL = 2
 # --------------------------------------------------------------------------- #
 # Step 1: score + (optional) index-head attention, with in-kernel top-k score  #
 # --------------------------------------------------------------------------- #
+def _prune_index_configs(configs, nargs, **kwargs):
+    """Keep the large score-only tile limited to the measured C600-U shape."""
+    score_only_target = (
+        kwargs["DISABLE_INDEX_VALUE"]
+        and nargs["block_size"] == 64
+        and nargs["num_heads"] == 4
+        and nargs["gqa_group_size"] == 4
+        and nargs["qk_head_dim"] == 128
+    )
+    return [
+        config
+        for config in configs
+        if (
+            config.kwargs.get("BLOCK_SIZE_Q") != 128
+            or config.kwargs.get("BLOCK_SIZE_K") != 64
+            or config.num_warps != 4
+            or score_only_target
+        )
+    ]
+
+
 @triton.heuristics(
     {
         "BLOCK_SIZE_KD": lambda args: triton.next_power_of_2(args["qk_head_dim"]),
@@ -67,13 +89,22 @@ _MAX_PER_PAGE_SLOT_UNROLL = 2
         triton.Config(
             {"BLOCK_SIZE_Q": 128, "BLOCK_SIZE_K": 32}, num_warps=8, num_stages=1
         ),
+        # Score-only 4:1 index on C600-U; pruned for other shapes.
+        triton.Config(
+            {"BLOCK_SIZE_Q": 128, "BLOCK_SIZE_K": 64}, num_warps=4, num_stages=1
+        ),
     ],
     key=[
+        "num_heads",
+        "gqa_group_size",
         "qk_head_dim",
         "v_head_dim",
         "block_size",
         "use_gumbel_topk",
+        "SCORE_TYPE",
+        "DISABLE_INDEX_VALUE",
     ],
+    prune_configs_by={"early_config_prune": _prune_index_configs},
 )
 @triton.jit
 def _flash_attn_fwd_with_block_score_kernel(
@@ -294,7 +325,11 @@ def _flash_attn_fwd_with_block_score_kernel(
             noise = tl.clamp(noise, min=1e-9, max=1 - 1e-9)  # avoid log(0)
             noise = -tl.log(-tl.log(noise)) * 1.4426950409
             score = score + noise
-        tl.store(s_ptrs, tl.reshape(score, (BLOCK_SIZE_Q, 1)).to(score_ptr.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(
+            s_ptrs,
+            tl.reshape(score, (BLOCK_SIZE_Q, 1)).to(score_ptr.dtype.element_ty),
+            boundary_check=(0, 1),
+        )
         # advance score ptr to next bsk-block column
         s_ptrs = tl.advance(s_ptrs, (0, 1))
     if not DISABLE_INDEX_VALUE:
@@ -312,6 +347,33 @@ def _flash_attn_fwd_with_block_score_kernel(
         tl.store(o_ptrs, acc_o.to(o_ptr.dtype.element_ty), boundary_check=(0, 1))
 
 
+def _prune_topk_configs(configs, nargs, **kwargs):
+    one_warp_target = (
+        nargs["sample_interval"] == 1
+        and nargs["block_size"] == 64
+        and nargs["topk"] == 16
+        and nargs["init_blocks"] == 0
+        and nargs["local_blocks"] == 1
+    )
+    if one_warp_target:
+        return [
+            config
+            for config in configs
+            if config.kwargs.get("BLOCK_SIZE_K") == 64
+            and config.num_warps == 1
+            and config.num_stages == 1
+        ]
+    return [
+        config
+        for config in configs
+        if not (
+            config.kwargs.get("BLOCK_SIZE_K") == 64
+            and config.num_warps == 1
+            and config.num_stages == 1
+        )
+    ]
+
+
 @triton.heuristics({"BLOCK_SIZE_T": lambda args: triton.next_power_of_2(args["topk"])})
 @triton.autotune(
     configs=[
@@ -319,11 +381,17 @@ def _flash_attn_fwd_with_block_score_kernel(
         triton.Config({"BLOCK_SIZE_K": 256}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_SIZE_K": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_SIZE_K": 128}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_SIZE_K": 64}, num_warps=1, num_stages=1),
         triton.Config({"BLOCK_SIZE_K": 64}, num_warps=2, num_stages=2),
     ],
     key=[
-        "topk"
-    ],  # topk gates BLOCK_SIZE_K validity (assert BLOCK_SIZE_K > topk)
+        "sample_interval",
+        "block_size",
+        "topk",
+        "init_blocks",
+        "local_blocks",
+    ],
+    prune_configs_by={"early_config_prune": _prune_topk_configs},
 )
 @triton.jit
 def _topk_index_kernel(

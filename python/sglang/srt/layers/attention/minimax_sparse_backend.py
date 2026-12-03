@@ -1,7 +1,10 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
+import copy
 import logging
 import os
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional, Tuple
 
@@ -111,6 +114,12 @@ def _quant_q_fp8(q: torch.Tensor, q_scale: Optional[float]) -> torch.Tensor:
     return q.to(torch.float8_e4m3fn)
 
 
+@dataclass
+class MiniMaxSparseLinearVerifyMetadata:
+    seq_lens: torch.Tensor
+    req_pool_indices: torch.Tensor
+
+
 class MiniMaxSparseAttnBackend(AttentionBackend):
     def __init__(self, runner: ModelRunner):
         assert isinstance(runner.token_to_kv_pool, MiniMaxSparseKVPool)
@@ -146,6 +155,7 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
         # Plain Python int so it is safe inside CUDA graphs (no .item() at graph time).
         self._max_seqlen_q: int = 1
         self._max_seqlen_k: int = 1
+        self._linear_verify_metadata: Optional[MiniMaxSparseLinearVerifyMetadata] = None
 
         # NPU: per-forward cached metadata for the triton paths (rebuilt each forward).
         self._prefill_meta: Optional[SimpleNamespace] = None
@@ -160,8 +170,12 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
         self._decode_seq_lens_i32_cg: dict[int, torch.Tensor] = {}
         self._verify_meta_cg: dict[tuple, SimpleNamespace] = {}
 
-        self.block_size_q = 2 if is_maca() else 1
-        self.block_size_k = 32 if is_maca() else sparse_cfg["sparse_block_size"]
+        if self.is_npu or (is_maca() and envs.SGLANG_DISABLE_MSA.get()):
+            self.block_size_q = 2
+            self.block_size_k = 32
+        else:
+            self.block_size_q = 1
+            self.block_size_k = sparse_cfg["sparse_block_size"]
         if "sparse_init_block" in sparse_cfg:
             self.init_blocks = sparse_cfg["sparse_init_block"]
         else:
@@ -190,8 +204,8 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
         else:
             self._loc_mapping = None
 
-        # MSA (fmha_sm100) is SM100-only; fall back to the Triton sparse path when
-        # the kernel is unavailable or its constraints don't hold.
+        # FMHA MSA supports Blackwell and MetaX; retain the Triton fallback
+        # when the installed kernel or its constraints are unavailable.
         if self.is_npu:
             self.use_msa = False
             # Prime the native sparse op probe before cuda-graph capture.
@@ -224,7 +238,7 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 not envs.SGLANG_DISABLE_MSA.get()
                 and self.hisparse_coordinator is None
                 and msa_available()
-                and self.block_size_k == 128
+                and self.block_size_k in (32, 128)
                 and self.kv_pool.page_size == self.block_size_k
                 and self.topk_blocks in (4, 8, 16, 32)
                 and (not _main_kv_is_fp8 or _msa_fp8_ok)
@@ -233,13 +247,13 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 not self.use_msa
                 and not envs.SGLANG_DISABLE_MSA.get()
                 and msa_available()
-                and self.block_size_k == 128
+                and self.block_size_k in (32, 128)
                 and self.kv_pool.page_size != self.block_size_k
             ):
                 logger.warning(
                     "MiniMax-M3 MSA decode disabled: page_size=%d != sparse block size "
-                    "%d. Pass --page-size 128 (with an attention backend that allows it, "
-                    "e.g. fa4 or trtllm_mha) to enable the faster MSA kernel; falling "
+                    "%d. Match --page-size to the sparse block size (with an attention "
+                    "backend that allows it) to enable the MSA kernel; falling "
                     "back to the Triton sparse path.",
                     self.kv_pool.page_size,
                     self.block_size_k,
@@ -251,6 +265,12 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 runner.model_config.num_attention_heads // get_parallel().attn_tp_size
             )
             self.num_kv_heads = self.kv_pool.main_pool.head_num
+            num_idx_heads = max(
+                sparse_cfg["sparse_num_index_heads"] // get_parallel().attn_tp_size, 1
+            )
+            self._msa_topk = self.topk_blocks * max(
+                num_idx_heads // self.num_kv_heads, 1
+            )
             self._msa_nb_max = (
                 self.max_context_len + self.block_size_k - 1
             ) // self.block_size_k
@@ -275,6 +295,7 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
 
         spec = get_spec()
         self.speculative_num_draft_tokens = spec.speculative_num_draft_tokens
+        self.speculative_eagle_topk = spec.speculative_eagle_topk
         _decode_cuda_graph = not check_cuda_graph_backend(
             Phase.DECODE, Backend.DISABLED
         )
@@ -282,8 +303,8 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
             not _decode_cuda_graph or envs.SGLANG_OPT_USE_MSA_DECODE_UNDER_GRAPH.get()
         )
 
-        # MSA + spec decode + cuda graph crashes mid-capture: TARGET_VERIFY batches
-        # route to forward_extend, dereferencing absent extend metadata. Fail at startup.
+        # Keep MSA speculative CUDA graphs gated independently of the Triton
+        # linear-verify path; its expanded decode plans are only supported eager.
         if (
             self.use_msa
             and _decode_cuda_graph
@@ -420,6 +441,10 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 )
         # Per-forward cache of the layer-invariant prefill seqblock trio.
         self._prefill_seqblock_meta = None
+        self._linear_verify_metadata = None
+        gpu_verify = not self.is_npu and forward_batch.forward_mode.is_target_verify()
+        if gpu_verify:
+            self._get_linear_verify_draft_token_num(forward_batch)
         if self.is_npu:
             # Invalidate cached prefill/extend metadata; rebuilt on first sparse layer.
             self._prefill_meta = None
@@ -432,20 +457,45 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
             self._max_seqlen_q = 1
         if in_capture and (
             forward_batch.forward_mode.is_decode_or_idle()
-            or (self.is_npu and forward_batch.forward_mode.is_target_verify())
+            or forward_batch.forward_mode.is_target_verify()
         ):
             # Capture uses tiny dummy seq_lens; bound by full context so replay
             # (longer sequences) does not miss KV blocks.
             self._max_seqlen_k = self.max_context_len
-        elif forward_batch.seq_lens_cpu.numel() > 0:
+        elif (
+            forward_batch.seq_lens_cpu is not None
+            and forward_batch.seq_lens_cpu.numel() > 0
+        ):
             self._max_seqlen_k = int(forward_batch.seq_lens_cpu.max().item())
+            if gpu_verify:
+                # EAGLE's seq_lens is the committed prefix. This is also a safe
+                # upper bound for callers that already include the verify window.
+                self._max_seqlen_k += self._get_linear_verify_draft_token_num(
+                    forward_batch
+                )
         else:
-            self._max_seqlen_k = 1
+            self._max_seqlen_k = self.max_context_len if gpu_verify else 1
 
         # Build plan + page table eager (outside capture) so captured forward_decode
         # runs only device-side ops; host-side code can't be captured.
-        if self._msa_owns_decode and forward_batch.forward_mode.is_decode_or_idle():
-            self._prepare_msa_decode_meta(forward_batch)
+        if self._msa_owns_decode:
+            from sglang.srt.layers.attention.minimax_sparse_ops.msa import (
+                MSAUnavailableError,
+            )
+
+            try:
+                if forward_batch.forward_mode.is_decode_or_idle():
+                    self._prepare_msa_decode_meta(forward_batch)
+                elif gpu_verify:
+                    # Eager verify plans have one decode row per draft query.
+                    self._init_linear_verify_metadata(forward_batch)
+                    self._prepare_msa_decode_meta(
+                        self._linear_verify_batch(forward_batch)
+                    )
+            except MSAUnavailableError as err:
+                logger.warning("MSA decode plan unavailable; using Triton: %s", err)
+                self._msa_dec_meta = None
+                self.use_msa = self._use_msa_decode = self._msa_owns_decode = False
 
         # ---- REPLAY-FRESH native verify block_table ----
         if (
@@ -504,7 +554,7 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 self.num_q_heads,
                 self.num_kv_heads,
                 self.block_size_k,
-                self.topk_blocks,
+                self._msa_topk,
                 bs,
                 device=device,
                 is_fp8=self.fp8_attn_gemm,
@@ -522,14 +572,63 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
             forward_batch.req_pool_indices,
             forward_batch.seq_lens,
             self.block_size_k,
-            self.topk_blocks,
+            self._msa_topk,
             self.num_q_heads,
             self.num_kv_heads,
         )
         self._msa_dec_meta = (kv_indices_buf, plan)
 
+    def _get_linear_verify_draft_token_num(self, forward_batch: ForwardBatch) -> int:
+        spec_info = getattr(forward_batch, "spec_info", None)
+        if (
+            self.speculative_eagle_topk not in (None, 1)
+            or getattr(spec_info, "topk", self.speculative_eagle_topk) != 1
+        ):
+            raise NotImplementedError(
+                "MiniMax-M3 GPU sparse speculative attention requires "
+                "--speculative-eagle-topk 1 (linear verify only)"
+            )
+        draft_token_num = getattr(spec_info, "draft_token_num", None)
+        if draft_token_num is None or int(draft_token_num) <= 0:
+            raise RuntimeError(
+                "MiniMax-M3 linear verify requires a positive draft_token_num"
+            )
+        return int(draft_token_num)
+
+    def _init_linear_verify_metadata(self, forward_batch: ForwardBatch):
+        draft_token_num = self._get_linear_verify_draft_token_num(forward_batch)
+        positions = getattr(forward_batch, "positions", None)
+        if (
+            positions is None
+            or positions.numel() != forward_batch.seq_lens.numel() * draft_token_num
+        ):
+            raise RuntimeError(
+                "MiniMax-M3 linear verify requires one position per query"
+            )
+        # Positions are absolute, zero-based causal token positions. Unlike
+        # seq_lens, they are unambiguous whether a caller includes draft tokens
+        # in its sequence lengths. These device ops are re-executed on replay.
+        self._linear_verify_metadata = MiniMaxSparseLinearVerifyMetadata(
+            seq_lens=positions.reshape(-1).to(torch.int32) + 1,
+            req_pool_indices=forward_batch.req_pool_indices.repeat_interleave(
+                draft_token_num
+            ),
+        )
+
+    def _linear_verify_batch(self, forward_batch: ForwardBatch):
+        metadata = self._linear_verify_metadata
+        verify_batch = copy.copy(forward_batch)
+        verify_batch.seq_lens = metadata.seq_lens
+        verify_batch.req_pool_indices = metadata.req_pool_indices
+        verify_batch.batch_size = metadata.seq_lens.numel()
+        verify_batch.seq_lens_cpu = None
+        verify_batch.seq_lens_sum = None
+        return verify_batch
+
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         if not self.is_npu:
+            if forward_batch.forward_mode.is_target_verify():
+                self._init_linear_verify_metadata(forward_batch)
             return
         # Layer-invariant decode/verify metadata as captured ops (re-read at replay).
         fm = forward_batch.forward_mode
@@ -1415,6 +1514,24 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
         idx_k: torch.Tensor,
         idx_v: Optional[torch.Tensor],
     ):
+        if not self.is_npu and forward_batch.forward_mode.is_target_verify():
+            metadata = self._linear_verify_metadata
+            if metadata is None or metadata.seq_lens.numel() != q.shape[0]:
+                raise RuntimeError(
+                    "Missing or mismatched MiniMax-M3 linear verify metadata"
+                )
+            return self.forward_decode(
+                q,
+                k,
+                v,
+                layer,
+                self._linear_verify_batch(forward_batch),
+                save_kv_cache,
+                idx_q=idx_q,
+                idx_k=idx_k,
+                idx_v=idx_v,
+            )
+
         disable_value = layer.layer_id in self.disable_value_layer_ids
         kv_cached_by_fusion = self._is_sparse_kv_cached_by_fusion(
             forward_batch, layer.layer_id

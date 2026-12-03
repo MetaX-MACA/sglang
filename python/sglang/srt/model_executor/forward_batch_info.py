@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -549,6 +550,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     return_logprob: bool = False
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
+    # True when every request in this forward is an intermediate chunked-prefill
+    # chunk. The bounded-replay late layers are recomputed by the final chunk, so
+    # this forward can return before computing them.
+    skip_late_layers_for_intermediate_chunk: bool = False
     spec_algorithm: SpeculativeAlgorithm = None
     # For matryoshka embeddings
     dimensions: Optional[list[int]] = None
@@ -1992,6 +1997,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 self.req_pool_indices_cpu = self.req_pool_indices_cpu[:bs]
             if self.seq_lens_cpu is not None:
                 self.seq_lens_cpu = self.seq_lens_cpu[:bs]
+        if (
+            getattr(logits_output, "skip_dspark_prefill_injection", False)
+            or getattr(logits_output, "skip_prefill_logits", False)
+        ):
+            # Intermediate chunks intentionally return no tensor outputs.
+            return
 
         if self.spec_info is not None:
             if self.forward_mode.is_decode():  # draft

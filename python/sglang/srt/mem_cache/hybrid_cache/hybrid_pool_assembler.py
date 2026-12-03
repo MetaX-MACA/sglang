@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import logging
@@ -9,6 +10,13 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     SidecarPoolSpec,
 )
+from sglang.srt.mem_cache.hybrid_cache.host_pool_config import (
+    HostPoolGroupConfig,
+    check_packed_kv_rows,
+    is_mla_pool,
+    prepare_host_pool_config,
+    with_packed_draft_layer_mapping,
+)
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
@@ -19,7 +27,7 @@ from sglang.srt.mem_cache.memory_pool_host import (
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
-from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.host_pool_decl import HostPoolDecl
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
     MHATokenToKOnlyPoolHost,
@@ -87,19 +95,6 @@ def _stage_local_layer_mapping(
     }
 
 
-def _with_mtp_layer_mapping(
-    layer_mapping: dict[int, int],
-    *,
-    transfer_layer_start: int,
-    target_device_layer_num: int,
-    draft_layer_num: int,
-) -> dict[int, int]:
-    return layer_mapping | {
-        transfer_layer_start + depth: target_device_layer_num + depth
-        for depth in range(draft_layer_num)
-    }
-
-
 class _DeepSeekV4LayerMappings(NamedTuple):
     transfer_layer_id_max: int
     full: dict[int, int]
@@ -142,14 +137,23 @@ def build_kv_host_pool(
     *,
     kv_pool: Any,
     page_size: int,
-    use_mla: bool,
+    use_mla: Optional[bool] = None,
     override_kv_cache_dim: Optional[int] = None,
     host_size: Optional[float] = None,
     mtp_draft_device_pools: tuple[Any, ...] = (),
     pool_label: str = "kv",
 ):
+    if use_mla is None:
+        use_mla = is_mla_pool(kv_pool)
     kv_host_pool_cls = (
         MLATokenToKVPoolHost if use_mla else get_mha_host_pool_cls(kv_pool)
+    )
+    if use_mla and override_kv_cache_dim is None:
+        # An fp8 DSA store is wider than kv_lora_rank + qk_rope_head_dim. The
+        # device pool already resolved the row width.
+        override_kv_cache_dim = kv_pool.kv_cache_dim
+    check_packed_kv_rows(
+        kv_pool=kv_pool, drafts=mtp_draft_device_pools, use_mla=use_mla
     )
     kwargs = {}
     if override_kv_cache_dim is not None:
@@ -245,7 +249,7 @@ def build_kv_only_group(
         mtp_draft_device_pools=mtp_draft_device_pools,
     )
     if mtp_draft_device_pools:
-        full_layer_mapping = _with_mtp_layer_mapping(
+        full_layer_mapping = with_packed_draft_layer_mapping(
             full_layer_mapping,
             transfer_layer_start=transfer_layer_id_max,
             target_device_layer_num=kv_pool.layer_num,
@@ -356,7 +360,7 @@ def build_hybrid_swa_group(
             pool_label="swa",
         )
     if mtp_swa_device_pools:
-        swa_layer_mapping = _with_mtp_layer_mapping(
+        swa_layer_mapping = with_packed_draft_layer_mapping(
             swa_layer_mapping,
             transfer_layer_start=transfer_layer_id_max,
             target_device_layer_num=swa_kv_pool.layer_num,
@@ -856,7 +860,7 @@ def build_deepseek_v4_hicache_stack(
             for pool in params.mtp_draft_device_pools
             for buffer in pool.swa_kv_pool.kv_buffer
         ]
-        swa_layer_mapping = _with_mtp_layer_mapping(
+        swa_layer_mapping = with_packed_draft_layer_mapping(
             swa_layer_mapping,
             transfer_layer_start=transfer_layer_id_max,
             target_device_layer_num=transfer_layer_id_max,
@@ -1118,49 +1122,51 @@ def build_deepseek_v4_hicache_stack(
 def build_hybrid_mamba_stack(
     *,
     params: CacheInitParams,
-    kv_pool: Any,
+    decls: tuple[HostPoolDecl, ...],
     mamba_pool: Any,
     full_layer_mapping: dict[int, int],
     mamba_layer_mapping: dict[int, int],
     load_cache_event,
     storage_backend: Optional[str],
     use_mla: bool,
+    qsa_pool: Any = None,
     host_mamba_evict_fn: Optional[Callable[[int], Any]] = None,
     device_mamba_evict_fn: Optional[Callable[[int], Any]] = None,
     prefetch_threshold: int = 256,
     model_name: Optional[str] = None,
     storage_backend_extra_config: Optional[dict] = None,
     enable_storage_metrics: bool = False,
-) -> tuple[HostPoolGroup, HybridCacheController]:
+) -> tuple[HostPoolGroup, HybridCacheController, HostPoolGroupConfig]:
     transfer_layer_id_max = (
         max(full_layer_mapping.keys() | mamba_layer_mapping.keys()) + 1
     )
     mamba_allocator = params.req_to_token_pool.mamba_allocator
-    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
-
-    mtp_draft_device_pools = tuple(
-        pool.full_kv_pool if isinstance(pool, HybridLinearKVPool) else pool
-        for pool in params.mtp_draft_device_pools
+    config = prepare_host_pool_config(
+        decls=decls,
+        full_layer_mapping=full_layer_mapping,
+        transfer_layer_id_max=transfer_layer_id_max,
+        transfer_page_size=params.page_size,
+        packed_draft_device_pools=params.mtp_draft_device_pools,
     )
+    root = config.pools[0]
+    kv_pool = root.decl.device_pool
     kv_host_size, mamba_host_size = None, 0
     if get_memory().hicache_size > 0:
         kv_host_size, mamba_host_size = _split_hicache_size(
             get_memory().hicache_size, (kv_pool, mamba_pool)
         )
+    # Reserve part of the KV host budget for the matching QSA pages.
+    if qsa_pool is not None and kv_host_size is not None:
+        kv_bytes = sum(kv_pool.get_kv_size_bytes())
+        qsa_bytes = sum(buf.nbytes for buf in qsa_pool.qsa_compressed_k_buffer_pool)
+        kv_host_size *= kv_bytes / (kv_bytes + qsa_bytes)
     kv_host_pool = build_kv_host_pool(
         kv_pool=kv_pool,
         page_size=params.page_size,
         use_mla=use_mla,
         host_size=kv_host_size,
-        mtp_draft_device_pools=mtp_draft_device_pools,
+        mtp_draft_device_pools=root.packed_draft_device_pools,
     )
-    if mtp_draft_device_pools:
-        full_layer_mapping = _with_mtp_layer_mapping(
-            full_layer_mapping,
-            transfer_layer_start=transfer_layer_id_max,
-            target_device_layer_num=kv_pool.layer_num,
-            draft_layer_num=len(mtp_draft_device_pools),
-        )
     # MambaPoolHost only supports page_first_direct; the global layout may be
     # page_first_kv_split (e.g. MLA + KDA hybrid on NPU). The Mamba/KDA state
     # pool has no separate K/V buffers, so kv_split does not apply; override
@@ -1177,16 +1183,7 @@ def build_hybrid_mamba_stack(
         allocator_type=_get_allocator_type(),
         layout=mamba_layout,
     )
-    entries = [
-        build_pool_entry(
-            name=PoolName.KV,
-            host_pool=kv_host_pool,
-            device_pool=kv_pool,
-            layer_mapping=full_layer_mapping,
-            transfer_layer_id_max=transfer_layer_id_max + len(mtp_draft_device_pools),
-            is_anchor=True,
-            packed_draft_device_pools=mtp_draft_device_pools,
-        ),
+    entries = _build_pool_entries(config=config, root_host_pool=kv_host_pool) + [
         build_pool_entry(
             name=PoolName.MAMBA,
             host_pool=mamba_host_pool,
@@ -1199,6 +1196,65 @@ def build_hybrid_mamba_stack(
             device_free_fn=mamba_allocator.free,
         ),
     ]
+    if qsa_pool is not None:
+        import torch
+
+        # Restore compressed selection keys alongside their KV pages.
+        compressed = qsa_pool.qsa_compressed_k_buffer_pool
+        if compressed:
+            compressed_page = qsa_pool.qsa_compressed_page_size
+            # Transfer complete compressed pages using the KV page IDs.
+            slots = compressed[0].shape[0] // compressed_page * compressed_page
+            page_bytes = compressed[0][0].nbytes * compressed_page
+            entries.append(build_pool_entry(
+                name=PoolName.QSA_INDEXER,
+                host_pool=DeepSeekV4PagedHostPool(
+                    pool_name=PoolName.QSA_INDEXER.value,
+                    device_buffers=[buf[:slots].view(torch.uint8).view(-1, page_bytes)
+                                    for buf in compressed],
+                    item_bytes=page_bytes,
+                    num_host_pages=kv_host_pool.size // params.page_size,
+                    slot_page_size=params.page_size,
+                    layout=get_memory().hicache_mem_layout,
+                    allocator_type=_get_allocator_type(),
+                    page_aligned_only=True,
+                ),
+                device_pool=qsa_pool,
+                layer_mapping=full_layer_mapping,
+                transfer_layer_id_max=transfer_layer_id_max,
+            ))
+        # PLE history uses the same checkpoint slots as Mamba state.
+        req_pool = params.req_to_token_pool
+        for name, state in (
+            (PoolName.PLE_SHORT_CONV, req_pool.short_conv_pool),
+            (PoolName.PLE_NGRAM, req_pool.ngram_pool),
+        ):
+            state_entries = list(state.iter_transfer_state_entries())
+            if not state_entries:
+                continue
+            state_buffers = [buf.view(torch.uint8).flatten(1) for _, buf, _, _ in state_entries]
+            # N-gram history belongs to the first transfer layer.
+            layer_mapping = (
+                {0: 0} if name == PoolName.PLE_NGRAM else
+                {layer - qsa_pool.start_layer: i
+                 for i, (_, _, _, layer) in enumerate(state_entries)}
+            )
+            entries.append(build_pool_entry(
+                name=name,
+                host_pool=DeepSeekV4PagedHostPool(
+                    pool_name=name.value,
+                    device_buffers=state_buffers,
+                    item_bytes=state_buffers[0].shape[1],
+                    num_host_pages=mamba_host_pool.size,
+                    slot_page_size=1,
+                    layout=mamba_layout,
+                    allocator_type=_get_allocator_type(),
+                    page_aligned_only=True,
+                ),
+                device_pool=state,
+                layer_mapping=layer_mapping,
+                transfer_layer_id_max=transfer_layer_id_max,
+            ))
     host_pool_group = HostPoolGroup(entries)
     cache_controller = HybridCacheController(
         params.token_to_kv_pool_allocator,
@@ -1219,7 +1275,7 @@ def build_hybrid_mamba_stack(
         enable_storage_metrics=enable_storage_metrics,
         host_memory_mode=get_memory().hicache_host_memory_mode,
     )
-    return host_pool_group, cache_controller
+    return host_pool_group, cache_controller, config
 
 
 def build_hybrid_mamba_swa_stack(
@@ -1345,82 +1401,50 @@ def build_hybrid_mamba_swa_stack(
     return host_pool_group, cache_controller
 
 
-def build_anchor_sidecar_stack(
+def build_host_pool_group(
     *,
-    params: CacheInitParams,
-    kv_pool: Any,
-    sidecar_pool_name: PoolName,
-    full_layer_mapping: dict[int, int],
-    load_cache_event,
-    storage_backend: Optional[str],
-    use_mla: bool,
-    override_kv_cache_dim: Optional[int] = None,
-    sidecar_host_pool_factory: Callable[[Any], Any],
-    prefetch_threshold: int = 256,
-    model_name: Optional[str] = None,
-    storage_backend_extra_config: Optional[dict] = None,
-    enable_storage_metrics: bool = False,
-) -> tuple[HostPoolGroup, HybridCacheController]:
-    transfer_layer_id_max = len(full_layer_mapping)
-    mtp_draft_device_pools = tuple(
-        pool for pool in params.mtp_draft_device_pools if pool.index_k_with_scale_buffer
+    config: HostPoolGroupConfig,
+) -> HostPoolGroup:
+    """Allocate host pools and transfer entries from prepared configs."""
+    root = config.pools[0]
+    root_host_pool = build_kv_host_pool(
+        kv_pool=root.decl.device_pool,
+        page_size=config.transfer_page_size,
+        mtp_draft_device_pools=root.packed_draft_device_pools,
     )
-    kv_host_pool = build_kv_host_pool(
-        kv_pool=kv_pool,
-        page_size=params.page_size,
-        use_mla=use_mla,
-        override_kv_cache_dim=override_kv_cache_dim,
-        mtp_draft_device_pools=mtp_draft_device_pools,
+    return HostPoolGroup(
+        _build_pool_entries(config=config, root_host_pool=root_host_pool)
     )
-    sidecar_host_pool = sidecar_host_pool_factory(kv_host_pool)
-    # Expose packed MTP tail layers to the controller's flat transfer builder.
-    if mtp_draft_device_pools:
-        full_layer_mapping = _with_mtp_layer_mapping(
-            full_layer_mapping,
-            transfer_layer_start=transfer_layer_id_max,
-            target_device_layer_num=kv_pool.layer_num,
-            draft_layer_num=len(mtp_draft_device_pools),
+
+
+
+def _build_pool_entries(
+    *, config: HostPoolGroupConfig, root_host_pool: Any
+) -> list[PoolEntry]:
+    host_pools = {config.pools[0].decl.pool_name: root_host_pool}
+    entries = []
+    for pool_config in config.pools:
+        decl = pool_config.decl
+        if not decl.is_layout_root:
+            host_pools[decl.pool_name] = decl.host_pool_builder.build(
+                decl=decl,
+                anchor_host=host_pools[decl.layout_source],
+                allocator_type=_get_allocator_type(),
+                packed_draft_device_pools=pool_config.packed_draft_device_pools,
+            )
+        entries.append(
+            build_pool_entry(
+                name=decl.pool_name,
+                host_pool=host_pools[decl.pool_name],
+                device_pool=decl.device_pool,
+                layer_mapping=pool_config.layer_mapping,
+                transfer_layer_id_max=pool_config.transfer_layer_id_max,
+                is_anchor=decl.is_primary,
+                packed_draft_device_pools=pool_config.packed_draft_device_pools,
+            )
         )
-    entries = [
-        build_pool_entry(
-            name=PoolName.KV,
-            host_pool=kv_host_pool,
-            device_pool=kv_pool,
-            layer_mapping=full_layer_mapping,
-            transfer_layer_id_max=transfer_layer_id_max + len(mtp_draft_device_pools),
-            is_anchor=True,
-            packed_draft_device_pools=mtp_draft_device_pools,
-        ),
-        build_pool_entry(
-            name=sidecar_pool_name,
-            host_pool=sidecar_host_pool,
-            device_pool=kv_pool,
-            layer_mapping=full_layer_mapping,
-            transfer_layer_id_max=transfer_layer_id_max + len(mtp_draft_device_pools),
-            packed_draft_device_pools=mtp_draft_device_pools,
-        ),
-    ]
-    host_pool_group = HostPoolGroup(entries)
-    cache_controller = HybridCacheController(
-        params.token_to_kv_pool_allocator,
-        host_pool_group,
-        params.page_size,
-        params.tp_cache_group,
-        load_cache_event=load_cache_event,
-        attn_cp_group=params.attn_cp_cache_group,
-        attn_tp_group=params.attn_tp_cache_group,
-        pp_group=params.pp_cache_group,
-        write_policy=get_memory().hicache_write_policy,
-        io_backend=get_memory().hicache_io_backend,
-        storage_backend=storage_backend,
-        prefetch_threshold=prefetch_threshold,
-        model_name=model_name,
-        storage_backend_extra_config=storage_backend_extra_config,
-        transfer_layer_id_max=transfer_layer_id_max,
-        enable_storage_metrics=enable_storage_metrics,
-        host_memory_mode=get_memory().hicache_host_memory_mode,
-    )
-    return host_pool_group, cache_controller
+    return entries
+
 
 
 def _build_mha_mla_host_pool(
@@ -1504,18 +1528,20 @@ def build_full_draft_pools(
     ]
 
     if isinstance(pool, DSATokenToKVPool) and pool.index_k_with_scale_buffer:
+        from sglang.srt.mem_cache.pool_host.dsa import (
+            DSAIndexerPoolHost,
+            make_dsa_indexer_pool_decl,
+        )
+
+        # Separate draft indexer: its own host pool laid out on the draft KV
+        # host pool, but transfer indices still follow the target KV anchor.
+        indexer_decl = make_dsa_indexer_pool_decl(pool, name=PoolName.DRAFT_INDEXER)
         indexer_host_pool = DSAIndexerPoolHost(
-            pool,
-            draft_host_pool,
-            get_memory().hicache_mem_layout,
+            decl=indexer_decl,
+            anchor_host=draft_host_pool,
             allocator_type=_get_allocator_type(),
         )
-        specs.append(
-            SidecarPoolSpec(
-                pool_name=PoolName.DRAFT_INDEXER,
-                indices_from_pool=PoolName.KV,
-            )
-        )
+        specs.append(indexer_decl.sidecar_spec())
         entries.append(
             build_pool_entry(
                 name=PoolName.DRAFT_INDEXER,
@@ -1626,6 +1652,7 @@ class StackBuildResult:
     # layer_transfer_counter has to be wired separately.
     register_req_to_token_counter: bool = False
     pools_desc: str = ""
+    pool_declarations: Optional[tuple[HostPoolDecl, ...]] = None
 
 
 class StackStrategy:
@@ -1805,27 +1832,42 @@ class _MambaStrategy(StackStrategy):
         model_name=None,
         enable_storage_metrics=False,
     ):
+        from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+
         full_layer_mapping = _stage_local_layer_mapping(
             kvcache.full_attention_layer_id_mapping, kvcache.start_layer
         )
         mamba_layer_mapping = _stage_local_layer_mapping(
             params.req_to_token_pool.mamba_map, kvcache.start_layer
         )
-        host_pool_group, cache_controller = build_hybrid_mamba_stack(
+        host_pool_group, cache_controller, config = build_hybrid_mamba_stack(
             params=params,
-            kv_pool=kvcache.full_kv_pool,
+            decls=kvcache.host_pool_decls(),
             mamba_pool=params.req_to_token_pool.mamba_pool,
             full_layer_mapping=full_layer_mapping,
             mamba_layer_mapping=mamba_layer_mapping,
             load_cache_event=load_cache_event,
             storage_backend=storage_backend,
             use_mla=kvcache.use_mla,
+            # Only the QSA pool carries the extra state used by this stack.
+            qsa_pool=kvcache if isinstance(kvcache, QSATokenToKVPool) else None,
             host_mamba_evict_fn=lambda n: cache.evict_host(n, ComponentType.MAMBA),
             device_mamba_evict_fn=lambda n: _evict_mamba_for_device_alloc(cache, n),
             prefetch_threshold=prefetch_threshold,
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
+        )
+        sidecars = [c.decl.sidecar_spec() for c in config.pools if not c.decl.is_primary]
+        sidecars.extend(
+            SidecarPoolSpec(name, source, policy)
+            for name, source, policy in (
+                # QSA needs every prefix page; PLE needs its final snapshot.
+                (PoolName.QSA_INDEXER, PoolName.KV, PoolHitPolicy.ALL_PAGES),
+                (PoolName.PLE_SHORT_CONV, PoolName.MAMBA, PoolHitPolicy.TRAILING_PAGES),
+                (PoolName.PLE_NGRAM, PoolName.MAMBA, PoolHitPolicy.TRAILING_PAGES),
+            )
+            if name in host_pool_group.entry_map
         )
         return StackBuildResult(
             host_pool_group=host_pool_group,
@@ -1834,8 +1876,10 @@ class _MambaStrategy(StackStrategy):
                 ComponentType.FULL: host_pool_group.get_pool(PoolName.KV),
                 ComponentType.MAMBA: host_pool_group.get_pool(PoolName.MAMBA),
             },
+            sidecars=sidecars,
+            pool_declarations=tuple(c.decl for c in config.pools),
             register_req_to_token_counter=True,
-            pools_desc="KV + MAMBA",
+            pools_desc=" + ".join(entry.name.value for entry in host_pool_group.entries),
         )
 
 
@@ -1976,78 +2020,6 @@ class _MambaSwaStrategy(StackStrategy):
         )
 
 
-class _DsaStrategy(StackStrategy):
-    def matches(self, kvcache, components):
-        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
-
-        return isinstance(kvcache, DSATokenToKVPool) and components == {
-            ComponentType.FULL
-        }
-
-    def build_direct_linker_pool_group(self, *, kvcache, params, page_size):
-        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
-            _build_dsa_device_pool_group,
-        )
-
-        return _build_dsa_device_pool_group(
-            kvcache, page_size, params.mtp_draft_device_pools
-        )
-
-    def build(
-        self,
-        *,
-        cache,
-        kvcache,
-        params,
-        server_args,
-        load_cache_event,
-        storage_backend=None,
-        storage_backend_extra_config=None,
-        prefetch_threshold=256,
-        model_name=None,
-        enable_storage_metrics=False,
-    ):
-        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
-
-        full_kv_pool = kvcache
-        use_mla = isinstance(kvcache, MLATokenToKVPool)
-        full_layer_mapping = {i: i for i in range(full_kv_pool.layer_num)}
-        host_pool_group, cache_controller = build_anchor_sidecar_stack(
-            params=params,
-            kv_pool=full_kv_pool,
-            sidecar_pool_name=PoolName.INDEXER,
-            full_layer_mapping=full_layer_mapping,
-            load_cache_event=load_cache_event,
-            storage_backend=storage_backend,
-            use_mla=use_mla,
-            override_kv_cache_dim=full_kv_pool.kv_cache_dim,
-            sidecar_host_pool_factory=lambda kv_host_pool: DSAIndexerPoolHost(
-                full_kv_pool,
-                kv_host_pool,
-                get_memory().hicache_mem_layout,
-                allocator_type=_get_allocator_type(),
-            ),
-            prefetch_threshold=prefetch_threshold,
-            model_name=model_name,
-            storage_backend_extra_config=storage_backend_extra_config,
-            enable_storage_metrics=enable_storage_metrics,
-        )
-        return StackBuildResult(
-            host_pool_group=host_pool_group,
-            cache_controller=cache_controller,
-            component_host_pools={
-                ComponentType.FULL: host_pool_group.get_pool(PoolName.KV),
-            },
-            sidecars=[
-                SidecarPoolSpec(
-                    pool_name=PoolName.INDEXER,
-                    indices_from_pool=PoolName.KV,
-                ),
-            ],
-            pools_desc="KV + INDEXER",
-        )
-
-
 class _MiniMaxSparseStrategy(StackStrategy):
     def matches(self, kvcache, components):
         from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
@@ -2165,6 +2137,79 @@ class _PlainKvStrategy(StackStrategy):
         )
 
 
+class _DsaStrategy(StackStrategy):
+    def matches(self, kvcache, components):
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+        return isinstance(kvcache, DSATokenToKVPool) and components == {
+            ComponentType.FULL
+        }
+
+    def build_direct_linker_pool_group(self, *, kvcache, params, page_size):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _build_dsa_device_pool_group,
+        )
+
+        return _build_dsa_device_pool_group(
+            kvcache, page_size, params.mtp_draft_device_pools
+        )
+
+    def build(
+        self,
+        *,
+        cache,
+        kvcache,
+        params,
+        server_args,
+        load_cache_event,
+        storage_backend=None,
+        storage_backend_extra_config=None,
+        prefetch_threshold=256,
+        model_name=None,
+        enable_storage_metrics=False,
+    ):
+        config = prepare_host_pool_config(
+            decls=kvcache.host_pool_decls(),
+            full_layer_mapping={i: i for i in range(kvcache.layer_num)},
+            transfer_layer_id_max=kvcache.layer_num,
+            transfer_page_size=params.page_size,
+            packed_draft_device_pools=params.mtp_draft_device_pools,
+        )
+        host_pool_group = build_host_pool_group(config=config)
+        cache_controller = HybridCacheController(
+            params.token_to_kv_pool_allocator,
+            host_pool_group,
+            config.transfer_page_size,
+            params.tp_cache_group,
+            load_cache_event=load_cache_event,
+            attn_cp_group=params.attn_cp_cache_group,
+            attn_tp_group=params.attn_tp_cache_group,
+            pp_group=params.pp_cache_group,
+            write_policy=get_memory().hicache_write_policy,
+            io_backend=get_memory().hicache_io_backend,
+            storage_backend=storage_backend,
+            prefetch_threshold=prefetch_threshold,
+            model_name=model_name,
+            storage_backend_extra_config=storage_backend_extra_config,
+            # The controller adds packed draft transfers after target layers.
+            transfer_layer_id_max=kvcache.layer_num,
+            enable_storage_metrics=enable_storage_metrics,
+            host_memory_mode=get_memory().hicache_host_memory_mode,
+        )
+        return StackBuildResult(
+            host_pool_group=host_pool_group,
+            cache_controller=cache_controller,
+            component_host_pools={
+                ComponentType.FULL: host_pool_group.get_pool(PoolName.KV),
+            },
+            sidecars=[
+                c.decl.sidecar_spec() for c in config.pools if not c.decl.is_primary
+            ],
+            pools_desc=" + ".join(c.decl.pool_name.value.upper() for c in config.pools),
+            pool_declarations=tuple(c.decl for c in config.pools),
+        )
+
+
 # Resolved first-to-last; _PlainKvStrategy is the catch-all fallback.
 _STRATEGIES: list[StackStrategy] = [
     _DeepSeekV4Strategy(),
@@ -2191,6 +2236,33 @@ def _select_strategy(kvcache: Any, components: set[ComponentType]) -> StackStrat
         f"No matching HiCache strategy for kvcache={type(kvcache).__name__}, "
         f"components={sorted(c.name for c in components)}"
     )
+
+
+# Strategies that assemble from host_pool_decls(), so every declared pool has an
+# entry by construction. A miss here is a bug, not an unsupported combination.
+_DECLARATION_VERIFIED_STRATEGIES: tuple[type, ...] = (_DsaStrategy, _MambaStrategy)
+
+
+def _check_declared_pools_present(
+    *, kvcache: Any, result: StackBuildResult, strategy: StackStrategy
+) -> None:
+    entries = result.host_pool_group.entry_map
+    decls = result.pool_declarations
+    if decls is None:
+        decls = kvcache.host_pool_decls()
+    missing = [d.pool_name.value for d in decls if d.pool_name not in entries]
+    if not missing:
+        return
+    msg = (
+        f"{type(kvcache).__name__} declares host pools {missing} that "
+        f"{type(strategy).__name__} did not assemble"
+    )
+    if isinstance(strategy, _DECLARATION_VERIFIED_STRATEGIES):
+        raise ValueError(msg)
+    # Pre-declaration strategies: restoring KV without these pools (e.g. the
+    # indexer's key buffers) corrupts sparse attention after a host hit.
+    # Loud until the path is migrated.
+    logger.error("%s; host restore of these pools is unsupported on this path", msg)
 
 
 def _apply_stack_result(
@@ -2250,6 +2322,7 @@ def attach_hybrid_pool_to_unified_cache(
             model_name=get_serving().served_model_name,
             enable_storage_metrics=cache._enable_metrics_flag,
         )
+        _check_declared_pools_present(kvcache=kvcache, result=result, strategy=strategy)
         _apply_stack_result(cache, kvcache, params, result)
     except Exception:
         logger.exception("attach_hybrid_pool_to_unified_cache failed")

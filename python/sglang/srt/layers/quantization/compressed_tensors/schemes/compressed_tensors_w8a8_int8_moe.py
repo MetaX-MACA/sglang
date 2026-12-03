@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import logging
@@ -6,17 +7,23 @@ from typing import TYPE_CHECKING
 import torch
 from compressed_tensors.quantization import QuantizationStrategy
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW8A8Int8MoEMethod,
 )
 from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
-from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
+from sglang.srt.layers.moe.utils import (
+    MoeRunnerBackend,
+    get_deepep_mode,
+    get_moe_a2a_backend,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
 )
 from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeCompressedInfo
-from sglang.srt.utils import set_weight_attrs, use_intel_amx_backend
+from sglang.srt.utils import is_maca, set_weight_attrs, use_intel_amx_backend
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -162,9 +169,11 @@ class NPUCompressedTensorsW8A8Int8DynamicMoE(CompressedTensorsMoEScheme):
 
 
 class CompressedTensorsW8A8Int8DynamicMoE(CompressedTensorsMoEScheme):
-    def __init__(self, weight_quant, input_quant):
+    def __init__(self, weight_quant, input_quant, hf_config=None):
+        self.hf_config = hf_config
         self.weight_quant = weight_quant
         self.input_quant = input_quant
+        self.use_packed_int8_dispatch = False
 
         per_channel = (
             self.weight_quant.strategy == QuantizationStrategy.CHANNEL
@@ -257,8 +266,29 @@ class CompressedTensorsW8A8Int8DynamicMoE(CompressedTensorsMoEScheme):
             layer.w2_input_scale = None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        # Note: Has been done in FusedMoE weight loader, do nothing here
-        pass
+        if not (
+            envs.SGLANG_W8A8_PACKED_INT8_DISPATCH.get()
+            and is_maca()
+            and self.runner.runner_backend.is_deep_gemm()
+            and get_moe_a2a_backend().is_deepep()
+            and get_deepep_mode().is_low_latency()
+            and hasattr(layer, "dispatcher")
+        ):
+            return
+
+        from sglang.srt.configs.model_config import is_deepseek_v41, is_kimi_k3
+
+        if not (is_deepseek_v41(self.hf_config) or is_kimi_k3(self.hf_config)):
+            return
+
+        # Fused RMSNorm can already supply the packed activation.
+        self.use_packed_int8_dispatch = not envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+        layer.dispatcher.set_quant_config(
+            {
+                "bf16_dispatch": True,
+                "per_token_quant_int8_pack": self.use_packed_int8_dispatch,
+            }
+        )
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
@@ -315,6 +345,7 @@ class CompressedTensorsW8A8Int8DynamicMoE(CompressedTensorsMoEScheme):
                 w2_scale=layer.w2_weight_scale,
                 a13_scale=layer.w13_input_scale,
                 a2_scale=layer.w2_input_scale,
+                use_packed_int8_dispatch=self.use_packed_int8_dispatch,
             )
         else:
             quant_info = TritonMoeQuantInfo(

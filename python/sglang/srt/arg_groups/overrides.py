@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2026 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -420,16 +421,30 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
     if hf_config.architectures[0] in _MAMBA_EXTRA_BUFFER_ARCHS or (
         spec is not None and spec.support_mamba_cache_extra_buffer
     ):
-        return view.linear_attn_backend == "triton"
+        # This FlashInfer GDN path can produce prefix-cache checkpoints.
+        return view.linear_attn_backend == "triton" or (
+            get_platform().is_maca
+            and hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration"
+            and view.linear_attn_backend == "flashinfer"
+        )
     return False
 
 
 @register_post_process
 def _mamba_radix_cache_resolution(view: Any) -> dict:
     """Resolve hybrid-Mamba cache settings using the current page size and overlap policy."""
+    from sglang.srt.configs.hybrid_arch import uses_glm5_next_pd_kv_only_cache
     from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
 
-    hf_config = model_config_of(view).hf_config
+    model_config = model_config_of(view)
+    if uses_glm5_next_pd_kv_only_cache(model_config, view, view.speculative_algorithm):
+        # Prefill supplies the recurrent state even on a decode KV prefix hit.
+        return {
+            "uses_mamba_radix_cache": False,
+            "mamba_radix_cache_strategy": "no_buffer",
+        }
+
+    hf_config = model_config.hf_config
     model_arch = hf_config.architectures[0]
 
     in_branch = model_arch in _MAMBA_RADIX_CACHE_ARCHS
@@ -497,6 +512,9 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
         )
 
     kv_cache_dtype = view.kv_cache_dtype
+    if envs.MX_ENABLE_NSA_FP8_KV_STORE.get():
+        kv_cache_dtype = "fp8_e4m3"
+        logger.warning("MX_ENABLE_NSA_FP8_KV_STORE forces FP8 KV cache storage.")
     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
     if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
         raise ValueError(
@@ -529,12 +547,18 @@ def _dsa_index_cache_dtype_default(view: Any) -> dict:
     """Set dsa index cache by default according to model quantization method."""
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
-    hf_config = view.get_model_config().hf_config
+    hf_config = model_config_of(view).hf_config
     if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS:
         return {}
     if not is_deepseek_dsa(hf_config):
         return {}
 
+    if get_platform().is_maca:
+        from sglang.srt.layers.attention.dsa.utils import get_nsa_index_cache_dtype
+
+        # KPool must read the same dtype that DSATokenToKVPool allocates.
+        envs.SGLANG_DSA_INDEX_CACHE_TYPE.set(get_nsa_index_cache_dtype())
+        return {}
     if envs.SGLANG_DSA_INDEX_CACHE_TYPE.is_set():
         return {}
     
@@ -552,6 +576,7 @@ def _check_dsa_backend_constraints(
     *,
     hip: bool,
     allow_tilelang_int8: bool = False,
+    allow_tilelang_fp8: bool = False,
 ) -> None:
     """Validate DSA backend / platform / kv-cache-dtype constraints."""
     chosen = {prefill_backend, decode_backend}
@@ -583,7 +608,10 @@ def _check_dsa_backend_constraints(
         )
 
     cuda_fp8_unsupported = {"tilelang"} & chosen
-    if not hip and kv_cache_dtype == "fp8_e4m3" and cuda_fp8_unsupported:
+    if (
+        not hip and kv_cache_dtype == "fp8_e4m3"
+        and cuda_fp8_unsupported and not allow_tilelang_fp8
+    ):
         raise ValueError(
             f"The {'/'.join(sorted(cuda_fp8_unsupported))} DSA prefill/decode kernels "
             "only support an fp8_e4m3 KV cache on ROCm/HIP; on CUDA they require "
@@ -761,6 +789,8 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         decode,
         hip=get_platform().is_hip,
         allow_tilelang_int8=glm53_flash_int8,
+        # MetaX dequantizes selected FP8 rows before its BF16 TileLang kernel.
+        allow_tilelang_fp8=is_maca() and envs.MX_ENABLE_NSA_FP8_DEQUANT_TILELANG.get(),
     )
     logger.warning(
         f"Set DSA backends for {kv_cache_dtype} KV Cache: "
@@ -990,10 +1020,6 @@ def _deepseek_v4_index_cache_dtype(view: Any) -> dict:
             index_cache.set(inferred)
             logger.warning(f"Setting Index cache dtype to {inferred} for {model_type}.")
 
-    if index_cache.is_set():
-        # The int8 index cache still runs on the DeepGEMM indexer, so the SM100
-        # bypass follows it: int8 turns the bypass on, every other kind off.
-        envs.SGLANG_DSV41_FORCE_DEEPGEMM_INDEXER.set(index_cache.get() == "int8")
     return {}
 
 
@@ -1562,6 +1588,7 @@ def _tp_lm_head_all_to_all_default(view: Any) -> dict:
         and view.dp_size > 1
         and view.tp_size == view.dp_size
         and view.attn_cp_size == 1
+        and view.lm_head_tp_size == 1
         and not view.enable_dp_lm_head
     )
     return {"enable_tp_lm_head_all_to_all": enable}
@@ -1569,7 +1596,20 @@ def _tp_lm_head_all_to_all_default(view: Any) -> dict:
 
 @register_post_process
 def _dp_lm_head_validation(view: Any) -> dict:
-    """Require DP attention for DP LM head and TP LM-head all-to-all."""
+    """Check LM-head widths and the DP-attention communication modes."""
+    width = view.lm_head_tp_size
+    assert width >= 1 and view.tp_size % width == 0, (
+        "--lm-head-tp-size must be a positive divisor of --tp-size"
+    )
+    if width > 1 and view.enable_dp_attention:
+        ranks_per_dp = view.tp_size // view.dp_size
+        assert width % ranks_per_dp == 0 or ranks_per_dp % width == 0, (
+            "LM-head TP subgroups must align with attention DP replicas"
+        )
+    if width > 1:
+        assert not view.enable_tp_lm_head_all_to_all, (
+            "--enable-tp-lm-head-all-to-all requires the default LM-head layout"
+        )
     if view.enable_dp_lm_head:
         assert view.enable_dp_attention, (
             "Please enable dp attention when setting enable_dp_lm_head. "

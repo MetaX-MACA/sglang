@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import logging
 from typing import Optional
 
@@ -327,6 +328,7 @@ class Router:
             "jwt_jwks_uri",
             "jwt_role_claim",
             "jwt_role_mapping",
+            "enable_shortest_queue",
         ]
         for field in fields_to_remove:
             args_dict.pop(field, None)

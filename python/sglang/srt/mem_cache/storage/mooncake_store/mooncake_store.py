@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import ctypes
 import json
 import logging
@@ -797,6 +798,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     f"_{self.mha_suffix}_{PoolName.DRAFT}_k",
                     f"_{self.mha_suffix}_{PoolName.DRAFT}_v",
                 ]
+        elif pool_name in (PoolName.QSA_INDEXER, PoolName.PLE_SHORT_CONV, PoolName.PLE_NGRAM):
+            # Keep each state type and TP shard in a separate storage key.
+            suffixes = [f"_{self.mha_suffix}_{pool_name}"]
         elif pool_name == PoolName.DRAFT_SWA:
             from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
             from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost

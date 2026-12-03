@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -45,6 +46,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_parallel,
     get_schedule,
     get_spec,
@@ -216,6 +218,11 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
         )
+        if get_disagg().disaggregation_mode in ("prefill", "decode"):
+            for runner in self.draft_runner_list:
+                token_to_kv_pool_allocator.register_draft_kv_pool(
+                    runner.token_to_kv_pool
+                )
         self.init_lm_head()
         self._init_boundary_kv_fix_state()
 

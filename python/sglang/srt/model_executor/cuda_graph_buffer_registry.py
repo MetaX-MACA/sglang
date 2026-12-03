@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2026 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -44,7 +45,12 @@ if TYPE_CHECKING:
 _has_foreach_copy = hasattr(torch, "_foreach_copy_")
 
 
-def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> None:
+def _grouped_foreach_copy_(
+    dsts: List[torch.Tensor],
+    srcs: List[torch.Tensor],
+    *,
+    use_small_copy: bool = True,
+) -> None:
     """Call torch._foreach_copy_ grouped by (dst_dtype, src_dtype) pairs
     (a single foreach call requires a uniform dtype pair)."""
 
@@ -57,7 +63,7 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
             for dst, src in zip(group_dsts, group_srcs):
                 dst.copy_(src)
 
-    if dsts and dsts[0].is_cuda:
+    if use_small_copy and dsts and dsts[0].is_cuda:
         from sglang.kernels.ops.memory.small_copy import try_small_copy
 
         if try_small_copy(dsts, srcs):
@@ -394,6 +400,7 @@ class CudaGraphBufferRegistry:
         raw_num_tokens: int,
         padded_num_tokens: int,
         pp_proxy_tensors: Optional[Any] = None,
+        use_small_copy: bool = True,
     ) -> None:
         """Copy FB → registry buffers.
 
@@ -467,7 +474,9 @@ class CudaGraphBufferRegistry:
                 gpu_dsts.append(dst)
                 gpu_srcs.append(src)
         if gpu_dsts:
-            _grouped_foreach_copy_(gpu_dsts, gpu_srcs)
+            _grouped_foreach_copy_(
+                gpu_dsts, gpu_srcs, use_small_copy=use_small_copy
+            )
         for dst, src in zip(cpu_dsts, cpu_srcs):
             dst.copy_(src)
 

@@ -1,6 +1,8 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import inspect
 import logging
 from contextlib import contextmanager
+from functools import lru_cache
 from typing import Any, Optional, Tuple, Union
 
 import torch
@@ -147,22 +149,111 @@ def grouped_gemm_nt_fp4bf16_masked(
         expected_m,
     )
 
+def grouped_gemm_nt_fp4fp8_masked(
+    lhs: Tuple[torch.Tensor, torch.Tensor],
+    rhs: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    out: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m: int,
+):
+    from mctlassEx import MaskedGroupedGEMM
+
+    a, scale_a = lhs
+    b, scale_b, scale_t = rhs
+    n_group, m, k = a.shape
+    _, n, _ = b.shape
+    scale_a = scale_a.transpose(-1, -2).contiguous()
+    b = b if b.dtype == torch.quint4x2 else b.view(torch.quint4x2)
+
+    MaskedGroupedGEMM()(
+        [m, n, k],
+        a,
+        b,
+        out,
+        masked_m,
+        scale_a=scale_a,
+        scale_b=scale_b,
+        scale_t=scale_t,
+        n_group=n_group,
+        group_size=128,
+        is_blockwise=True,
+        is_scale_a_1d=True,
+        is_scale_b_1d=False,
+        scale_a_layout="m-major",
+        scale_b_layout="n-major",
+        is_b_e2m1fp4x2=True,
+        use_hier_scale=True,
+    )
+
+
 def grouped_gemm_nt_int8int8bf16_masked(
     lhs: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
     rhs: Tuple[torch.Tensor, torch.Tensor],
     out: torch.Tensor,
     masked_m: torch.Tensor,
     expected_m: int,
+    overlap_args: Optional[Any] = None,
+    max_block_n: int = 128,
+    clamp_limit: Optional[float] = None,
 ):
     if not isinstance(lhs, tuple):
         lhs = (lhs.view(torch.int8), None)
-    deep_gemm.m_grouped_gemm_int8_int8_bf16_nt_masked(
-        lhs,
-        rhs,
-        out,
-        masked_m,
-        expected_m,
-    )
+    if clamp_limit is not None:
+        import mctlassEx
+        lhs_data, lhs_scales = lhs
+        rhs_data, rhs_scales = rhs
+
+        @lru_cache(maxsize=1)
+        def get_mctlass_op():
+            """Get mctlassEx operation handle (singleton)"""
+            return mctlassEx.mctlassExHandleWrapper()
+
+        mctlass_op = get_mctlass_op()
+        stream = torch.cuda.current_stream().cuda_stream
+
+        mctlass_op.mctlass_masked_group_gemm(
+            lhs_data,
+            rhs_data,
+            out,
+            lhs_scales,
+            rhs_scales,
+            masked_m,
+            stream
+        )
+        return None
+
+    if overlap_args is None:
+        deep_gemm.m_grouped_gemm_int8_int8_bf16_nt_masked(
+            lhs,
+            rhs,
+            out,
+            masked_m,
+            expected_m,
+        )
+        return None
+    else:
+        import mctlassEx
+        from mctlassEx import MaskedGroupedGEMM
+        assert isinstance(lhs, tuple), "lhs must be a tuple"
+        assert isinstance(rhs, tuple), "rhs must be a tuple"
+        num_groups, m, _ = lhs[0].shape
+        _, n, k = rhs[0].shape
+        MaskedGroupedGEMM()([m, n, k],
+                lhs[0],
+                rhs[0],
+                out,
+                masked_m,
+                A_packed = True,
+                B_packed = False,
+                scale_b = rhs[1],
+                signal = overlap_args.signal,
+                single_batch_overlap = True,
+                num_blocks=overlap_args.num_sms)
+        kernel_n = 128
+        kernel_m = 128
+        threshold = (n + kernel_n - 1) // kernel_n
+        # logger.info(f"kernel_m: {kernel_m}, threshold: {threshold}")
+        return kernel_m, threshold
 
 def _ensure_cuda(
     pair: Tuple[torch.Tensor, torch.Tensor],

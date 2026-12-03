@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from typing import List, Optional, Union
 
 from transformers.configuration_utils import PretrainedConfig
@@ -73,6 +74,17 @@ _GLM5_NEXT_TOP_LEVEL_CONFIG_KEYS = (
     "mlp_layer_types",
     "quantization_config",
 )
+
+
+def get_glm5_kda_head_shard() -> tuple[int, int]:
+    """Use CP x attention TP for KDA heads when prefill CP is configured."""
+    parallel = get_parallel()
+    cp_size = parallel.attn_cp_size if parallel.enable_prefill_cp else 1
+    cp_rank = parallel.attn_cp_rank if parallel.enable_prefill_cp else 0
+    return (
+        parallel.attn_tp_size * cp_size,
+        cp_rank * parallel.attn_tp_size + parallel.attn_tp_rank,
+    )
 
 
 class Glm5NextTextConfig(PretrainedConfig):
@@ -263,7 +275,7 @@ class Glm5NextTextConfig(PretrainedConfig):
     @property
     def mamba2_cache_params(self) -> KimiLinearCacheParams:
         shape = KimiLinearStateShape.create(
-            tp_world_size=get_parallel().attn_tp_size,
+            tp_world_size=get_glm5_kda_head_shard()[0],
             num_heads=self.linear_attn_config["num_heads"],
             head_dim=self.linear_attn_config["head_dim"],
             conv_kernel_size=self.linear_attn_config["short_conv_kernel_size"],

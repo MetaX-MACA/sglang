@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
@@ -131,6 +132,15 @@ def glm5_next_config(model_config: ModelConfig):
     ):
         return hf_config.get_text_config()
     return None
+
+
+def uses_glm5_next_pd_kv_only_cache(model_config, disagg, speculative_algorithm) -> bool:
+    return (
+        disagg.disaggregation_mode == "decode"
+        and disagg.disaggregation_decode_enable_radix_cache
+        and speculative_algorithm in ("NEXTN", "EAGLE")
+        and glm5_next_config(model_config) is not None
+    )
 
 
 def hybrid_kda_config(model_config: ModelConfig):

@@ -1,9 +1,15 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
+
+from sglang.srt.utils import is_maca
+
+from sglang.srt.layers.cp.base import get_cp_strategy
+from sglang.srt.layers.cp.utils import is_cp_active
 
 from sglang.srt.layers.attention.dsa.kpool_plan import (
     init_kpool_extend_metadata,
@@ -42,12 +48,21 @@ class DeepseekSparseAttnBackendKPoolMixin:
             topk_indices is None
             or self.dsa_index_kpool <= 1
             or dsa_impl in ("fa3", "tilelang", "trtllm")
+            or (
+                phase == "decode"
+                and dsa_impl == "flashmla_kv"
+                and is_maca()
+                and (
+                    not self.dsa_kv_cache_is_quantized
+                    or self._dequantize_flashmla_kpool_fp8
+                )
+            )
+            or (phase == "prefill" and dsa_impl == "flashmla_sparse")
         ):
             return
         raise NotImplementedError(
-            "index_kpool > 1 appends tail tokens to topk_indices and is "
-            f"currently only supported by the FA3/TileLang/TRTLLM DSA {phase} "
-            "backend."
+            f"The DSA {phase} backend ({dsa_impl}) does not support the "
+            "tail-extended index table produced by index_kpool > 1."
         )
 
     def _resolve_kpool_tail_backend(
@@ -91,6 +106,18 @@ class DeepseekSparseAttnBackendKPoolMixin:
         if forward_mode.is_extend_without_speculative():
             assert topk_transform_method is not None
             assert kpool_inputs is not None
+            local = {}
+            if is_cp_active(forward_batch):
+                local_q_lens, _, rows_cpu, rows = get_cp_strategy().shard_per_request(
+                    forward_batch.extend_seq_lens_cpu, forward_batch.extend_seq_lens
+                )
+                local = dict(
+                    local_real_page_table=metadata.real_page_table,
+                    local_seqlens_expanded=metadata.dsa_seqlens_expanded,
+                    local_extend_seq_lens_cpu=local_q_lens,
+                    local_seq_lens_cpu=forward_batch.seq_lens_cpu[rows_cpu].tolist(),
+                    local_req_pool_indices=forward_batch.req_pool_indices[rows.long()],
+                )
             return init_kpool_extend_metadata(
                 metadata,
                 forward_batch,
@@ -100,6 +127,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
                 topk_transform_method=topk_transform_method,
                 full_real_page_table=kpool_inputs.full_real_page_table,
                 full_seqlens_expanded=kpool_inputs.full_seqlens_expanded,
+                **local,
             )
 
         if forward_mode.is_decode_or_idle():

@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 import logging
@@ -928,3 +929,12 @@ def _ring_attention_varlen(
             pending_ops = None
             cur = nxt
     return out_acc.to(q.dtype)
+
+
+def _usp_input_all_to_all_prepacked_qkv(packed):
+    """Exchange destination-major fused Norm/RoPE output."""
+    world = get_ulysses_parallel_world_size()
+    assert packed.ndim == 4 and packed.shape[0] == world and packed.is_contiguous()
+    received = _usp_all_to_all_single(packed)
+    _, rows, heads, dims = packed.shape
+    return received.reshape(rows * world, heads, dims).split(dims // 3, dim=-1)

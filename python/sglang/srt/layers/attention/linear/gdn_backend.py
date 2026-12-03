@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from typing import Optional, Tuple, Union
 
 import msgspec
@@ -1115,6 +1116,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 state_checkpoint_every_n_tokens=(
                     forward_metadata.state_checkpoint_every_n_tokens
                 ),
+                # Pass the packed checkpoint slots used by state tracking.
+                state_checkpoint_indices=forward_metadata.track_ssm_h_src,
                 output=kwargs.get("linear_attn_output"),
             )
 

@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """The inputs of the V4.1 indexer backends, including the selection buffers they fill."""
 
 from __future__ import annotations

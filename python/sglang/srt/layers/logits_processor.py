@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -219,6 +220,10 @@ class LogitsProcessorOutput:
 
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None
+    # Set when a DSpark capture layer was skipped on an intermediate prefill
+    # chunk. The packed capture rows are placeholders and must not enter draft KV.
+    skip_dspark_prefill_injection: bool = False
+    skip_prefill_logits: bool = False
 
     ## Part 2: This part will be assigned in python/sglang/srt/layers/sampler.py::Sampler
     # he log probs of output tokens, if SGLANG_RETURN_ORIGINAL_LOGPROB = True, will get the log probs before applying temperature. If False, will get the log probs before applying temperature.
@@ -403,32 +408,35 @@ class LogitsMetadata:
             draft_extend_select_index=draft_extend_select_index,
         )
 
-    def compute_dp_attention_metadata(self):
-        cumtokens = torch.cumsum(self.global_num_tokens_for_logprob_gpu, dim=0)
+    def compute_dp_attention_metadata(self, lm_head_dp_size: Optional[int] = None):
+        counts = self.global_num_tokens_for_logprob_gpu
+        counts_cpu = self.global_num_tokens_for_logprob_cpu
+        buffer_len = self.global_dp_buffer_len
         dp_rank = get_parallel().attn_dp_rank
+        if lm_head_dp_size is not None:
+            # Counts are indexed by attention-DP replica, independently of PP rank.
+            start = (dp_rank // lm_head_dp_size) * lm_head_dp_size
+            counts = counts[start : start + lm_head_dp_size]
+            if counts_cpu is None:
+                buffer_len //= get_parallel().attn_dp_size // lm_head_dp_size
+            else:
+                counts_cpu = counts_cpu[start : start + lm_head_dp_size]
+            dp_rank -= start
+        if counts_cpu is not None:
+            buffer_len = sum(counts_cpu)
         if dp_rank == 0:
-            dp_local_start_pos = torch.zeros_like(
-                self.global_num_tokens_for_logprob_gpu[0]
-            )
+            self.dp_local_start_pos = torch.zeros_like(counts[0])
         else:
-            dp_local_start_pos = cumtokens[dp_rank - 1]
-
-        self.dp_local_start_pos = dp_local_start_pos
-        self.dp_local_num_tokens = self.global_num_tokens_for_logprob_gpu[dp_rank]
+            self.dp_local_start_pos = torch.cumsum(counts, dim=0)[dp_rank - 1]
+        self.dp_local_num_tokens = counts[dp_rank]
 
         hidden_size = get_dp_hidden_size()
         dtype = get_dp_dtype()
         device = get_dp_device()
 
-        if self.global_num_tokens_for_logprob_cpu is not None:
-            # create a smaller buffer to reduce peak memory usage
-            self.global_dp_buffer_len = sum(self.global_num_tokens_for_logprob_cpu)
-        else:
-            self.global_dp_buffer_len = self.global_dp_buffer_len
-
         self.gathered_buffer = torch.empty(
             (
-                self.global_dp_buffer_len,
+                buffer_len,
                 hidden_size,
             ),
             dtype=dtype,
@@ -448,12 +456,26 @@ class LogitsProcessor(nn.Module):
         self.config = config
         self.vocab_size = config.vocab_size
         self.logit_scale = logit_scale
-        self.use_attn_tp_group = get_parallel().enable_dp_lm_head
+        parallel = get_parallel()
+        self.lm_head_group = (
+            parallel.lm_head_tp_group if parallel.lm_head_tp_size > 1 else None
+        )
+        self.lm_head_dp_size = None
+        self.use_attn_tp_group = (
+            parallel.enable_dp_lm_head and self.lm_head_group is None
+        )
         self.use_tp_lm_head_all_to_all = get_parallel().enable_tp_lm_head_all_to_all
         self.use_fp32_lm_head = get_exec().features.enable_fp32_lm_head or getattr(
             config, "enable_lm_head_fp32", False
         )
-        if self.use_attn_tp_group:
+        if self.lm_head_group is not None:
+            ranks_per_dp = parallel.tp_size // parallel.attn_dp_size
+            self.lm_head_dp_size = max(1, self.lm_head_group.world_size // ranks_per_dp)
+            self.do_tensor_parallel_all_gather = not skip_all_gather
+            self.do_tensor_parallel_all_gather_dp_attn = (
+                self.do_tensor_parallel_all_gather and self.lm_head_dp_size > 1
+            )
+        elif self.use_attn_tp_group:
             self.attn_tp_size = get_parallel().attn_tp_size
             self.do_tensor_parallel_all_gather = (
                 not skip_all_gather and self.attn_tp_size > 1
@@ -484,7 +506,11 @@ class LogitsProcessor(nn.Module):
             max_tokens=triton_symm_mem_ag.recommended_max_tokens(
                 include_prefill=False, floor=128
             ),
-            enabled=self.do_tensor_parallel_all_gather and not self.use_attn_tp_group,
+            enabled=(
+                self.do_tensor_parallel_all_gather
+                and not self.use_attn_tp_group
+                and self.lm_head_group is None
+            ),
             skip_entry_sync=True,
         )
 
@@ -494,7 +520,7 @@ class LogitsProcessor(nn.Module):
             and not self.do_tensor_parallel_all_gather_dp_attn
         ):
             parallel = get_parallel()
-            group = (
+            group = self.lm_head_group or (
                 parallel.attn_tp_group if self.use_attn_tp_group else parallel.tp_group
             )
             chunking_group = group.cpu_group
@@ -799,12 +825,20 @@ class LogitsProcessor(nn.Module):
 
         if logits_metadata.forward_mode.is_idle():
             if self.empty_hiddens is None:
-                self.empty_hiddens = torch.empty(
-                    0,
-                    hidden_states.shape[1],
-                    dtype=hidden_states.dtype,
-                    device=hidden_states.device,
-                )
+                if self.lm_head_group is not None and self.do_tensor_parallel_all_gather_dp_attn:
+                    self.empty_hiddens = torch.zeros(
+                        1,
+                        hidden_states.shape[1],
+                        dtype=hidden_states.dtype,
+                        device=hidden_states.device,
+                    )
+                else:
+                    self.empty_hiddens = torch.empty(
+                        0,
+                        hidden_states.shape[1],
+                        dtype=hidden_states.dtype,
+                        device=hidden_states.device,
+                    )
             pruned_states = self.empty_hiddens
 
         return (
@@ -925,7 +959,9 @@ class LogitsProcessor(nn.Module):
             _trace_e2e_logits(
                 "tp_logits_gather_enter", logits_shape=tuple(logits.shape)
             )
-            if self.use_attn_tp_group:
+            if self.lm_head_group is not None:
+                logits = self.lm_head_group.all_gather(logits, -1)
+            elif self.use_attn_tp_group:
                 if logits_metadata.forward_mode.is_idle():
                     assert logits.shape[0] == 0
                     logits = logits.new_empty((0, self.vocab_size))
@@ -1040,7 +1076,7 @@ class LogitsProcessor(nn.Module):
                 local_shape=tuple(hidden_states.shape),
                 global_counts_cpu=logits_metadata.global_num_tokens_for_logprob_cpu,
             )
-            logits_metadata.compute_dp_attention_metadata()
+            logits_metadata.compute_dp_attention_metadata(self.lm_head_dp_size)
             _trace_e2e_logits(
                 "dp_metadata_returned",
                 buffer_shape=tuple(logits_metadata.gathered_buffer.shape),
@@ -1054,7 +1090,9 @@ class LogitsProcessor(nn.Module):
                 global_shape=tuple(hidden_states.shape),
                 local_shape=tuple(local_hidden_states.shape),
             )
-            dp_gather_replicate(hidden_states, local_hidden_states, logits_metadata)
+            dp_gather_replicate(
+                hidden_states, local_hidden_states, logits_metadata, group=self.lm_head_group
+            )
             _trace_e2e_logits("dp_hidden_gather_collective_returned")
             return hidden_states, local_hidden_states
         return hidden_states, hidden_states

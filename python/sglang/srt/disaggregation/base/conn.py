@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import dataclasses
@@ -74,6 +75,8 @@ class KVArgs:
     # Number of rows before the slice axis in each per-slot state tensor.
     state_slice_outer_counts: List[List[int]]
     is_hybrid_mla_backend: bool
+    # GLM5Next prefill CP shards KDA heads as well as attention tokens.
+    linear_state_cp_sharded: bool = False
     # Per-tensor conv sub-block dims (GDN: [key_dim, key_dim, value_dim]) so the
     # scatter transfer can slice each independently head-sharded sub-block; None
     # per tensor when the single contiguous slice already matches the layout.

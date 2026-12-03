@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -655,6 +656,20 @@ class TpModelWorker(BaseTpWorker):
 
             if is_verify:
                 # Skip sampling; spec_v2 worker fires its own publish post-verify.
+                return batch_result
+
+            if (
+                getattr(logits_output, "skip_dspark_prefill_injection", False)
+                or getattr(logits_output, "skip_prefill_logits", False)
+            ):
+                # Intermediate prefill chunks do not emit a token. The final
+                # chunk recomputes logits and injects the complete SWA tail.
+                batch_result.next_token_ids = torch.zeros(
+                    len(forward_batch.seq_lens),
+                    dtype=torch.long,
+                    device=forward_batch.input_ids.device,
+                )
+                self._maybe_finalize_elastic_cuda_graph_scale()
                 return batch_result
 
             # Delay sampling only for normal generation requests.

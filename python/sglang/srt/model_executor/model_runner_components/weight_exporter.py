@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import logging
@@ -23,6 +24,12 @@ class WeightExporter:
     get_model_path: Callable[[], str]
     get_model: Callable[[], Any]
     _weights_send_group: dict = field(default_factory=dict)
+
+    def _check_weight_export(self) -> None:
+        for module in self.get_model().modules():
+            error = getattr(module, "_weight_export_error", None)
+            if error is not None:
+                raise ValueError(error)
 
     def init_weights_send_group_for_remote_instance(
         self,
@@ -81,9 +88,13 @@ class WeightExporter:
         ports,
         group_name,
     ):
-        assert torch.distributed.is_initialized(), (
-            "Default torch process group must be initialized"
-        )
+        try:
+            self._check_weight_export()
+        except ValueError as error:
+            return False, str(error)
+        assert (
+            torch.distributed.is_initialized()
+        ), "Default torch process group must be initialized"
         assert group_name != "", "Group name cannot be empty"
 
         ports_list = ports.split(",")
@@ -124,6 +135,7 @@ class WeightExporter:
         return success, message
 
     def save_remote_model(self: WeightExporter, url: str):
+        self._check_weight_export()
         from sglang.srt.model_loader.loader import RemoteModelLoader
 
         logger.info(f"Saving model to {url}")
@@ -135,6 +147,7 @@ class WeightExporter:
         pattern: Optional[str] = None,
         max_size: Optional[int] = None,
     ):
+        self._check_weight_export()
         from sglang.srt.model_loader.loader import ShardedStateLoader
 
         logger.info(
@@ -150,6 +163,7 @@ class WeightExporter:
         Only used for unit test with an unoptimized performance.
         For optimized performance, please use torch.save and torch.load.
         """
+        self._check_weight_export()
         # TODO: (chenyang) Add support for Qwen models.
         try:
             return self.get_model().get_weights_by_name(

@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import logging
@@ -32,6 +33,7 @@ from sglang.srt.configs.hybrid_arch import (
     kimi_linear_config,
     linear_attn_model_spec,
     mamba2_config,
+    uses_glm5_next_pd_kv_only_cache,
 )
 from sglang.srt.configs.model_config import ModelImpl, is_deepseek_dsa
 from sglang.srt.environ import envs
@@ -54,6 +56,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    get_serving,
 )
 from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
 from sglang.srt.utils import ceil_align, is_hip
@@ -315,6 +318,10 @@ def build_kv_cache(
             "Transformers backend to avoid multimodal prefix-cache mismatches."
         )
 
+    mamba_state_from_prefill = uses_glm5_next_pd_kv_only_cache(
+        model_config, get_disagg(), spec_algorithm.name
+    )
+
     # Decode-side radix cache supports SWA only through the unified tree, whose
     # component pools preserve the full-attention prefix while transferring the
     # SWA window fresh. Hybrid SSM/KDA uses UnifiedRadixCache's Mamba
@@ -327,6 +334,25 @@ def build_kv_cache(
             validate_dsv41_decode_radix(
                 model_config, token_to_kv_pool, token_to_kv_pool_allocator
             )
+        if mamba_state_from_prefill:
+            memory = get_memory()
+            if (
+                not is_dsa
+                or is_hybrid_swa
+                or disable_radix_cache
+                or get_disagg().disaggregation_transfer_backend not in ("mooncake", "nixl")
+                or enable_hierarchical_cache
+                or memory.enable_lmcache
+                or memory.enable_flexkv
+                or memory.enable_unified_cache_external_linker
+                or memory.radix_cache_backend is not None
+                or memory.enable_session_radix_cache
+                or get_serving().enable_streaming_session
+            ):
+                raise ValueError(
+                    "GLM5Next NEXTN decode radix cache requires device-resident "
+                    "DSA KV with Mooncake or NIXL and the built-in radix tree."
+                )
         if is_hybrid_swa:
             if enable_hierarchical_cache:
                 raise ValueError(
@@ -398,6 +424,7 @@ def build_kv_cache(
         is_hybrid_swa=is_hybrid_swa,
         full_tokens_per_layer=full_tokens_per_layer,
         is_hybrid_ssm=is_hybrid_ssm,
+        mamba_state_from_prefill=mamba_state_from_prefill,
         is_dsa=is_dsa,
         enable_hierarchical_cache=enable_hierarchical_cache,
         disable_radix_cache=disable_radix_cache,

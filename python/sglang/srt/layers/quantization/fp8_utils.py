@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import logging
@@ -1239,7 +1240,7 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
     shape_supported = weight.shape[0] % 64 == 0 and weight.shape[1] % 128 == 0
     block_supported = list(block_size) in SUPPORT_FP8_LINEAR_BLOCK_SIZE
 
-    if not (shape_supported and dtype_supported and block_supported):
+    if not ((shape_supported and dtype_supported and block_supported) or envs.MX_FP8_MM_FORCE_DEEPGEMM.get()):
         # fall back to triton
         # If weight_scale is in UE8M0 packed format (int32), convert back to float32
         # UE8M0 format has shape (N, K//block_k//4) with dtype int32
@@ -1260,7 +1261,8 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
             input_2d,
             block_size[1],
             column_major_scales=True,
-            scale_tma_aligned=True,
+            # MACA consumes packed column scales; its AOT cast cannot write padding.
+            scale_tma_aligned=not _is_maca,
             scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
         )
     else:
@@ -1859,6 +1861,27 @@ def quant_weight_ue8m0(
     )
 
     return out_w, out_s
+
+
+def to_column_major_scale_layout(scale: torch.Tensor) -> torch.Tensor:
+    """Return a scale tensor with the same shape but column-major physical order.
+
+    For a 2D scale with logical shape (N, K), the returned tensor keeps logical
+    shape (N, K) while allocating physical storage as (K, N).  This lets a later
+    `scale.T.contiguous()` become a no-op because `scale.T` is already
+    contiguous.  Batch dimensions before (N, K) are preserved.
+    """
+    if scale.ndim < 2:
+        return scale
+    if scale.transpose(-1, -2).is_contiguous():
+        return scale
+
+    *batch_shape, n, k = scale.shape
+    column_major = torch.empty(
+        (*batch_shape, k, n), device=scale.device, dtype=scale.dtype
+    ).transpose(-1, -2)
+    column_major.copy_(scale)
+    return column_major
 
 
 # NOTE copy and modified from DeepGEMM

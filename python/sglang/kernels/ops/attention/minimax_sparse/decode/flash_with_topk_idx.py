@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2025 XunhaoLai. All rights reserved.
 """Standalone decode sparse-attention kernels (bf16 / fp16 only).
 
@@ -11,24 +12,144 @@ attend only to the selected top-k blocks with the main head.
 No fp8, no sglang, no project utils. Paged KV via ``req_to_token`` / ``slot_ids``.
 """
 
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
 
-from ..common.utils import _check_dtypes
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_xpu
 
 from ..common.utils import (
     _bitonic_merge,
+    _check_dtypes,
     _sort_ids_ascending,
     check_sparse_kv_fp8,
     robust_allocator,
     sparse_out_dtype,
     unit_scale,
 )
+
+# MXC600 tuning targets measured by the ACL kernel team.
+_DECODE_KV_TARGET_GRID = 256
+_DECODE_BS1_SCORE_ONLY_KV_TARGET_GRID = 512
+_DECODE_BS8_KV_TARGET_GRID = 4096
+_DECODE_BS8_SCORE_ONLY_KV_TARGET_GRID = 2048
+
+
+# --------------------------------------------------------------------------- #
+# Step 1a: score-only kernel (used when disable_index_value=True; no V loaded) #
+# --------------------------------------------------------------------------- #
+@triton.jit
+def _decode_score_bs1_block_kernel(
+    q_ptr,
+    k_cache_ptr,
+    req_to_token_ptr,
+    score_ptr,
+    seq_lens,
+    slot_ids,
+    max_slots,
+    sm_scale,
+    k_scale,
+    init_blocks: tl.constexpr,
+    local_blocks: tl.constexpr,
+    stride_q_h,
+    stride_q_d,
+    stride_k_s,
+    stride_k_h,
+    stride_k_d,
+    stride_r2t_b,
+    stride_s_h,
+    stride_s_n,
+    SCORE_TYPE: tl.constexpr,
+    IS_FP8: tl.constexpr,
+):
+    """Score one 64-token block per program for the bs=1 GQA-4 shape."""
+    tl.static_assert(SCORE_TYPE == "max" or SCORE_TYPE == "lse")
+    block_idx = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    seq_len = tl.load(seq_lens).to(tl.int32)
+    num_blocks = tl.cdiv(seq_len, 64)
+    if block_idx >= num_blocks:
+        return
+
+    sid_raw = tl.load(slot_ids).to(tl.int64)
+    sid = (sid_raw + max_slots) % max_slots
+    off_n = tl.arange(0, 64)
+    off_d = tl.arange(0, 128)
+    off_h = tl.arange(0, 16)
+    pos = block_idx * 64 + off_n
+    pos_mask = pos < seq_len
+    slots = tl.load(
+        req_to_token_ptr + sid * stride_r2t_b + pos,
+        mask=pos_mask,
+        other=0,
+    ).to(tl.int64)
+    slots = (slots + max_slots) % max_slots
+
+    q = tl.load(
+        q_ptr
+        + (kv_head * 4 + off_h[None, :]) * stride_q_h
+        + off_d[:, None] * stride_q_d,
+        mask=off_h[None, :] < 4,
+        other=0.0,
+    )
+    k = tl.load(
+        k_cache_ptr
+        + slots[:, None] * stride_k_s
+        + kv_head * stride_k_h
+        + off_d[None, :] * stride_k_d,
+        mask=pos_mask[:, None],
+        other=0.0,
+    )
+    if IS_FP8:
+        k = k.to(q.dtype)
+    qk = tl.trans(tl.dot(k, q)) * (sm_scale * 1.4426950409 * k_scale)
+    qk = tl.where(pos_mask[None, :], qk, float("-inf"))
+    block_max = tl.max(qk, axis=1)
+    if SCORE_TYPE == "max":
+        block_score = block_max
+    else:
+        safe_max = tl.where(block_max == float("-inf"), 0.0, block_max)
+        block_score = block_max + tl.log2(
+            tl.sum(tl.exp2(qk - safe_max[:, None]), axis=1)
+        )
+        block_score = tl.where(block_score != block_score, float("-inf"), block_score)
+
+    local_start = tl.maximum(0, num_blocks - local_blocks)
+    is_init = block_idx < init_blocks
+    is_local = block_idx >= local_start
+    block_score = tl.where(is_local, 1e29, tl.where(is_init, 1e30, block_score))
+    tl.store(
+        score_ptr + (kv_head * 4 + off_h) * stride_s_h + block_idx * stride_s_n,
+        block_score.to(score_ptr.dtype.element_ty),
+        mask=off_h < 4,
+    )
+
+
+def _prune_decode_index_score_configs(configs, nargs, **kwargs):
+    if _ON_HIP:
+        return configs
+    configs = _prune_decode_configs(configs, nargs, **kwargs)
+    is_bs8_target = (
+        nargs["batch_size"] == 8
+        and nargs["gqa_group_size"] == 4
+        and nargs["head_dim"] == 128
+        and nargs["block_size"] == 64
+        and nargs["topk"] == 16
+        and kwargs["NUM_KV_CHUNKS"] == 256
+    )
+    if not is_bs8_target:
+        return configs
+    return [
+        config
+        for config in configs
+        if config.kwargs["BLOCK_SIZE_N"] == 64
+        and config.num_warps == 2
+        and config.num_stages == 2
+    ]
+
 
 # Must match _MAX_NUM_BLOCKS in ops/attention/minimax_decode_topk.py.
 _JIT_TOPK_MAX_NUM_BLOCKS = 16384 if torch.version.hip else 4096
@@ -42,7 +163,12 @@ def _prune_decode_configs(configs, named_args, **kwargs):
     than every tile) and let triton report the real failure.
     """
     block_size = named_args["block_size"]
-    kept = [c for c in configs if c.kwargs["BLOCK_SIZE_N"] <= block_size and block_size % c.kwargs["BLOCK_SIZE_N"] == 0]
+    kept = [
+        c
+        for c in configs
+        if c.kwargs["BLOCK_SIZE_N"] <= block_size
+        and block_size % c.kwargs["BLOCK_SIZE_N"] == 0
+    ]
     return kept or list(configs)
 
 
@@ -63,7 +189,7 @@ _DECODE_SCORE_CONFIGS = (
     else [
         triton.Config({"BLOCK_SIZE_N": BN}, num_warps=nw, num_stages=ns)
         for BN in [16, 32, 64]
-        for nw in [4, 8, 16]
+        for nw in [1, 2, 4, 8, 16]
         for ns in [1, 2, 3]
     ]
 )
@@ -80,14 +206,28 @@ _DECODE_SCORE_HEURISTICS = {
 
 @triton.heuristics(_DECODE_SCORE_HEURISTICS)
 @triton.autotune(
-    configs=([triton.Config({"BLOCK_SIZE_N": BN}, num_warps=nw, num_stages=ns) for BN in [16, 32, 64] for nw in [4, 8, 16] for ns in [1, 2, 3]] if "metax" in torch.__version__ else _DECODE_SCORE_CONFIGS),
+    configs=(
+        [
+            triton.Config({"BLOCK_SIZE_N": BN}, num_warps=nw, num_stages=ns)
+            for BN in [16, 32, 64]
+            for nw in [1, 2, 4, 8, 16]
+            for ns in [1, 2, 3]
+        ]
+        if "metax" in torch.__version__
+        else _DECODE_SCORE_CONFIGS
+    ),
     key=[
+        "BATCH_SIZE_BUCKET",
         "gqa_group_size",
         "head_dim",
         "block_size",
+        "topk",
+        "NUM_KV_CHUNKS",
+        "SCORE_TYPE",
+        "SKIP_TRIVIAL_TOPK_SCORE",
     ],
     prune_configs_by=(
-        None if _ON_HIP else {"early_config_prune": _prune_decode_configs}
+        None if _ON_HIP else {"early_config_prune": _prune_decode_index_score_configs}
     ),
 )
 @triton.jit
@@ -270,13 +410,45 @@ def _decode_score_kernel(
         is_init = curr_block_idx < init_blocks
         is_local = (curr_block_idx >= local_start) & (curr_block_idx < num_blocks)
         score = tl.where(is_local, 1e29, tl.where(is_init, 1e30, score))
-        tl.store(s_ptrs, tl.reshape(score, (BLOCK_SIZE_H, 1)).to(score_ptr.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(
+            s_ptrs,
+            tl.reshape(score, (BLOCK_SIZE_H, 1)).to(score_ptr.dtype.element_ty),
+            boundary_check=(0, 1),
+        )
         s_ptrs = tl.advance(s_ptrs, (0, 1))
 
 
 # --------------------------------------------------------------------------- #
 # Step 1b: score + index-head attention kernel                                #
 # --------------------------------------------------------------------------- #
+def _prune_decode_index_attn_configs(configs, nargs, **kwargs):
+    configs = _prune_decode_configs(configs, nargs, **kwargs)
+    is_target_shape = (
+        nargs["batch_size"] in (1, 8)
+        and nargs["gqa_group_size"] == 4
+        and nargs["head_dim"] == 128
+        and nargs["sink_ptr"] is None
+        and nargs["block_size"] == 64
+        and nargs["topk"] == 16
+    )
+    if not is_target_shape:
+        return configs
+
+    if nargs["batch_size"] == 8:
+        block_size_n, num_warps, num_stages = 16, 1, 2
+    else:
+        block_size_n = 16
+        num_warps = 2 if kwargs["NUM_KV_CHUNKS"] == 512 else 1
+        num_stages = 1
+    return [
+        config
+        for config in configs
+        if config.kwargs["BLOCK_SIZE_N"] == block_size_n
+        and config.num_warps == num_warps
+        and config.num_stages == num_stages
+    ]
+
+
 @triton.heuristics(
     {
         "BLOCK_SIZE_H": lambda args: max(
@@ -284,21 +456,28 @@ def _decode_score_kernel(
         ),
         "BLOCK_SIZE_D": lambda args: triton.next_power_of_2(args["head_dim"]),
         "HAS_SINK": lambda args: args["sink_ptr"] is not None,
+        "BATCH_SIZE_BUCKET": lambda args: triton.next_power_of_2(args["batch_size"]),
     }
 )
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_SIZE_N": BN}, num_warps=nw, num_stages=ns)
         for BN in [16, 32, 64]
-        for nw in [4, 8, 16]
+        for nw in [1, 2, 4, 8, 16]
         for ns in [1, 2, 3]
     ],
     key=[
+        "BATCH_SIZE_BUCKET",
         "gqa_group_size",
         "head_dim",
         "block_size",
+        "topk",
+        "NUM_KV_CHUNKS",
+        "HAS_SINK",
+        "SCORE_TYPE",
+        "SKIP_TRIVIAL_TOPK_SCORE",
     ],
-    prune_configs_by={"early_config_prune": _prune_decode_configs},
+    prune_configs_by={"early_config_prune": _prune_decode_index_attn_configs},
 )
 @triton.jit
 def _decode_score_attn_kernel(
@@ -352,6 +531,7 @@ def _decode_score_attn_kernel(
     stride_s_b,
     stride_s_n,
     # META parameters
+    BATCH_SIZE_BUCKET: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_D: tl.constexpr,
@@ -443,9 +623,9 @@ def _decode_score_attn_kernel(
     r2t_base = req_to_token_ptr + sid * stride_r2t_b
     prefetch_pos = chunk_start + off_n
     prefetch_mask = prefetch_pos < seq_len
-    prefetched_slots = tl.load(
-        r2t_base + prefetch_pos, mask=prefetch_mask, other=0
-    ).to(tl.int64)
+    prefetched_slots = tl.load(r2t_base + prefetch_pos, mask=prefetch_mask, other=0).to(
+        tl.int64
+    )
     first_slots = (prefetched_slots + max_slots) % max_slots
     k = tl.load(
         k_cache_ptr
@@ -527,11 +707,15 @@ def _decode_score_attn_kernel(
             p = tl.exp2(qk - m_ij[:, None])
             l_ij = tl.sum(p, axis=1)
             acc_o_scale = tl.exp2(m_i - m_ij)
-            acc_o = acc_o * acc_o_scale[:, None]
-            # [H, N], [N, D] -> [H, D]
             if IS_FP8:
                 v = v.to(q.dtype)
-            acc_o += tl.dot(p.to(v.dtype), v) * v_scale
+            # The fused accumulator assumes unit V scale; calibrated caches
+            # retain the scale-aware update without rescaling prior partials.
+            if BATCH_SIZE_BUCKET == 1 or v_scale != 1.0:
+                acc_o = acc_o * acc_o_scale[:, None]
+                acc_o += tl.dot(p.to(v.dtype), v) * v_scale
+            else:
+                acc_o = tl.dot(p.to(v.dtype), v, acc=acc_o * acc_o_scale[:, None])
             m_i = m_ij
             l_i = l_i * acc_o_scale + l_ij
             # advance to prefetched K/V for the next sub-tile
@@ -547,7 +731,11 @@ def _decode_score_attn_kernel(
         is_init = curr_block_idx < init_blocks
         is_local = (curr_block_idx >= local_start) & (curr_block_idx < num_blocks)
         score = tl.where(is_local, 1e29, tl.where(is_init, 1e30, score))
-        tl.store(s_ptrs, tl.reshape(score, (BLOCK_SIZE_H, 1)).to(score_ptr.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(
+            s_ptrs,
+            tl.reshape(score, (BLOCK_SIZE_H, 1)).to(score_ptr.dtype.element_ty),
+            boundary_check=(0, 1),
+        )
         s_ptrs = tl.advance(s_ptrs, (0, 1))
     # final scale
     acc_o = acc_o / l_i[:, None]
@@ -637,6 +825,59 @@ def _merge_attn_out_kernel(
     # save o
     o_ptrs = o_ptr + pid_b * stride_o_b + pid_h * stride_o_h + off_d * stride_o_d
     tl.store(o_ptrs, o.to(o_ptr.dtype.element_ty), mask=off_d < head_dim)
+
+
+# Step 1 top-k: direct or 2-stage split-K Triton fallback                     #
+@triton.heuristics({"BLOCK_SIZE_T": lambda args: triton.next_power_of_2(args["topk"])})
+@triton.jit
+def _topk_index_direct_kernel(
+    s_ptr,
+    ti_ptr,
+    seq_lens,
+    block_size: tl.constexpr,
+    topk: tl.constexpr,
+    stride_s_h,
+    stride_s_b,
+    stride_s_k,
+    stride_ti_h,
+    stride_ti_b,
+    stride_ti_t,
+    BLOCK_SIZE_K: tl.constexpr,
+    BLOCK_SIZE_T: tl.constexpr,
+):
+    """Select top-k in one pass for small score vectors."""
+    tl.static_assert(BLOCK_SIZE_K > BLOCK_SIZE_T)
+    pid_b = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    seq_len = tl.load(seq_lens + pid_b)
+    num_blocks = (seq_len + block_size - 1) // block_size
+    off_k = tl.arange(0, BLOCK_SIZE_K)
+    valid = off_k < num_blocks
+    score = tl.load(
+        s_ptr + pid_h * stride_s_h + pid_b * stride_s_b + off_k * stride_s_k,
+        mask=valid,
+        other=-1e30,
+    ).to(tl.float32)
+    score = tl.where(score != score, -1e30, score)
+    idx = tl.where(valid, off_k + 1, 0).to(tl.int32)
+
+    n_dims: tl.constexpr = tl.standard._log2(BLOCK_SIZE_K)
+    for j in tl.static_range(1, n_dims):
+        score, idx = _bitonic_merge(score, idx, j, 2, n_dims)
+    score, idx = _bitonic_merge(score, idx, n_dims, True, n_dims)
+    extract_mask = tl.arange(0, BLOCK_SIZE_K // BLOCK_SIZE_T) == 0
+    final_idx = tl.sum(
+        extract_mask[:, None]
+        * tl.reshape(idx - 1, [BLOCK_SIZE_K // BLOCK_SIZE_T, BLOCK_SIZE_T]),
+        axis=0,
+    )
+    off_t = tl.arange(0, BLOCK_SIZE_T)
+    final_idx = tl.where(off_t < tl.minimum(topk, num_blocks), final_idx, -1)
+    tl.store(
+        ti_ptr + pid_h * stride_ti_h + pid_b * stride_ti_b + off_t * stride_ti_t,
+        final_idx.to(ti_ptr.dtype.element_ty),
+        mask=off_t < topk,
+    )
 
 
 @triton.heuristics(
@@ -940,16 +1181,68 @@ def flash_decode_with_topk_idx(
     # without relying on split-K. At tiny batch (bs=1) the grid is propped up
     # by split-K itself; capping there shrinks the grid below the SM count and
     # loses occupancy, so we leave it uncapped.
-    TARGET_GRID = 4096
-    MAX_NUM_KV_CHUNKS = 256
-    MIN_BLOCKS_PER_CHUNK = 2
-    MIN_BATCH_FOR_CAP = 8
     score_kv_len = min(max_seqlen, max_kv_len)
     max_seqblock = triton.cdiv(score_kv_len, block_size)
+    is_bs1_score_only_shape = (
+        disable_index_value
+        and batch_size == 1
+        and num_q_heads == 4
+        and num_kv_heads == 1
+        and gqa_group_size == 4
+        and head_dim == 128
+        and block_size == 64
+        and topk == 16
+        and sink is None
+    )
+    is_bs1_long_index_shape = (
+        not disable_index_value
+        and batch_size == 1
+        and gqa_group_size == 4
+        and head_dim == 128
+        and block_size == 64
+        and topk == 16
+        and sink is None
+        and max_seqblock > 1024
+    )
+    is_bs8_index_shape = (
+        not disable_index_value
+        and batch_size == 8
+        and gqa_group_size == 4
+        and head_dim == 128
+        and block_size == 64
+        and topk == 16
+        and sink is None
+    )
+    is_bs8_score_only_shape = (
+        disable_index_value
+        and batch_size == 8
+        and gqa_group_size == 4
+        and head_dim == 128
+        and block_size == 64
+        and topk == 16
+        and sink is None
+    )
+    if is_bs1_score_only_shape or is_bs1_long_index_shape:
+        target_grid = _DECODE_BS1_SCORE_ONLY_KV_TARGET_GRID
+    elif is_bs8_index_shape:
+        target_grid = _DECODE_BS8_KV_TARGET_GRID
+    elif is_bs8_score_only_shape:
+        target_grid = _DECODE_BS8_SCORE_ONLY_KV_TARGET_GRID
+    else:
+        target_grid = _DECODE_KV_TARGET_GRID
+    max_num_kv_chunks = 512
+    min_blocks_per_chunk = 2
+    min_batch_for_cap = 8
     target = max(
         1,
-        min(MAX_NUM_KV_CHUNKS, TARGET_GRID // max(1, batch_size * num_kv_heads)),
+        min(
+            max_num_kv_chunks,
+            target_grid // max(1, batch_size * num_kv_heads),
+        ),
     )
+    if batch_size * num_kv_heads >= min_batch_for_cap:
+        chunk_cap = max(1, max_seqblock // min_blocks_per_chunk)
+        target = min(target, chunk_cap)
     NUM_KV_CHUNKS = 1 << (target.bit_length() - 1)
     # score_kv_len = min(max_seqlen, max_kv_len)
     # The score producers below write every valid block column
@@ -958,7 +1251,7 @@ def flash_decode_with_topk_idx(
     # seq_len are never read. Avoid a full-tensor -inf memset here; on CUDA graph
     # capture the static score shape can be much larger than the live context.
     score = torch.empty(
-        (num_q_heads, batch_size, triton.cdiv(max_kv_len, block_size)),
+        (num_q_heads, batch_size, max_seqblock),
         dtype=torch.float32,
         device=q.device,
     )
@@ -976,7 +1269,33 @@ def flash_decode_with_topk_idx(
     skip_trivial_topk_score = use_dense_main_attn or use_jit_topk
 
     grid = (batch_size * NUM_KV_CHUNKS, num_kv_heads)
-    if disable_index_value:
+    if is_bs1_score_only_shape:
+        _decode_score_bs1_block_kernel[(score.shape[2], num_kv_heads)](
+            q,
+            k_cache,
+            req_to_token,
+            score,
+            seq_lens,
+            slot_ids,
+            max_slots,
+            sm_scale,
+            k_scale,
+            init_blocks,
+            local_blocks,
+            q.stride(1),
+            q.stride(2),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            k_cache.stride(2),
+            req_to_token.stride(0),
+            score.stride(0),
+            score.stride(2),
+            SCORE_TYPE=score_type,
+            IS_FP8=is_fp8,
+            num_warps=4,
+            num_stages=1,
+        )
+    elif disable_index_value:
         _decode_score_kernel[grid](
             q,
             k_cache,
@@ -1078,20 +1397,18 @@ def flash_decode_with_topk_idx(
         (num_q_heads, batch_size, topk),
         device=score.device,
         dtype=torch.int32,
-        )
+    )
     real_seq_lens = None
     # if use_dense_main_attn:
     if use_jit_topk:
-        from sglang.kernels.ops.attention.minimax_decode_topk import (
-            # minimax_decode_topk_page_table,
-            minimax_decode_topk
+        from sglang.kernels.ops.attention.minimax_decode_topk import (  # minimax_decode_topk_page_table,
+            minimax_decode_topk,
         )
+
         # topk_idx, real_seq_lens = minimax_decode_topk_page_table(
         #     score, seq_lens, req_to_token, slot_ids, block_size, topk, page_size
         # )
-        topk_idx = minimax_decode_topk(
-            score, seq_lens, block_size, topk, topk_idx
-        )
+        topk_idx = minimax_decode_topk(score, seq_lens, block_size, topk, topk_idx)
         if disable_index_value:
             return None, topk_idx, real_seq_lens
         # fall through to the idx_o (index value) merge, then return
@@ -1107,8 +1424,42 @@ def flash_decode_with_topk_idx(
     #         dtype=torch.int32,
     #     )
 
+    is_direct_score_topk = (
+        disable_index_value
+        and not use_dense_main_attn
+        and batch_size in (1, 8)
+        and num_q_heads == 4
+        and num_kv_heads == 1
+        and head_dim == 128
+        and block_size == 64
+        and topk == 16
+        and sink is None
+        and score.shape[2] <= (256 if batch_size == 1 else 128)
+    )
     if _skip_block_topk:
         pass
+    elif is_direct_score_topk:
+        block_size_k = max(
+            2 * triton.next_power_of_2(topk),
+            triton.next_power_of_2(score.shape[2]),
+        )
+        num_warps = 2 if block_size_k <= 64 else 4 if block_size_k <= 128 else 8
+        _topk_index_direct_kernel[(batch_size, num_q_heads)](
+            score,
+            topk_idx,
+            seq_lens,
+            block_size,
+            topk,
+            score.stride(0),
+            score.stride(1),
+            score.stride(2),
+            topk_idx.stride(0),
+            topk_idx.stride(1),
+            topk_idx.stride(2),
+            BLOCK_SIZE_K=block_size_k,
+            num_warps=num_warps,
+            num_stages=2,
+        )
     elif use_jit_topk:
         # Single-stage JIT radix-select: one kernel, no intermediate buffers.
         # Equivalent output to the 2-stage path (set of block ids, front-packed,

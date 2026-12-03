@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Config for online or serialized INT8 ConvRot via comfy_kitchen."""
 
@@ -25,6 +26,20 @@ from sglang.srt.layers.quantization.utils import is_layer_skipped
 logger = init_logger(__name__)
 
 _SUPPORTED_GROUP_SIZES = (16, 64, 256)
+
+
+def _comfy_kitchen_available() -> bool:
+    """Whether the fused comfy_kitchen kernels can run on this host.
+
+    comfy_kitchen ships x86-NVIDIA builds only; MetaX MACA hosts cannot load
+    it, and serialized ConvRot layers run on the MACA sgl_kernel executor
+    (minimax_h3_convrot.ConvRotLinearMethod) instead.
+    """
+    try:
+        import comfy_kitchen  # noqa: F401
+    except ImportError:
+        return False
+    return hasattr(torch.ops.comfy_kitchen, "int8_linear")
 
 
 class KitchenInt8Config(QuantizationConfig):
@@ -131,6 +146,14 @@ class KitchenInt8Config(QuantizationConfig):
                     f"ConvRot group size {marker_group_size}"
                 )
             self.selected.append(prefix)
+            if not _comfy_kitchen_available():
+                # MetaX MACA has no comfy_kitchen build: run the serialized
+                # ConvRot layer on the MACA sgl_kernel executor instead.
+                from sglang.multimodal_gen.runtime.layers.quantization.minimax_h3_convrot import (
+                    ConvRotLinearMethod,
+                )
+
+                return ConvRotLinearMethod(group_size=marker_group_size)
             return KitchenInt8LinearMethod(
                 self,
                 group_size=marker_group_size,

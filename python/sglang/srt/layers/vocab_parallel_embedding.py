@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.3.post1/vllm/model_executor/layers/vocab_parallel_embedding.py
@@ -241,6 +242,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         enable_tp: bool = True,
         use_attn_tp_group: bool = False,
         use_presharded_weights: bool = False,
+        use_lm_head_tp_group: bool = False,
     ):
         super().__init__()
         self.quant_config = quant_config
@@ -248,8 +250,16 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         self.enable_tp = enable_tp
         self.use_attn_tp_group = use_attn_tp_group
+        self.use_lm_head_tp_group = use_lm_head_tp_group
+        assert not (
+            use_attn_tp_group and use_lm_head_tp_group
+        ), "use_attn_tp_group and use_lm_head_tp_group are mutually exclusive"
+
         if self.enable_tp:
-            if use_attn_tp_group:
+            if use_lm_head_tp_group:
+                tp_rank = get_parallel().lm_head_tp_group.rank_in_group
+                self.tp_size = get_parallel().lm_head_tp_group.world_size
+            elif use_attn_tp_group:
                 tp_rank = get_parallel().attn_tp_rank
                 self.tp_size = get_parallel().attn_tp_size
             else:
@@ -257,6 +267,7 @@ class VocabParallelEmbedding(torch.nn.Module):
                 self.tp_size = get_parallel().tp_size
         else:
             assert use_attn_tp_group is False
+            assert use_lm_head_tp_group is False
             tp_rank = 0
             self.tp_size = 1
 
@@ -584,6 +595,10 @@ class VocabParallelEmbedding(torch.nn.Module):
         if self.tp_size > 1 and not get_attn_tp_context().input_scattered:
             if self.use_attn_tp_group:
                 output_parallel = attn_tp_all_reduce(output_parallel)
+            elif self.use_lm_head_tp_group:
+                output_parallel = get_parallel().lm_head_tp_group.all_reduce(
+                    output_parallel
+                )
             else:
                 # Reduce across all the model parallel GPUs.
                 output_parallel = tensor_model_parallel_all_reduce(output_parallel)
@@ -629,6 +644,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         enable_tp: bool = True,
         use_attn_tp_group: bool = False,
         use_presharded_weights: bool = False,
+        use_lm_head_tp_group: bool = False,
     ):
         super().__init__(
             num_embeddings,
@@ -640,6 +656,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             prefix=prefix,
             enable_tp=enable_tp,
             use_attn_tp_group=use_attn_tp_group,
+            use_lm_head_tp_group=use_lm_head_tp_group,
             use_presharded_weights=use_presharded_weights,
         )
         self.quant_config = quant_config

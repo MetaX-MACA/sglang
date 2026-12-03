@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
@@ -13,6 +14,10 @@ from sglang.srt.layers.moe.utils import (
     is_shared_experts_fusion_disabled,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.minimax_m3_mxfp4 import (
+    MiniMaxM3Mxfp4MoEMethod,
+    minimax_m3_expert_dtype,
+)
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
@@ -152,6 +157,8 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         the loader before any layer is built; the experts live on the text
         config."""
         text_config = getattr(hf_config, "text_config", hf_config)
+        if minimax_m3_expert_dtype(text_config) == "fp4":
+            return "RTN routed experts are FP4 but shared experts must remain FP8."
         if not getattr(text_config, "n_shared_experts", None):
             return "No shared experts are defined in the config."
         if quant_config is not None and quant_config.get_name() == "modelopt_mixed":
@@ -179,7 +186,10 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
 
     def _determine_num_fused_shared_experts(self) -> None:
         # The decision was installed by the loader; this only reads it.
-        if is_shared_experts_fusion_disabled():
+        if (
+            minimax_m3_expert_dtype(self.config.text_config) == "fp4"
+            or is_shared_experts_fusion_disabled()
+        ):
             return
         self.num_fused_shared_experts = self.config.text_config.n_shared_experts
         assert self.num_fused_shared_experts == 1, (
@@ -342,6 +352,11 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 name, loaded_weight, params_dict, vit_qkv_weights, vit_qkv_biases
             )
 
+        for module in self.modules():
+            method = getattr(module, "quant_method", None)
+            if isinstance(method, MiniMaxM3Mxfp4MoEMethod):
+                method.validate_checkpoint_coverage(module)
+
         merge_vit_qkv_weights(vit_qkv_weights, vit_qkv_biases, params_dict)
 
         build_minimax_fused_qkv_index(self)
@@ -400,6 +415,10 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
             is_expert_weight = True
             new_name = name.replace(weight_name, param_name)
             if new_name not in params_dict:
+                if minimax_m3_expert_dtype(self.config.text_config) == "fp4":
+                    raise ValueError(
+                        f"MiniMax-M3 RTN parameter missing: {name} -> {new_name}"
+                    )
                 continue
             param = params_dict[new_name]
             param.weight_loader(
@@ -410,6 +429,13 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 expert_id=expert_id,
             )
             return
+        if (
+            "mlp.experts." in name
+            and minimax_m3_expert_dtype(self.config.text_config) == "fp4"
+        ):
+            raise ValueError(
+                f"MiniMax-M3 RTN unrecognized routed expert tensor: {name}"
+            )
         if is_expert_weight:
             return
 

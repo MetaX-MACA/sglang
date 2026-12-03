@@ -1,3 +1,4 @@
+/* 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved. */
 // Radix-select fast top-k with the AOT fast_topk_v2 semantics: for each row b,
 // select the kTopK largest scores in [row_starts[b], row_starts[b] + lengths[b])
 // and write their indices relative to row_starts[b]; order within a row is unspecified.

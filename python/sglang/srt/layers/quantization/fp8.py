@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/layers/quantization/fp8.py
@@ -71,6 +72,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     requant_block_scale_ue8m0_for_deepgemm,
     resolve_block_fp8_mxfp8_backend,
     resolve_mxfp8_dense_gemm_backend,
+    to_column_major_scale_layout,
     torch_w8a8_block_fp8_linear,
     unshuffle_aiter_fp8_weight,
     use_aiter_bpreshuffle_gemm,
@@ -821,6 +823,14 @@ class Fp8LinearMethod(LinearMethodBase):
 
         layer.weight.data = weight.data
         layer.weight_scale_inv.data = weight_scale.data
+        if (
+            self.w8a8_block_fp8_linear is deepgemm_w8a8_block_fp8_linear_with_fallback
+            and layer.weight_scale_inv.dtype == torch.float32
+            and envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
+        ):
+            layer.weight_scale_inv.data = to_column_major_scale_layout(
+                layer.weight_scale_inv.data
+            )
         if self.block_fp8_as_mxfp8:
             self._prepare_block_fp8_as_mxfp8(layer)
 
@@ -1159,6 +1169,11 @@ class Fp8LinearMethod(LinearMethodBase):
             and isinstance(x[0], torch.dtype)
         ):
             x = (x[1], x[2])
+
+        if isinstance(x, tuple) and x and isinstance(x[0], torch.Tensor):
+            assert x[0].dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz), (
+                f"FP8 linear received a non-FP8 quantized tuple: {x[0].dtype}"
+            )
             
         if self.use_marlin:
             return torch.ops.sglang.apply_fp8_marlin_linear(
@@ -1335,11 +1350,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 raise ValueError(
                     "--moe-runner-backend mxfp4_w4a8 keeps weights in FP4; "
                     "disable SGLANG_DSV4_FP4_DEQUANT."
-                )
-            if not get_moe_a2a_backend().is_none():
-                raise ValueError(
-                    "--moe-runner-backend mxfp4_w4a8 currently requires "
-                    "--moe-a2a-backend none (the MCTlass fused MoE path)."
                 )
         self.with_bias = False
         # The MxFP4 wrapper methods borrow this instance for weight loading;
@@ -2171,6 +2181,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         output_dtype=torch.bfloat16,
                         weight_shape=weight.shape[-2:],
                     )
+
+            if (
+                will_use_deepgemm
+                and not self.is_fp4_expert
+                and layer.w13_weight_scale_inv.dtype == torch.float32
+                and envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
+            ):
+                layer.w13_weight_scale_inv.data = to_column_major_scale_layout(
+                    layer.w13_weight_scale_inv.data
+                )
+                layer.w2_weight_scale_inv.data = to_column_major_scale_layout(
+                    layer.w2_weight_scale_inv.data
+                )
 
     def _convert_mxfp8_moe_to_block_fp8(self, layer: Module) -> None:
         from sglang.srt.layers.quantization.mxfp8_block_convert import (
@@ -3224,6 +3247,23 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
         elif self.runner.runner_backend.is_hpc_ops():
             quant_info = self._get_hpc_ops_quant_info(layer)
+        elif self.runner.runner_backend.is_mxfp4_w4a8() and (
+            self.runner.fused_func is None or self.runner.lora_enabled
+        ):
+            quant_info = DeepGemmMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                w2_weight=layer.w2_weight,
+                use_fp8=True,
+                w13_scale=layer.w13_weight_scale_inv,
+                w2_scale=layer.w2_weight_scale_inv,
+                block_shape=[128, 128],
+                is_fp4_experts=True,
+                use_fp4_w4a8=True,
+                w13_scale_b=layer.w13_weight_scale_b,
+                w13_scale_t=layer.w13_weight_scale_t,
+                w2_scale_b=layer.w2_weight_scale_b,
+                w2_scale_t=layer.w2_weight_scale_t,
+            )
         elif (
             self.runner.runner_backend.is_triton()
             or self.runner.runner_backend.is_mxfp4_w4a8()

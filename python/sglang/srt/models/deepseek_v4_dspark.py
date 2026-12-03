@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import copy
@@ -713,8 +714,24 @@ class DSparkV4Stage(DeepseekV4DecoderLayer):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         prev_pre: Optional[torch.Tensor] = None,
+        mega_attn: Optional[tuple] = None,
+        mega_next_stage=None,
+        mega_output: Optional[list] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if self.hc_pre_from_prev_sublayer:
+            if self._can_use_mega_mhc(hidden_states, forward_batch):
+                return self._forward_mega_mhc(
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    prev_pre,
+                    mega_attn,
+                    mega_next_stage,
+                    mega_output,
+                )
+            assert mega_attn is None, (
+                "Mega-mHC boundary reached an incompatible DSpark stage"
+            )
             return self._forward_hc_pre_from_prev(
                 positions, hidden_states, forward_batch, prev_pre
             )
@@ -736,6 +753,125 @@ class DSparkV4Stage(DeepseekV4DecoderLayer):
         x = self._run_ffn(x, forward_batch)
         x = self._hc_post_block(x, residual, post, comb)
         return x, None
+
+    def _forward_mega_mhc(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        prev_pre: Optional[torch.Tensor],
+        mega_attn=None,
+        mega_next_stage=None,
+        mega_output=None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.layernorm.mhc_mega import (
+            mhc_mega_boundary,
+        )
+
+        residual = hidden_states
+        stage0_bootstrap = mega_attn is None and self.stage_id == 0
+        stage0_stats_stream = None
+        if mega_attn is None:
+            if stage0_bootstrap:
+                # Draft bootstrap is latency-sensitive at small batches;
+                # the original split path is faster than mcoplib here.
+                stage0_stats_stream = self._get_hc_stats_stream(
+                    hidden_states, forward_batch
+                )
+                x = self._hc_combine(
+                    residual,
+                    prev_pre,
+                    self.input_layernorm,
+                    stage0_stats_stream,
+                )
+            else:
+                x, pre, post, comb = self._mcoplib_mhc_pre(
+                    residual,
+                    prev_pre,
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    self.input_layernorm,
+                    "int8",
+                    fused_quant=(
+                        self.fused_quant
+                        or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+                    ),
+                )
+        else:
+            x, pre, post, comb = mega_attn
+
+        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+            x = self.self_attn(positions, x, forward_batch)
+
+        if stage0_bootstrap:
+            pre, post, comb = self._hc_mix_stats(
+                hidden_states,
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                stage0_stats_stream,
+            )
+            if stage0_stats_stream is not None:
+                torch.cuda.current_stream().wait_stream(stage0_stats_stream)
+
+        residual, x, ffn_pre, ffn_post, ffn_comb = mhc_mega_boundary(
+            x,
+            residual,
+            pre,
+            post,
+            comb,
+            self.hc_ffn_fn,
+            self.hc_ffn_scale,
+            self.hc_ffn_base,
+            self.post_attention_layernorm,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.hc_sinkhorn_iters,
+            fused_quant=self.fused_quant,
+            packed_quant=self.fused_quant,
+            packed_size=self.post_attention_layernorm.packed_size,
+            norm_weight=(
+                self._post_attention_layernorm_weight_bf16
+                if self._post_attention_layernorm_weight_bf16 is not None
+                else self.post_attention_layernorm.weight
+            ),
+        )
+        x = self._run_ffn(x, forward_batch)
+
+        if mega_next_stage is None:
+            return (
+                self.hc_post(x, residual, ffn_post, ffn_comb),
+                ffn_pre,
+            )
+
+        nxt = mega_next_stage
+        updated, x, pre, post, comb = mhc_mega_boundary(
+            x,
+            residual,
+            ffn_pre,
+            ffn_post,
+            ffn_comb,
+            nxt.hc_attn_fn,
+            nxt.hc_attn_scale,
+            nxt.hc_attn_base,
+            nxt.input_layernorm,
+            nxt.rms_norm_eps,
+            nxt.hc_eps,
+            nxt.hc_sinkhorn_iters,
+            fused_quant=(
+                self.fused_quant
+                or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+            ),
+            norm_weight=(
+                nxt._input_layernorm_weight_bf16
+                if nxt._input_layernorm_weight_bf16 is not None
+                else nxt.input_layernorm.weight
+            ),
+        )
+        assert mega_output is not None
+        mega_output.append((x, pre, post, comb))
+        return updated, ffn_pre
 
     def _forward_hc_pre_from_prev(
         self,
@@ -1062,14 +1198,40 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             input_embeds = self.forward_embed(input_ids)
         x = input_embeds
         pre = None
-        for stage in self.stages:
-            x, pre = stage(positions, x, forward_batch, pre)
+        mega_attn = None
+        for stage_idx, stage in enumerate(self.stages):
+            mega_output = []
+            mega_next_stage = None
+            current_mega = stage._can_use_mega_mhc(x, forward_batch)
+            if (
+                current_mega
+                and stage_idx + 1 < self.num_stages
+                and self.stages[stage_idx + 1]._can_use_mega_mhc(
+                    x, forward_batch
+                )
+            ):
+                mega_next_stage = self.stages[stage_idx + 1]
+            x, pre = stage(
+                positions,
+                x,
+                forward_batch,
+                pre,
+                mega_attn,
+                mega_next_stage,
+                mega_output,
+            )
+            mega_attn = mega_output[0] if mega_output else None
         if self.hc_pre_from_prev_sublayer:
             from sglang.kernels.ops.layernorm.mhc import hc_combine
 
             x = hc_combine(x.flatten(1).float(), pre, self.hc_mult, x.dtype)
 
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
+
+    def post_load_weights(self, is_nextn=False, weight_names=None):
+        del is_nextn, weight_names
+        for stage in self.stages:
+            stage.refresh_mhc_norm_weight_cache()
 
     def collapse_hc_head(self, x: torch.Tensor) -> torch.Tensor:
         if self.hc_pre_from_prev_sublayer:

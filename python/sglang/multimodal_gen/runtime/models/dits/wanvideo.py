@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 # SPDX-License-Identifier: Apache-2.0
@@ -1075,7 +1076,10 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     config.eps,
                     config.added_kv_proj_dim,
                     self._supported_attention_backends
-                    | {AttentionBackendEnum.VIDEO_SPARSE_ATTN},
+                    | {
+                        AttentionBackendEnum.VIDEO_SPARSE_ATTN,
+                        AttentionBackendEnum.AB_ATTN,
+                    },
                     prefix=f"blocks.{i}",
                     attention_type=config.attention_type,
                     sla_topk=config.sla_topk,

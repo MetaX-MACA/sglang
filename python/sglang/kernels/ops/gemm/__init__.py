@@ -1,9 +1,11 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """GEMM and fused-GEMM kernels."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
+from sglang.srt.environ import envs
 from sglang.kernels.fused_op import BaseFusedOp, register_fused_op
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
@@ -155,11 +157,39 @@ class Fp8ScaledMMOp(BaseFusedOp):
         out_dtype: torch.dtype,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        import sgl_kernel
+        if envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.get():
+            import deep_gemm
+            import torch
 
-        return sgl_kernel.fp8_scaled_mm(
-            mat_a, mat_b, scales_a, scales_b, out_dtype, bias
-        )
+            m, k = mat_a.shape
+            k_blocks = (k + 127) // 128
+            is_nt_weight = (
+                mat_b.shape[1] == k
+                and scales_b.shape == (mat_b.shape[0], k_blocks)
+            )
+            n = mat_b.shape[0] if is_nt_weight else mat_b.shape[1]
+
+            sf_a = scales_a.reshape(m, 1).expand(m, k_blocks).contiguous()
+            if is_nt_weight:
+                weight, sf_b = mat_b, scales_b
+            else:
+                weight = mat_b.T
+                sf_b = scales_b.reshape(n, 1).expand(n, k_blocks).contiguous()
+            out = torch.empty((m, n), dtype=out_dtype, device=mat_a.device)
+
+            deep_gemm.fp8_gemm_nt(
+                (mat_a, sf_a),
+                (weight, sf_b),
+                out,
+                recipe=(1, 1, 128),
+            )
+            return out
+        else:
+            import sgl_kernel
+
+            return sgl_kernel.fp8_scaled_mm(
+                mat_a, mat_b, scales_a, scales_b, out_dtype, bias
+            )
 
 
 _FP8_SCALED_MM = register_fused_op(Fp8ScaledMMOp(), __name__, "_FP8_SCALED_MM")
@@ -283,7 +313,9 @@ def fp8_scaled_mm(
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """FP8 matmul with per-row A and per-column B scales."""
-    return _FP8_SCALED_MM(mat_a, mat_b, scales_a, scales_b, out_dtype, bias)
+    return _FP8_SCALED_MM(
+        mat_a, mat_b, scales_a, scales_b, out_dtype, bias
+    )
 
 
 def bmm_fp8(

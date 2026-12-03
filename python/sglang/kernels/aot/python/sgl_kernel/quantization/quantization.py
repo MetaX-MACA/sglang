@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from typing import Optional
 
 import torch
@@ -55,3 +56,23 @@ def scaled_int8_quant(
             output, input.contiguous(), input_scales, input_azp
         )
     return output, input_scales, input_azp
+
+def mx_awq_dequantize(qweight: torch.Tensor, scales: torch.Tensor,
+                   zeros: torch.Tensor, split_k_iters: int, thx: int,
+                   thy: int) -> torch.Tensor:
+    return torch.ops.sgl_kernel.mx_awq_dequantize.default(qweight, scales, zeros, split_k_iters,
+                                       thx, thy)
+
+def fused_silu_mul_dq_quant(
+    input: torch.Tensor,
+) -> torch.Tensor:
+    """
+    input shape [token_num, hidden_dim]
+    output shape [token_num, hidden_dim // 2], dtype bf16
+    scale [toekn_nm] , dtype float
+    implement silu_and_mul + quant
+    """
+    output = torch.empty((input.shape[0], input.shape[1] // 2), device=input.device, dtype=torch.int8)
+    scale = torch.empty((input.shape[0],1), device=input.device, dtype=torch.float32)
+    torch.ops.sgl_kernel.fused_silu_mul_dq_quant_interface.default(output, scale, input)
+    return output, scale

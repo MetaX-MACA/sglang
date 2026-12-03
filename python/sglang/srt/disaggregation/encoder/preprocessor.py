@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """CPU-bound multimodal preprocessing for the EPD encoder.
 
 This module is designed to be replaceable by a Rust implementation.
@@ -741,7 +742,11 @@ class EncoderPreprocessor:
             ),
         )
 
-        if (
+        if self.model_type == "glm5_next":
+            processor_input["glm_video_metadata"] = [
+                dict(metadata) for metadata in processor_input["video_metadata"]
+            ]
+        elif (
             self.model_type
             in [
                 "qwen3_vl",

@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """
 Life cycle of a request in the decode server
 
@@ -83,6 +84,7 @@ from sglang.srt.managers.schedule_policy import match_prefix_for_req
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
+from sglang.srt.mem_cache.allocation_sizing import get_alloc_len_per_decode
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     DecLockRefParams,
@@ -122,7 +124,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
 )
-from sglang.srt.utils import ceil_align, get_num_new_pages, is_npu
+from sglang.srt.utils import ceil_align, get_num_new_pages, is_npu, get_bool_env_var
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.utils import is_in_ci
@@ -136,6 +138,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
 
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+ENABLE_KV_LAYOUT_FIX = get_bool_env_var("MX_SGLANG_ENABLE_KV_LAYOUT_FIX", "false")
 
 
 def _bootstrap_addr(req: Req) -> str:
@@ -419,6 +422,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.queue: List[DecodeRequest] = []
         self.retracted_queue: List[Req] = []
         self.pending_reqs: List[DecodeRequest] = []
+        # Request IDs that own, or will need, one DSV4 SWA live envelope.
+        # This is independent of scheduler queue location under overlap.
+        self._dsv4_swa_live_reqs: Dict[int, Req] = {}
         # In-flight authoritative room -> DP-rank lookups, consumed below.
         self._prefill_dp_rank_queries: Dict[
             str, Tuple[Tuple[int, ...], Future[Dict[str, int]]]
@@ -465,7 +471,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 and self.tree_cache.is_chunk_cache()
                 and self.tree_cache.supports_swa()
                 and args.speculative_algorithm in (None, "DSPARK")
-                and args.disable_overlap_schedule
                 and not args.speculative_adaptive
                 and not args.enable_unified_memory
                 and not args.disaggregation_decode_enable_radix_cache
@@ -477,8 +482,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ):
                 raise RuntimeError(
                     "SGLANG_DSV4_PD_SWA_BUDGET_FIX requires DSV4 with no "
-                    "speculation or DSPARK, "
-                    "non-overlap, chunk cache, PP1/DCP1, no HiCache/HiSparse/"
+                    "speculation or DSPARK, chunk cache, PP1/DCP1, "
+                    "no HiCache/HiSparse/"
                     "unified memory/staging/adaptive speculation."
                 )
             from sglang.srt.runtime_context import get_spec
@@ -495,7 +500,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # per step and one page of allocation headroom.
                 draft = 1
                 decode_alloc = page
-            else:
+            elif args.disable_overlap_schedule:
                 draft = spec.speculative_num_draft_tokens or 1
                 decode_alloc = spec_decode_alloc_len_per_request(
                     page_size=page,
@@ -503,6 +508,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     speculative_eagle_topk=spec.speculative_eagle_topk,
                     speculative_num_draft_tokens=spec.speculative_num_draft_tokens,
                 )
+            else:
+                # Match compute_swa_request_cap's spec-v2 branch: overlap keeps
+                # 2 * alloc_len outstanding per request in eagle_prepare_for_decode.
+                draft = spec.speculative_num_draft_tokens or 1
+                decode_alloc = 2 * get_alloc_len_per_decode()
             # Same conservative live bound as compute_swa_request_cap, rounded
             # UP per request (not just after summing requests). No output-length
             # term: out-of-window SWA is recycled by the chunk-cache path.
@@ -515,11 +525,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     f"pool={self.token_to_kv_pool_allocator.size_swa}, "
                     f"required={self._dsv4_swa_live_cap}"
                 )
-            logger.debug(
-                "[DSV4_SWA_BUDGET_FIX] enabled: window=%s page=%s "
+            logger.info(
+                "[DSV4_SWA_BUDGET_FIX] enabled: overlap=%s window=%s page=%s "
                 "draft=%s eviction_interval=%s decode_alloc=%s "
                 "live_cap=%s pool=%s; full-KV budget unchanged",
-                window, page, draft, interval, decode_alloc,
+                not args.disable_overlap_schedule,
+                window,
+                page,
+                draft,
+                interval,
+                decode_alloc,
                 self._dsv4_swa_live_cap,
                 self.token_to_kv_pool_allocator.size_swa,
             )
@@ -540,6 +555,27 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         return uses_swa_tail_prealloc(
             self.token_to_kv_pool, self.token_to_kv_pool_allocator
         )
+
+    def _track_dsv4_swa_live_req(self, req: Req) -> None:
+        if self._dsv4_swa_live_cap is not None:
+            self._dsv4_swa_live_reqs[id(req)] = req
+
+    def _untrack_dsv4_swa_live_req(self, req: Req) -> None:
+        if self._dsv4_swa_live_cap is not None:
+            self._dsv4_swa_live_reqs.pop(id(req), None)
+
+    def _prune_dsv4_swa_live_reqs(self) -> None:
+        if not self._dsv4_swa_live_reqs:
+            return
+        for req_id, req in list(self._dsv4_swa_live_reqs.items()):
+            finished = getattr(req, "finished", None)
+            is_finished = (
+                bool(finished())
+                if callable(finished)
+                else getattr(req, "finished_reason", None) is not None
+            )
+            if is_finished and not req.kv.holds_kv and not req.kv.holds_mamba:
+                self._dsv4_swa_live_reqs.pop(req_id, None)
 
     def _uses_swa_reservation(self) -> bool:
         return (
@@ -697,11 +733,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             draft_kv_data_ptrs, draft_kv_data_lens, draft_kv_item_lens = (
                 self.draft_token_to_kv_pool.get_contiguous_buf_infos()
             )
-            kv_data_ptrs += draft_kv_data_ptrs
-            kv_data_lens += draft_kv_data_lens
-            kv_item_lens += draft_kv_item_lens
-            kv_data_mem_kinds += ["VRAM"] * len(draft_kv_data_ptrs)
-            num_draft_entries = len(draft_kv_data_ptrs)
+            if not self.is_mla_backend and ENABLE_KV_LAYOUT_FIX:
+                # Interleave target and draft K/V pointers to maintain [All K] + [All V] layout
+                half_t = len(kv_data_ptrs) // 2
+                half_d = len(draft_kv_data_ptrs) // 2
+                kv_data_ptrs = kv_data_ptrs[:half_t] + draft_kv_data_ptrs[:half_d] + kv_data_ptrs[half_t:] + draft_kv_data_ptrs[half_d:]
+                kv_data_lens = kv_data_lens[:half_t] + draft_kv_data_lens[:half_d] + kv_data_lens[half_t:] + draft_kv_data_lens[half_d:]
+                kv_item_lens = kv_item_lens[:half_t] + draft_kv_item_lens[:half_d] + kv_item_lens[half_t:] + draft_kv_item_lens[half_d:]
+            else:
+                kv_data_ptrs += draft_kv_data_ptrs
+                kv_data_lens += draft_kv_data_lens
+                kv_item_lens += draft_kv_item_lens
+                kv_data_mem_kinds += ["VRAM"] * len(draft_kv_data_ptrs)
+                num_draft_entries = len(draft_kv_data_ptrs)
 
         kv_args.kv_data_ptrs = kv_data_ptrs
         kv_args.kv_data_lens = kv_data_lens
@@ -828,8 +872,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             is_retracted = False
             is_rebootstrap = True
 
+        # A retracted request has released its SWA envelope before it reaches
+        # this queue. Drop it before any early return from capacity validation.
+        if is_retracted:
+            self._untrack_dsv4_swa_live_req(req)
+
         if self._check_if_req_exceed_kv_capacity(req):
             return
+
+        if not is_retracted:
+            self._track_dsv4_swa_live_req(req)
 
         if is_retracted:
             req.retraction_mb_id = None
@@ -925,6 +977,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         enqueue it from ``enqueue_held_rebootstrap`` on resume, so its prefix KV
         is recomputed by the prefill worker under the updated weights.
         """
+        self._untrack_dsv4_swa_live_req(req)
         self.held_rebootstrap_reqs.append(req)
 
     def enqueue_held_rebootstrap(self) -> None:
@@ -1007,7 +1060,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.tree_cache,
                 get_disagg().disaggregation_decode_retraction_backup,
             )
+            req.discard_retraction_backup()
         self.retracted_queue.clear()
+        self._dsv4_swa_live_reqs.clear()
         if hasattr(self.kv_manager, "deregister_buffer_to_engine"):
             self.kv_manager.deregister_buffer_to_engine()
 
@@ -1057,18 +1112,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 ):
                     break
 
-            resumed_reqs.append(req)
-            indices_to_remove.add(i)
-            req.is_retracted = False
             self._pre_alloc(req)
             full_allocatable_tokens = self._allocatable_token_budgets(
                 count_retracted=False,
-                extra_reserved_reqs=len(resumed_reqs),
+                extra_reserved_reqs=len(resumed_reqs) + 1,
             )
             if swa_allocatable_tokens is not None:
                 swa_allocatable_tokens = self._swa_tail_allocatable_token_budget(
                     count_retracted=False,
-                    extra_reserved_reqs=len(resumed_reqs),
+                    extra_reserved_reqs=len(resumed_reqs) + 1,
                 )
 
             restore_kv_cache(
@@ -1077,6 +1129,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.req_to_token_pool,
                 self.token_to_kv_pool_allocator,
                 get_disagg().disaggregation_decode_retraction_backup,
+            )
+            req.is_retracted = False
+            # Retracted requests leave the live-envelope set while their KV is
+            # released. Re-register them only after the backup has been restored
+            # and they are eligible for decode scheduling again.
+            self._track_dsv4_swa_live_req(req)
+            resumed_reqs.append(req)
+            indices_to_remove.add(i)
+            logger.info(
+                "PD retraction restored: rid=%s, tokens=%s, draft_checkpoint=%s",
+                req.rid,
+                req.seqlen - 1,
+                hasattr(req, "retracted_draft_input"),
             )
 
         self.retracted_queue = [
@@ -1093,9 +1158,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         pp_good_rids: Optional[List[str]] = None,
         pp_bad_rids: Optional[List[str]] = None,
     ) -> None:
-        if not self.queue:
-            return
-
+        # COLLECTIVE SAFETY: do NOT early-return on an empty queue. This
+        # function performs an all_reduce over the TP group; skipping it when
+        # the local queue happens to be empty makes the number of collectives
+        # differ between ranks, and every later collective is then off by one
+        # -> permanent hang. _all_reduce_polls pads to a fixed capacity, so an
+        # empty queue is safe.
         # Receiver polling observes asynchronous failures while KV allocation
         # is blocked.
         if self.pp_size > 1:
@@ -1674,9 +1742,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
                 return kv_to_page_indices(window_kv_indices_swa, page_size)
 
-            def _full_kv_pages_payload():
+            def _full_kv_pages_payload(start: int = 0):
                 kv_indices_full = self.req_to_token_pool.req_to_token[
-                    decode_req.req.kv.req_pool_idx, :seq_len
+                    decode_req.req.kv.req_pool_idx, start:seq_len
                 ]
                 # Indexer lives on device pool; always use device page_size
                 device_page_size = self.token_to_kv_pool.page_size
@@ -1711,6 +1779,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
 
             state_types = self.kv_manager.kv_args.state_types
+            dsa_prefix_len = total_prefix_len if StateType.MAMBA in state_types else 0
             if StateType.DSV4_REQUEST_STATE in state_types:
                 clear_request_state = getattr(
                     self.token_to_kv_pool, "clear_request_scoped_state", None
@@ -1722,7 +1791,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 StateType.QSA_PENDING: _qsa_pending_payload,
                 StateType.QSA_COMPRESSED: _full_kv_pages_payload,
                 StateType.SWA: _swa_payload,
-                StateType.DSA: _full_kv_pages_payload,
+                StateType.DSA: lambda: _full_kv_pages_payload(dsa_prefix_len),
                 StateType.DSA_TAIL: _dsa_tail_payload,
                 StateType.MINIMAX_INDEX_K: _full_kv_pages_payload,
                 StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
@@ -2042,9 +2111,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         allocatable_tokens -= hicache_reserved_tokens
         return allocatable_tokens
 
-    def _dsv4_swa_peak_budget(
-        self, n_active, extra_reserved_reqs, count_retracted
-    ):
+    def _dsv4_swa_peak_budget(self, n_active, extra_reserved_reqs, count_retracted):
         """Reserve a full live envelope for every admitted/in-flight request.
 
         For this opt-in chunk-cache path, all unavailable target-SWA slots
@@ -2052,21 +2119,33 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         physically used; a request never becomes cheaper as output_ids grows.
         """
         cap = self._dsv4_swa_live_cap
-        if n_active is None:
-            n_active = self._active_req_count(extra_reserved_reqs)
-
-        # A prebuilt batch can temporarily be absent from running/waiting/
-        # transfer queues. Count only its still-owned KV, and never count a
-        # request twice or reserve a stale, already-freed last batch forever.
-        represented = {id(r) for r in self.scheduler.running_batch.reqs}
-        represented.update(id(r) for r in self.scheduler.waiting_queue)
-        represented.update(id(r.req) for r in self.transfer_queue.queue)
-        last = self.scheduler.last_batch
-        if last is not None and last.forward_mode.is_prebuilt():
-            for req in last.reqs:
-                if id(req) not in represented and req.kv.holds_kv:
-                    n_active += 1
-                    represented.add(id(req))
+        self._prune_dsv4_swa_live_reqs()
+        # The lifecycle set is authoritative. Keep the queue-derived count as a
+        # conservative lower bound while rolling out the overlap path.
+        n_active = max(
+            n_active or 0,
+            len(self._dsv4_swa_live_reqs),
+            self._active_req_count(extra_reserved_reqs),
+        )
+        # The live set should cover prebuilt batches that have already left
+        # every queue. Count any stragglers explicitly and surface the tracking
+        # gap instead of silently admitting against a smaller request count.
+        last_batch = self.scheduler.last_batch
+        if last_batch is not None and last_batch.forward_mode.is_prebuilt():
+            untracked = sum(
+                1
+                for req in last_batch.reqs
+                if req.kv.holds_kv and id(req) not in self._dsv4_swa_live_reqs
+            )
+            if untracked:
+                logger.error(
+                    "[DSV4_SWA_LIVE] %d prebuilt reqs missing from the live set; "
+                    "counting them (n_active=%d, cap=%d)",
+                    untracked,
+                    n_active,
+                    cap,
+                )
+                n_active = max(n_active, len(self._dsv4_swa_live_reqs) + untracked)
 
         allocator = self.token_to_kv_pool_allocator
         available = allocator.swa_available_size()
@@ -2735,16 +2814,23 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         kv_manager._staging_handler = self.staging_handler
 
     def _release_request(self, decode_req: DecodeRequest) -> None:
-        if self.enable_host_receive:
-            discard_kv_cache_backup(decode_req.req, self.tree_cache, "host_pool")
-            if decode_req.host_staged:
-                return
-        release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
+        try:
+            if self.enable_host_receive:
+                discard_kv_cache_backup(decode_req.req, self.tree_cache, "host_pool")
+                if decode_req.host_staged:
+                    return
+            release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
+        finally:
+            prealloc = self.scheduler.disagg_decode_prealloc_queue
+            if prealloc is not None:
+                prealloc._untrack_dsv4_swa_live_req(decode_req.req)
 
     def pop_transferred(self, rids_to_check: Optional[List[str]] = None) -> List[Req]:
-        if not self.queue:
-            return []
-
+        # COLLECTIVE SAFETY: no early return on an empty queue. _poll_with_*
+        # performs an all_reduce over the TP group; skipping it on a rank whose
+        # local queue happens to be empty desynchronizes the collective stream
+        # and hangs the group. _all_reduce_polls pads to a fixed capacity, so an
+        # empty queue is safe and cheap.
         if self.scheduler.enable_decode_hicache:
             self._process_hicache_local_restores(
                 [
@@ -2988,6 +3074,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     def release_memory_occupation(self):
         """Clean up in-flight transfers before releasing GPU memory."""
         self.queue.clear()
+        prealloc = self.scheduler.disagg_decode_prealloc_queue
+        if prealloc is not None:
+            prealloc._dsv4_swa_live_reqs.clear()
         # Pool is being torn down; drop held entries without per-request release.
         self._deferred_releases.clear()
 

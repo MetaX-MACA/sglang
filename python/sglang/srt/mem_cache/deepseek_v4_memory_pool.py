@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import logging
@@ -39,6 +40,7 @@ from sglang.srt.utils import ceil_div, is_hip, is_maca
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
+_is_maca = is_maca()
 
 ONLINE_C128 = not _is_hip and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
 
@@ -564,6 +566,8 @@ def dsv41_index_page_size() -> int:
     )
 
     if DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
+        if _is_maca:
+            return 64
         return 128
     return 64
 

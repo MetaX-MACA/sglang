@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from .gguf import (
     ggml_dequantize,
     ggml_moe_a8,
@@ -8,5 +9,7 @@ from .gguf import (
 )
 
 from .quantization import (
-    scaled_int8_quant
+    fused_silu_mul_dq_quant,
+    mx_awq_dequantize,
+    scaled_int8_quant,
 )

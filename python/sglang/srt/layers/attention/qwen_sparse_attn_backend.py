@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Sparse-attention backend for Qwen4-Exp models with an indexer.
 
 The backend is installed as the full-attention side of Qwen4-Exp's hybrid backend;
@@ -8,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from copy import copy
 from functools import lru_cache
 from typing import Dict, Optional, Tuple
@@ -38,7 +40,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_packed_decode_triton,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hip, is_maca
 
 logger = logging.getLogger(__name__)
 
@@ -163,8 +165,15 @@ class QSAMTPSharedSparseIndices:
         base = self.captured_len[slot, rows].to(torch.int64)
         tail = base.unsqueeze(1) + self._tail_offsets.unsqueeze(0)
         valid = tail <= current_positions.to(torch.int64).unsqueeze(1)
-        out[:, out.shape[1] - self.tail_width :] = torch.where(valid, tail, -1).to(
-            out.dtype
+        # The KV packer reads a contiguous prefix of valid indices. Append
+        # draft positions before the padding left by short captured rows.
+        # Captured selections must already be packed before their -1 padding.
+        prefix_counts = (out[:, : -self.tail_width] >= 0).sum(dim=1, keepdim=True)
+        out[:, -self.tail_width :] = -1
+        out.scatter_(
+            1,
+            prefix_counts + self._tail_offsets,
+            torch.where(valid, tail, -1).to(out.dtype),
         )
         return out
 
@@ -178,6 +187,24 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def __init__(self, runner=None) -> None:
         self.runner = runner
+        self._external_qsa = None
+        self._external_qsa_logged_modes = set()
+        # Default to the wheel on its supported platform. The override can select the built-in path.
+        if os.environ.get("SGLANG_QSA_USE_EXTERNAL_KERNEL", "1" if is_maca() else "0") == "1":
+            if not is_maca():
+                raise ValueError("SGLANG_QSA_USE_EXTERNAL_KERNEL requires MACA")
+            from sglang.srt.layers.attention.qsa.qwen_sparse_attn_adapter import (
+                MacaQSAPagedAttention,
+            )
+
+            try:
+                self._external_qsa = MacaQSAPagedAttention()
+            except ModuleNotFoundError as e:
+                if e.name != "qwen_sparse_attn":
+                    raise
+                logger.warning("qwen_sparse_attn is not installed; using built-in QSA")
+            else:
+                logger.info("External qwen_sparse_attn paged QSA kernel enabled")
         self.token_to_kv_pool = getattr(runner, "token_to_kv_pool", None)
         self.device = getattr(runner, "device", None)
         model_config = getattr(runner, "model_config", None)
@@ -1260,6 +1287,31 @@ class QwenSparseAttnBackend(AttentionBackend):
         slots = metadata.token_slot_table[sequence_ids[:, None], safe]
         return torch.where(valid, slots, torch.full_like(slots, -1)).to(torch.int32)
 
+    def _forward_external_qsa(self, q, layer, forward_batch, topk_indices):
+        metadata = self._resolve_metadata(forward_batch)
+        mode = forward_batch.forward_mode.name
+        # Log dispatch once per mode to keep request logs small.
+        if mode not in self._external_qsa_logged_modes:
+            logger.info("External qwen_sparse_attn dispatch: mode=%s, q=%s", mode, tuple(q.shape))
+            self._external_qsa_logged_modes.add(mode)
+        output = self._external_qsa(
+            q,
+            self.token_to_kv_pool.get_key_buffer(layer.layer_id),
+            self.token_to_kv_pool.get_value_buffer(layer.layer_id),
+            topk_indices,
+            metadata,
+            self.req_to_token,
+            page_size=self.token_to_kv_pool.page_size,
+            scaling=layer.scaling,
+            compress_ratio=self.compress_ratio,
+            # Verify and draft extend use decode-style paged attention.
+            use_prefill_config=(
+                forward_batch.forward_mode.is_extend()
+                and not self._is_speculative_paged_mode(forward_batch.forward_mode)
+            ),
+        )
+        return output.reshape(q.shape[0], -1)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1288,6 +1340,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         # DP attention may pad q beyond the indexer's query rows.
         # The kernels see only valid rows; the output is zero-padded to q's row count.
         q = q[:num_valid_rows]
+        # The external kernel shares the valid-row and output-padding contract.
+        if self._external_qsa is not None:
+            output = self._forward_external_qsa(q, layer, forward_batch, topk_indices)
+            return self._pad_extend_output(output, num_output_rows)
         if self._is_speculative_paged_mode(forward_batch.forward_mode):
             output = self._forward_paged_attention(
                 q, layer, forward_batch, topk_indices
@@ -1525,6 +1581,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_batch,
         topk_indices: torch.Tensor,
     ) -> torch.Tensor:
+        # Decode and speculative paged attention share the adapter.
+        if self._external_qsa is not None:
+            return self._forward_external_qsa(q, layer, forward_batch, topk_indices)
         pool = self.token_to_kv_pool
         k_buffer = pool.get_key_buffer(layer.layer_id)
         v_buffer = pool.get_value_buffer(layer.layer_id)

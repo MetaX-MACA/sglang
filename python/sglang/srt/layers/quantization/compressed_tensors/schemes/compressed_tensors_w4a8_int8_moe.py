@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import logging
@@ -20,6 +21,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
 )
 from sglang.srt.utils import set_weight_attrs
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -173,7 +175,8 @@ class CompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEScheme):
         from sglang.srt.configs.model_config import is_kimi_k3, is_deepseek_v41
         if self.runner.runner_backend.is_deep_gemm() and hasattr(layer, "dispatcher"):
             if (is_kimi_k3((self.quant_config.config or {}).get("hf_config")) or
-                    is_deepseek_v41((self.quant_config.config or {}).get("hf_config"))):
+                    (is_deepseek_v41((self.quant_config.config or {}).get("hf_config"))
+                     and not envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get())):
                 layer.dispatcher.set_quant_config(
                     {
                         "bf16_dispatch": True,

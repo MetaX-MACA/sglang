@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import asyncio
 import itertools
 import logging
@@ -49,7 +50,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import ImageData
+from sglang.srt.utils import ImageData, VideoData
 from sglang.srt.utils.common import safe_pickle_loads
 from sglang.srt.utils.hf_transformers_utils import (
     get_processor,
@@ -532,10 +533,12 @@ _VIDEO_META_TENSOR_ATTRS = ("video_audio_feature_lens", "video_audio_embedding")
 
 
 def video_meta_attrs_for(model_type: Optional[str]) -> tuple:
-    """Video-meta attrs for model_type. MiMo appends its audio-in-video fields."""
+    """Video metadata fields for the receiving model."""
     attrs = _GENERAL_VIDEO_META_ATTRS
     if model_type and "mimo" in model_type.lower():
         attrs = attrs + _MIMO_VIDEO_AUDIO_META_ATTRS
+    if model_type == "glm5_next":
+        attrs = attrs + ("glm_video_metadata",)
     return attrs
 
 
@@ -632,7 +635,6 @@ class MultiModalEmbeddingData(EmbeddingData):
         getattr(self, attr_name)[part_idx] = value
 
     def _set_video_meta_for_part(self, part_idx, source):
-        """Copy video_timestamps and second_per_grid_ts from source (dict or object)."""
         for attr_name in self.video_meta_attrs:
             val = (
                 source.get(attr_name)
@@ -2583,10 +2585,17 @@ class MMReceiverBase(ABC):
             if num_items == 0:
                 continue
 
+            # GLM splits the video token budget across all videos in a request.
+            assignments = [0] * len(encode_idx)
+            if self.model_type == "glm5_next" and modality == Modality.VIDEO:
+                assignments[encode_idx[current_offset]] = num_items
+                num_items_assigned[modality] = assignments
+                current_offset = (current_offset + 1) % len(encode_idx)
+                continue
+
             base = num_items // len(encode_idx)
             remainder = num_items % len(encode_idx)
             # Rotate assignments based on current_offset to balance load across modalities
-            assignments = [0] * len(encode_idx)
             for i in range(len(encode_idx)):
                 # keep shuffle order when assigning items to encoders
                 pos_in_shuffled = (current_offset + i) % len(encode_idx)
@@ -2611,7 +2620,7 @@ class MMReceiverBase(ABC):
             return flat
 
         def to_raw_url(mm_item):
-            if isinstance(mm_item, ImageData):
+            if isinstance(mm_item, (ImageData, VideoData)):
                 return mm_item.url
             if isinstance(mm_item, dict):
                 # tolerate {"url": ...} shaped payloads

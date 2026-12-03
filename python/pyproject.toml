@@ -27,7 +27,7 @@ dependencies = [
   "compressed-tensors==0.15.0.1",
   "datasets==5.1.0",
   "decord2 ; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'arm64' or platform_machine == 'armv7l')",
-  "diffusers[torch]==0.37.0",
+  "diffusers[torch]==0.41.0",
   "dill==0.4.1",
   "distro",
   "easydict",  # Required by remote model code (e.g. DeepSeek-OCR) loaded via trust_remote_code; validated by transformers 5.4+ check_imports
@@ -206,11 +206,16 @@ vsa = ["setuptools", "torch"]
 sglang = "sglang.cli.main:main"
 killall_sglang = "sglang.cli.killall:main"
 
+[project.entry-points."sglang.srt.plugins"]
+metax_qwen_patches = "sglang.srt.plugins.Qwen:register"
+
 [tool.setuptools.package-data]
 "sglang" = [
   "srt/**/*",
   "kernels/**/*",
-  "multimodal_gen/apps/realtime_webui/**/*"
+  "multimodal_gen/apps/realtime_webui/**/*",
+  "multimodal_gen/runtime/layers/attention/metax_sol/*.so",
+  "multimodal_gen/runtime/layers/attention/metax_sol/quantization/*.so"
 ]
 
 [tool.setuptools.exclude-package-data]
@@ -218,6 +223,7 @@ killall_sglang = "sglang.cli.killall:main"
   "kernels/aot/*",
   "kernels/aot/**/*",
   "srt/mem_cache/rust_tree_core/mem_cache_inspection*.so",
+  "**/__pycache__/**",
 ]
 
 [tool.setuptools.packages.find]
@@ -231,6 +237,7 @@ exclude = [
   "scripts*",
   "sglang.kernels.aot*",
   "tests*",
+  "*.__pycache__*",
 ]
 
 [tool.wheel]

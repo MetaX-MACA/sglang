@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Lightweight ModelRunner stub for MLX on Apple Silicon.
 
 Skips PyTorch weight loading.  Creates only the CPU-side bookkeeping

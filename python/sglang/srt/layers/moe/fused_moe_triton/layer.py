@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/a6221a144af772fd1a68fe7e627935dc53e81738/vllm/model_executor/layers/fused_moe/layer.py
@@ -1527,6 +1528,7 @@ class FusedMoE(torch.nn.Module):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
         pre_quant_input: Optional[Tuple] = None,
+        shared_output: Optional[torch.Tensor] = None,
     ):
         if self._use_ascend_fuseep:
             from sglang.srt.hardware_backend.npu.moe.fuseep import forward_fuseep
@@ -1556,11 +1558,17 @@ class FusedMoE(torch.nn.Module):
             else:
                 # Make sure there is torch lib op registration for the whole moe layer
                 return self.forward_impl(
-                    hidden_states, topk_output, pre_quant_input=pre_quant_input
+                    hidden_states,
+                    topk_output,
+                    pre_quant_input=pre_quant_input,
+                    shared_output=shared_output,
                 )
         else:
             return self.forward_impl(
-                hidden_states, topk_output, pre_quant_input=pre_quant_input
+                hidden_states,
+                topk_output,
+                pre_quant_input=pre_quant_input,
+                shared_output=shared_output,
             )
 
     def forward_impl(
@@ -1568,6 +1576,7 @@ class FusedMoE(torch.nn.Module):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
         pre_quant_input: Optional[Tuple] = None,
+        shared_output: Optional[torch.Tensor] = None,
     ):
         origin_hidden_states_dim = hidden_states.shape[-1]
         assert self.quant_method is not None
@@ -1579,6 +1588,14 @@ class FusedMoE(torch.nn.Module):
         dispatch_output = self._dispatch_with_pre_quant(
             hidden_states, topk_output, pre_quant_input
         )
+        if (
+            shared_output is not None
+            and dispatch_output.format.is_standard()
+            and dispatch_output.hidden_states_scale is None
+        ):
+            # MX_FUSE_MOE_SUM_ADD: standard dispatch is a pure passthrough, so
+            # the shared output remains token-aligned with routed hidden_states.
+            dispatch_output = dispatch_output._replace(shared_output=shared_output)
 
         combine_input = self.run_moe_core(
             dispatch_output=dispatch_output,

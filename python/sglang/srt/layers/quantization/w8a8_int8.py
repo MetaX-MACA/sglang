@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 import logging
@@ -39,6 +40,7 @@ from sglang.srt.utils.patch_torch import register_fake_if_exists
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
+    from sglang.srt.models.utils import WeightsMapper
 
 _is_cuda = is_cuda()
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -106,6 +108,20 @@ class W8A8Int8Config(QuantizationConfig):
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> W8A8Int8Config:
         return cls(config)
+
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper: "WeightsMapper") -> None:
+        """Map checkpoint module names used by the W8A8 ignore list.
+
+        Multimodal checkpoints such as GLM5 store text modules under
+        ``model.language_model.*``, while the runtime model exposes them under
+        ``model.*``.  The model loader invokes this hook before constructing
+        layers, so the mapped names must match the prefixes passed to
+        ``get_quant_method``; otherwise BF16-only modules are accidentally
+        instantiated with W8A8 quantization methods.
+        """
+        self.ignore = list(
+            dict.fromkeys(hf_to_sglang_mapper.apply_list(self.ignore))
+        )
 
     def get_quant_method(
         self,
@@ -224,7 +240,16 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             )
 
         if isinstance(x, tuple):
-            out_dtype, x_q, x_scale = x
+            if isinstance(x[0], torch.dtype):
+                # 旧约定：(out_dtype, x_q, x_scale)
+                out_dtype = x[0]
+                x_q = x[1]
+                x_scale = x[2]
+            else:
+                # RMSNorm 融合量化：(x_q, x_scale, x_bf16)
+                out_dtype = torch.bfloat16
+                x_q = x[0]
+                x_scale = x[1]
         else:
             x_q, x_scale = per_token_quant_int8(x)
             out_dtype = x.dtype

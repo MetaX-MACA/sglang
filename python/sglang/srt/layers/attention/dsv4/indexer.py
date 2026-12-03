@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 from __future__ import annotations
 
 from typing import (
@@ -775,7 +776,7 @@ class C4IndexerBackendMixin:
             widened = getattr(metadata, "fp4_q_positions", None)
             if widened is not None and widened.shape == positions.shape:
                 positions = widened
-        num_queries = min(x.shape[0], q_lora.shape[0], positions.shape[0])
+        num_queries = min(x.shape[0], q_lora_linear.shape[0], positions.shape[0])
         if x.shape[0] != num_queries:
             x = x[:num_queries]
         if q_lora_linear.shape[0] != num_queries:

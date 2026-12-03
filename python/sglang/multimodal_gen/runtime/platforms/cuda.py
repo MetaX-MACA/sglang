@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 # SPDX-License-Identifier: Apache-2.0
@@ -410,6 +411,38 @@ class _SolAttnBackendResolver(_CudaAttentionBackendResolver):
             ) from e
 
 
+class _AbAttentionBackendResolver(_CudaAttentionBackendResolver):
+    backend = AttentionBackendEnum.AB_ATTN
+
+    @classmethod
+    def resolve(cls, platform) -> str:
+        try:
+            import os as _os
+            import sys as _sys
+
+            _dir = _os.environ.get("AB_ATTN_DIR", "")
+            if _dir and _os.path.isdir(_dir) and _dir not in _sys.path:
+                _sys.path.insert(0, _dir)
+            import ab_attention  # noqa: F401
+            from flash_attn import flash_attn_func  # noqa: F401
+
+            from sglang.multimodal_gen.runtime.layers.attention.backends.ab_attn import (  # noqa: F401
+                AbAttentionBackend,
+            )
+
+            return (
+                "sglang.multimodal_gen.runtime.layers.attention.backends."
+                "ab_attn.AbAttentionBackend"
+            )
+        except ImportError as e:
+            logger.error("Failed to import AB-Attention backend: %s", str(e))
+            raise ImportError(
+                "AB-Attention backend is not available. Install the "
+                "ab_attention wheel (or set AB_ATTN_DIR to an AB-Attention "
+                "repo checkout)."
+            ) from e
+
+
 class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.VMOBA_ATTN
 
@@ -426,6 +459,52 @@ class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):
         except ImportError as e:
             logger.error("Failed to import Video MoBA Attention backend: %s", str(e))
             raise ImportError("Video MoBA Attention backend is not installed. ") from e
+
+
+class _MetaxSolAttentionBackendResolver(_CudaAttentionBackendResolver):
+    backend = AttentionBackendEnum.METAX_SOL_ATTN
+
+    @classmethod
+    def resolve(cls, platform) -> str | AttentionBackendEnum:
+        try:
+            from sglang.multimodal_gen.runtime.layers.attention.metax_sol.service import (
+                extension_available,
+            )
+
+            if not extension_available():
+                raise ImportError(
+                    "metax_sol MACA extensions are not built (run "
+                    "python/sglang/kernels/metax_sol_attn/build.sh)"
+                )
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.metax_sol_attn.MetaxSolAttentionBackend"
+        except ImportError as e:
+            logger.info(e)
+            logger.info("Falling back to FlashAttention.")
+            return AttentionBackendEnum.FA
+
+
+class _BlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
+    backend = AttentionBackendEnum.BLOCK_SPARSE_ATTN
+
+    @classmethod
+    def resolve(cls, platform) -> str | AttentionBackendEnum:
+        # The unified backend picks the kernel stack by availability: the
+        # MetaX block_sparse_attn package on MACA, the NPU attentions ops
+        # elsewhere.
+        try:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.block_sparse_attn import (  # noqa: F401
+                BlockSparseAttentionBackend,
+            )
+
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.block_sparse_attn.BlockSparseAttentionBackend"
+        except ImportError as e:
+            logger.info(e)
+            logger.info(
+                "block_sparse_attn is not importable (on MACA usually torch's "
+                "lib dir missing from LD_LIBRARY_PATH). Falling back to "
+                "Torch SDPA."
+            )
+            return AttentionBackendEnum.TORCH_SDPA
 
 
 class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
@@ -565,8 +644,11 @@ _CUDA_ATTENTION_BACKEND_RESOLVERS = {
         _CubeSparseAttentionBackendResolver,
         _SparseVideoGen2AttentionBackendResolver,
         _SolAttnBackendResolver,
+        _MetaxSolAttentionBackendResolver,
         _VMOBAAttentionBackendResolver,
+        _BlockSparseAttentionBackendResolver,
         _SubBlockSparseAttentionBackendResolver,
+        _AbAttentionBackendResolver,
         _FlashAttention2BackendResolver,
         _FlashAttentionBackendResolver,
         _FP8FlashAttentionSM120BackendResolver,
