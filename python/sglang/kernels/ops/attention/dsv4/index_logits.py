@@ -103,6 +103,15 @@ def flat_index_logits_tiles(
             )
             continue
         elif kind.is_int8 and is_maca():
+            # Compact output is required for multi-sequence batches (request-relative
+            # columns and bounded VRAM) and avoids a 2x-VRAM copy on unaligned single
+            # sequences, while preserving the faster max_seqlen_k=0 path for aligned
+            # single-sequence tiles.
+            max_seqlen_k = (
+                width
+                if (len(context_lengths) > 1 or context_lengths[0] != width)
+                else 0
+            )
             logits = int8_mqa_logits(
                 q[tile],
                 kv,
@@ -110,9 +119,12 @@ def flat_index_logits_tiles(
                 tile_starts,
                 tile_starts + lengths[tile],
                 clean_logits=False,
-                # max_seqlen_k=width
+                max_seqlen_k=max_seqlen_k,
             )
-            yield tile, _align_score_rows(logits, width_align)
+            aligned = _align_score_rows(logits, width_align)
+            del logits
+            yield tile, aligned
+            del aligned
 
 
 def deep_gemm_fp4_paged_mqa_logits(
