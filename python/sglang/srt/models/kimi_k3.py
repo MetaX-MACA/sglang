@@ -90,6 +90,7 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
+    ForwardMode,
     PPProxyTensors,
     compute_local_num_token_non_padded,
 )
@@ -97,11 +98,17 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
     sharded_weight_loader,
+)
+from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import (
+    resolve_attn_backend,
 )
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods import (
     AttnForwardMethod,
@@ -123,6 +130,7 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.runtime_context import (
     get_exec,
+    get_lora,
     get_parallel,
     get_platform,
 )
@@ -132,6 +140,7 @@ from sglang.srt.utils.common import (
     add_prefix,
     get_bool_env_var,
     get_int_env_var,
+    is_maca,
     rank0_log,
     require_mlp_sync,
     set_weight_attrs,
@@ -703,6 +712,19 @@ class KimiK3MoE(nn.Module):
         self.layer_idx = layer_idx
         self.alt_stream = alt_stream
         self._dp_attention = is_dp_attention_enabled()
+        self._maca_moe_prefill_shard_tail = (
+            is_maca()
+            and get_parallel().pp_size == 4
+            and self.tp_size == 8
+            and get_parallel().attn_tp_size == self.tp_size
+            and get_parallel().attn_cp_size == 1
+            and not get_parallel().dcp_enabled
+            and not self._dp_attention
+            and not require_mlp_sync()
+            and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            and not get_lora().enable_lora
+            and not get_lora().lora_paths
+        )
 
         self.use_latent_moe = config.routed_expert_hidden_size is not None
         # Merged front weight ([H, gate_up + E + latent]), built after weight
@@ -1386,9 +1408,6 @@ class KimiK3MoE(nn.Module):
         from sglang.srt.batch_overlap.two_batch_overlap import (
             MaybeTboDeepEPDispatcher,
         )
-        from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
-            is_in_tc_piecewise_cuda_graph,
-        )
 
         # The hooks must surround the complete dispatch, including its receive
         # wait. Fused EP bypasses these hooks. An eager/piecewise graph break
@@ -1694,16 +1713,43 @@ class KimiK3MoE(nn.Module):
         assert self.fuse_ar_norm and norm is not None
         return norm.weight, norm.variance_epsilon
 
+    def _forward_sharded_moe_tail(
+        self,
+        latent: torch.Tensor,
+        shared_output: torch.Tensor,
+        prefix_sum: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Reduce and finish each contiguous token shard on its owning TP rank."""
+        group = get_parallel().tp_group
+        shard_rows = latent.shape[0] // group.world_size
+        local_latent = latent.new_empty((shard_rows, latent.shape[1]))
+        local_shared = shared_output.new_empty((shard_rows, shared_output.shape[1]))
+        group.reduce_scatter_tensor(local_latent, latent)
+        group.reduce_scatter_tensor(local_shared, shared_output)
+        if prefix_sum is not None:
+            prefix_sum = prefix_sum.narrow(
+                0, group.rank_in_group * shard_rows, shard_rows
+            )
+        local_out, _ = self.routed_expert_up_proj(self._latent_norm(local_latent))
+        local_out = _add3(local_out, local_shared, prefix_sum, prefetch_bc=True)
+        out = shared_output.new_empty(shared_output.shape)
+        group.all_gather_into_tensor(out, local_out)
+        return out
+
     def _forward_fused(
-        self, hidden_states: torch.Tensor, *, prefix_sum: Optional[torch.Tensor]
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        prefix_sum: Optional[torch.Tensor],
+        shard_tail: bool = False,
     ) -> torch.Tensor:
         """Fused-front pipeline: read hidden_states once through the merged
         [H, gate_up + E + latent] weight, then land both TP-partial sums in
         one flat symmetric [latent | shared] buffer with zero copies — the
         shared down GEMM writes its slice via out=, the MoE runner writes
         its top-k sum via the zero-copy context — and all-reduce the pair
-        in a single collective (the symmetric mempool keeps the one-shot
-        allreduce path; same trick as RowParallelLinear)."""
+        in a single collective when the tail is unsharded. The sharded prefill tail
+        reduces each partial into row shards and gathers the finished output."""
         if TYPE_CHECKING:  # NOTE: precondition for this case
             assert (
                 self._front_w is not None
@@ -1803,9 +1849,14 @@ class KimiK3MoE(nn.Module):
                     shared_output,
                     prefix_sum,
                 )
-        else:  # single collective over the flat [latent | shared] pair
+        else:
             self._forward_shared(gate_up, shared_output)
             self._forward_routed(hidden_states, router_logits, routed_input, latent)
+            if shard_tail:
+                with torch.profiler.record_function("k3_prefill_sharded_moe_tail"):
+                    return self._forward_sharded_moe_tail(
+                        latent, shared_output, prefix_sum
+                    )
             if self.fuse_ar_norm and k3_ar_fusion.enabled():
                 fused_norm = True
                 k3_ar_fusion.all_reduce_norm(
@@ -1882,7 +1933,33 @@ class KimiK3MoE(nn.Module):
                         sharded=True,
                     )
         if hidden_states.shape[0] > 0 and self._eligible_for_fused_front:
-            out = self._forward_fused(hidden_states, prefix_sum=prefix_sum)
+            shard_tail = (
+                self._maca_moe_prefill_shard_tail
+                and num_tokens == 8192
+                and hidden_states.dtype == torch.bfloat16
+                and self.fuse_ar_norm
+                and isinstance(self.routed_expert_up_proj, ReplicatedLinear)
+                and isinstance(
+                    self.routed_expert_up_proj.quant_method, UnquantizedLinearMethod
+                )
+                and self.routed_expert_up_proj.weight.dtype == torch.bfloat16
+                and forward_batch is not None
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and forward_batch._original_forward_mode in (None, ForwardMode.EXTEND)
+                and forward_batch.spec_info is None
+                and (
+                    forward_batch.spec_algorithm is None
+                    or forward_batch.spec_algorithm.is_none()
+                )
+                and not input_on_attn_tp_shard
+                and not forward_batch.attn_tp_sequence_sharded
+                and not get_is_capture_mode()
+                and not is_in_tc_piecewise_cuda_graph()
+                and not is_in_breakable_cuda_graph()
+            )
+            out = self._forward_fused(
+                hidden_states, prefix_sum=prefix_sum, shard_tail=shard_tail
+            )
         else:
             out = self._forward_unfused(
                 hidden_states,
@@ -2587,6 +2664,18 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             reduce_results=not self.all_reduce_fusion,
             alt_stream=alt_stream,
         )
+        self._maca_prefill_ragged_short = (
+            is_maca()
+            and get_parallel().pp_size == 4
+            and get_parallel().tp_size == 8
+            and get_parallel().attn_tp_size == 8
+            and get_parallel().attn_cp_size == 1
+            and not get_parallel().dcp_enabled
+            and not require_mlp_sync()
+            and not self.use_dsa
+            and self.qk_rope_head_dim > 0
+            and self.kv_cache_dtype in ("auto", "bf16", "bfloat16")
+        )
         # K3 checkpoints may leave q_b_proj unquantized.
         # Its input must remain a Tensor rather than the fused INT8 tuple.
         if self.q_lora_rank is not None and isinstance(
@@ -2736,7 +2825,66 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         method = super().dispatch_attn_forward_method(forward_batch)
         if getattr(self, "_kimi_split_gguf_kv_b", False):
             return AttnForwardMethod.MLA
+        if (
+            method == AttnForwardMethod.MLA
+            and self._maca_prefill_ragged_short
+            and self.current_attention_backend == "flashinfer"
+            and self._use_ragged_short_prefill(forward_batch)
+        ):
+            return AttnForwardMethod.MHA_ONE_SHOT
         return method
+
+    def _use_ragged_short_prefill(self, batch: ForwardBatch) -> bool:
+        if (
+            batch.forward_mode != ForwardMode.EXTEND
+            or batch._original_forward_mode not in (None, ForwardMode.EXTEND)
+            or batch.batch_size not in (3, 4)
+            or batch.extend_num_tokens != 8192
+            or batch.spec_info is not None
+            or (batch.spec_algorithm is not None and not batch.spec_algorithm.is_none())
+            or batch.attn_dcp_metadata is not None
+            or batch.attn_tp_sequence_sharded
+            or batch.defer_logits_to_eager
+            or get_is_capture_mode()
+            or is_in_tc_piecewise_cuda_graph()
+            or is_in_breakable_cuda_graph()
+        ):
+            return False
+
+        prefixes = batch.extend_prefix_lens_cpu
+        extends = batch.extend_seq_lens_cpu
+        seq_lens = batch.seq_lens_cpu
+        if (
+            prefixes is None
+            or extends is None
+            or seq_lens is None
+            or seq_lens.device.type != "cpu"
+            or not len(prefixes) == len(extends) == len(seq_lens) == batch.batch_size
+        ):
+            return False
+
+        prefix_tokens = sum(prefixes)
+        if (
+            prefix_tokens <= 0
+            or sum(extends) != batch.extend_num_tokens
+            or prefix_tokens + batch.extend_num_tokens > batch.get_max_chunk_capacity()
+            or any(
+                prefix < 0 or extend <= 0 or prefix + extend > 4096
+                for prefix, extend in zip(prefixes, extends)
+            )
+        ):
+            return False
+
+        from sglang.srt.layers.attention.flashinfer_mla_backend import (
+            FlashInferMLAAttnBackend,
+        )
+
+        backend = resolve_attn_backend(batch)
+        return (
+            type(backend) is FlashInferMLAAttnBackend
+            and backend.enable_chunk_kv
+            and backend.mha_chunk_kv_cache.data_type == torch.bfloat16
+        )
 
     def _fork_output_gate(self, hidden_states: torch.Tensor) -> None:
         """Fork early, but record the gate after attention to limit replay streams."""

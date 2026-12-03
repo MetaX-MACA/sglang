@@ -36,6 +36,7 @@ handled by the cross-attention attn2, which the is_sparse fallback routes to
 a dense backend), so no video/text LSE merge is needed here.
 """
 
+import math
 import os
 import sys
 from dataclasses import dataclass
@@ -62,6 +63,13 @@ try:
 except ImportError:
     ab_available = False
 
+try:
+    from flashinfer import merge_state as _merge_lse_state
+except ImportError:
+    _merge_lse_state = None
+
+_INV_LN2 = 1.0 / math.log(2.0)
+
 # Kill switch for A/B: AB_ATTN_DENSE=1 forces every step dense while keeping
 # the backend wired (plan/cache code paths stay unexercised).
 _FORCE_DENSE = os.environ.get("AB_ATTN_DENSE", "0").strip() not in ("", "0", "false", "no")
@@ -75,6 +83,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_world_size,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -166,6 +175,20 @@ class AbAttentionMetadata(AttentionMetadata):
     max_seqlen_k: int | None = None
 
 
+@dataclass
+class AbPackedVarlenMetadata(AttentionMetadata):
+    """AB-Attention schedule and token partition for packed-varlen sequences."""
+
+    dense_steps: int = 10
+    dense_layers: int = -1
+    refresh_interval: int = 4
+    sample_pages: int = 64
+    plan_epoch: int = 0
+    sparse_idx: torch.Tensor | None = None
+    dense_idx: torch.Tensor | None = None
+    used_local: int = 0
+
+
 class AbAttentionMetadataBuilder(AttentionMetadataBuilder):
 
     def __init__(self) -> None:
@@ -173,6 +196,43 @@ class AbAttentionMetadataBuilder(AttentionMetadataBuilder):
 
     def prepare(self) -> None:
         pass
+
+    def build_packed_varlen(
+        self,
+        *,
+        used_local: int,
+        sparse_idx: torch.Tensor | None,
+        dense_idx: torch.Tensor | None = None,
+        ab_cfg: dict[str, Any] | None = None,
+        plan_epoch: int = 0,
+        device: torch.device | None = None,
+    ) -> AbPackedVarlenMetadata:
+        """Build model-agnostic packed-varlen metadata for AB-Attention."""
+        cfg = ab_cfg or {}
+        if sparse_idx is not None and sparse_idx.numel() >= 4:
+            sparse = sparse_idx.view(-1).to(torch.long)
+            dense = (
+                dense_idx.view(-1).to(torch.long)
+                if dense_idx is not None
+                else sparse.new_empty(0)
+            )
+            if device is not None:
+                sparse = sparse.to(device)
+                dense = dense.to(device)
+        else:
+            sparse = dense = None
+
+        return AbPackedVarlenMetadata(
+            current_timestep=0,
+            dense_steps=int(cfg.get("ab_dense_steps", 10)),
+            dense_layers=int(cfg.get("ab_dense_layers", -1)),
+            refresh_interval=max(1, int(cfg.get("ab_refresh_interval", 4))),
+            sample_pages=max(1, int(cfg.get("ab_sample_pages", 64))),
+            plan_epoch=int(plan_epoch),
+            sparse_idx=sparse,
+            dense_idx=dense,
+            used_local=int(used_local),
+        )
 
     def build(  # type: ignore[override]
         self,
@@ -409,6 +469,15 @@ class AbAttentionImpl(AttentionImpl):
             )
         self.prefix = prefix
         self.layer_idx = self._get_layer_idx(prefix)
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_size = head_size
+        self.softmax_scale = softmax_scale
+        self.causal = causal
+        self._packed_trailing_padding = bool(
+            extra_impl_args.get("packed_trailing_padding", False)
+        )
+        self._dense_varlen_impl = None
         # Sampling plans live in the shared _PLAN_STREAMER, keyed by this
         # impl's prefix (unique per (tower, layer): impl instances are per
         # attention module and each Wan2.2 tower is a separate module tree).
@@ -417,9 +486,11 @@ class AbAttentionImpl(AttentionImpl):
 
     def _get_layer_idx(self, prefix: str) -> int:
         parts = prefix.split(".")
-        if len(parts) < 3:
-            raise ValueError(f"Invalid prefix for AbAttentionImpl: {prefix}")
-        return int(parts[-3])
+        if len(parts) >= 3 and parts[-3].isdigit():
+            return int(parts[-3])
+        if len(parts) >= 3 and parts[-3] == "blocks" and parts[-2].isdigit():
+            return int(parts[-2])
+        raise ValueError(f"Invalid prefix for AbAttentionImpl: {prefix}")
 
     # -- forward -----------------------------------------------------------
 
@@ -544,3 +615,216 @@ class AbAttentionImpl(AttentionImpl):
             res = padded
 
         return res.transpose(1, 2).contiguous()
+
+    def _is_varlen_sparse_step(
+        self, meta: AbPackedVarlenMetadata, step: int
+    ) -> bool:
+        dense = step <= meta.dense_steps and (
+            meta.dense_layers < 0 or self.layer_idx < meta.dense_layers
+        )
+        return not _FORCE_DENSE and not dense
+
+    def _dense_varlen_fallback(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        cu_seqlens_host: tuple[int, ...] | None,
+    ) -> torch.Tensor:
+        if self._dense_varlen_impl is None:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
+                FlashAttentionImpl,
+            )
+
+            self._dense_varlen_impl = FlashAttentionImpl(
+                num_heads=self.num_heads,
+                head_size=self.head_size,
+                causal=self.causal,
+                softmax_scale=self.softmax_scale,
+                num_kv_heads=self.num_kv_heads,
+                prefix=self.prefix,
+                packed_trailing_padding=self._packed_trailing_padding,
+            )
+        return self._dense_varlen_impl.forward_varlen(
+            query,
+            key,
+            value,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            cu_seqlens_host=cu_seqlens_host,
+        )
+
+    def _apply_varlen_plan(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        meta: AbPackedVarlenMetadata,
+        step: int,
+        *,
+        return_lse: bool,
+    ):
+        base = meta.dense_steps + 1
+        interval = max(1, meta.refresh_interval)
+        anchor = base + (step - base) // interval * interval
+        tag = (meta.plan_epoch, anchor)
+        plan = _PLAN_STREAMER.acquire(self.prefix, tag, q.device)
+        if plan is None:
+            seed = 42 + self.layer_idx * 1_000_003 + anchor * 97
+            plan = _ab.build_plan(q, k, sample_pages=meta.sample_pages, seed=seed)
+            _PLAN_STREAMER.publish(self.prefix, tag, plan)
+        return _ab.apply_plan(q, k, v, plan, return_lse=return_lse)
+
+    @torch.no_grad()
+    def forward_varlen(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        cu_seqlens_host: tuple[int, ...] | None = None,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        """Packed-varlen attention with optional dense-token LSE partition merge."""
+        meta = (
+            attn_metadata
+            if isinstance(attn_metadata, AbPackedVarlenMetadata)
+            else None
+        )
+        step = 1
+        try:
+            fwd_ctx = get_forward_context()
+            step = int(fwd_ctx.current_timestep or 0) + 1
+            if meta is None and isinstance(
+                fwd_ctx.attn_metadata, AbPackedVarlenMetadata
+            ):
+                meta = fwd_ctx.attn_metadata
+        except AssertionError:
+            pass
+
+        cu_len = (
+            len(cu_seqlens_host)
+            if cu_seqlens_host is not None
+            else int(cu_seqlens.numel())
+        )
+        single_seq = cu_len == 2 or (
+            self._packed_trailing_padding
+            and cu_len == 3
+            and (
+                cu_seqlens_host is None
+                or (
+                    cu_seqlens_host[0] == 0
+                    and cu_seqlens_host[1] == max_seqlen
+                    and cu_seqlens_host[2] == int(query.shape[0])
+                )
+            )
+        )
+        if (
+            self.causal
+            or self.head_size != 128
+            or not single_seq
+            or meta is None
+            or meta.sparse_idx is None
+            or meta.sample_pages <= 0
+            or not self._is_varlen_sparse_step(meta, step)
+            or query.dtype != torch.bfloat16
+        ):
+            return self._dense_varlen_fallback(
+                query, key, value, cu_seqlens, max_seqlen, cu_seqlens_host
+            )
+
+        used_local = meta.used_local
+        n_sparse = int(meta.sparse_idx.numel())
+        n_sparse4 = n_sparse - (n_sparse % 4)
+        if (
+            used_local <= 0
+            or int(query.shape[0]) < used_local
+            or n_sparse4 <= meta.sample_pages * 128
+        ):
+            return self._dense_varlen_fallback(
+                query, key, value, cu_seqlens, max_seqlen, cu_seqlens_host
+            )
+
+        rows_s = meta.sparse_idx
+        rows_s_ab = rows_s[:n_sparse4]
+        s_tail = rows_s[n_sparse4:]
+        other = meta.dense_idx if meta.dense_idx is not None else rows_s[:0]
+        if other.numel() and s_tail.numel():
+            dense_idx = torch.cat((other, s_tail))
+        elif other.numel():
+            dense_idx = other
+        else:
+            dense_idx = s_tail
+
+        if dense_idx.numel() > 0 and _merge_lse_state is None:
+            return self._dense_varlen_fallback(
+                query, key, value, cu_seqlens, max_seqlen, cu_seqlens_host
+            )
+
+        if self.layer_idx == 0:
+            logger.info(
+                "MiniMax-H3 attention route=ab_attention layer=%s step=%s "
+                "dense_steps=%s sample_pages=%s refresh_interval=%s "
+                "visual_rows=%s other_rows=%s",
+                self.layer_idx,
+                step,
+                meta.dense_steps,
+                meta.sample_pages,
+                meta.refresh_interval,
+                n_sparse,
+                int(other.numel()),
+            )
+
+        out = torch.zeros_like(value)
+        q_s_nhd = query[:used_local].index_select(0, rows_s_ab)
+        k_s_nhd = key[:used_local].index_select(0, rows_s_ab)
+        v_s_nhd = value[:used_local].index_select(0, rows_s_ab)
+        q_s = q_s_nhd.transpose(0, 1).unsqueeze(0).contiguous()
+        k_s = k_s_nhd.transpose(0, 1).unsqueeze(0).contiguous()
+        v_s = v_s_nhd.transpose(0, 1).unsqueeze(0).contiguous()
+
+        if dense_idx.numel() > 0:
+            v_out, v_lse = self._apply_varlen_plan(
+                q_s, k_s, v_s, meta, step, return_lse=True
+            )
+            k_d = key[:used_local].index_select(0, dense_idx).unsqueeze(0)
+            v_d = value[:used_local].index_select(0, dense_idx).unsqueeze(0)
+            o_d, lse_d_ln, _ = flash_attn_func(
+                q_s_nhd.unsqueeze(0),
+                k_d,
+                v_d,
+                dropout_p=0.0,
+                softmax_scale=self.softmax_scale,
+                causal=False,
+                return_attn_probs=True,
+            )
+            o_s, _ = _merge_lse_state(
+                v_out[0].transpose(0, 1).contiguous(),
+                v_lse[0].transpose(0, 1).contiguous(),
+                o_d[0].contiguous(),
+                # flash_attn returns natural-log LSE; flashinfer.merge_state expects log2.
+                (lse_d_ln[0].transpose(0, 1) * _INV_LN2).float().contiguous(),
+            )
+        else:
+            o_s = self._apply_varlen_plan(
+                q_s, k_s, v_s, meta, step, return_lse=False
+            )[0].transpose(0, 1)
+        out[:used_local].index_copy_(0, rows_s_ab, o_s)
+
+        if dense_idx.numel() > 0:
+            q_d = query[:used_local].index_select(0, dense_idx).unsqueeze(0)
+            o_dense = flash_attn_func(
+                q_d,
+                key[:used_local].unsqueeze(0),
+                value[:used_local].unsqueeze(0),
+                dropout_p=0.0,
+                softmax_scale=self.softmax_scale,
+                causal=False,
+            )[0]
+            out[:used_local].index_copy_(0, dense_idx, o_dense)
+
+        return out

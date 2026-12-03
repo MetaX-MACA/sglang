@@ -12,12 +12,10 @@ from typing import TYPE_CHECKING, Optional
 import torch
 from sgl_kernel import merge_state_v2
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.flashattention_backend import merge_state_v2_wrapper
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
-from sglang.srt.layers.cp.utils import is_cp_v2_active
+from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.radix_attention import AttentionType
-from sglang.srt.layers.utils.cp_utils import cp_allgather_and_save_kv_cache, cp_attn_forward_extend
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.plugins.hook_registry import HookType
 
@@ -38,10 +36,17 @@ def init_backend(original, self, *args, **kwargs):
         from flash_attn_3 import flash_attn_with_kvcache
 
         self._fa3_kvcache = flash_attn_with_kvcache
+        # The external FP8 kernel does not consume native scheduler metadata.
+        if not self.use_mla and not hasattr(torch.ops.sgl_kernel, "get_scheduler_metadata"):
+            self._get_scheduler_metadata = None
 
 
 def forward_extend(original, self, *args, **kwargs):
-    if getattr(self, "_fa3_kvcache", None) is None or self.use_mla:
+    if (
+        getattr(self, "_fa3_kvcache", None) is None
+        or self.use_mla
+        or self.fa_skip_kv_cache
+    ):
         return original(self, *args, **kwargs)
     return _forward_extend_fp8(self, *args, **kwargs)
 
@@ -65,21 +70,22 @@ def _forward_extend_fp8(
     aux_tensors=None,
     rel_bias=None,
     rel_bias_event=None,
+    return_lse: bool = False,
 ):
     if score_mod is not None and self.fa_impl_ver != 4:
         raise RuntimeError("score_mod is only supported by the FA4 backend.")
 
     if forward_batch.batch_size == 0:
-        return q.new_zeros(
+        output = q.new_zeros(
             (q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
         )
-    is_cp_mode = (
-        forward_batch.forward_mode.is_context_parallel_extend(
-            include_draft_extend_v2=True
-        )
-        and forward_batch.attn_cp_metadata is not None
-        and self.attn_cp_size > 1
-    )
+        if return_lse:
+            return output, q.new_zeros(
+                (q.shape[0], layer.tp_q_head_num), dtype=torch.float32
+            )
+        return output
+
+    cp_active = is_cp_active(forward_batch)
 
     if k is not None:
         assert v is not None
@@ -90,7 +96,7 @@ def _forward_extend_fp8(
                 if not layer.is_cross_attention
                 else forward_batch.encoder_out_cache_loc
             )
-            if is_cp_mode:
+            if cp_active:
                 # Dense-MHA CP: k, v are still rank-local; backend
                 # all-gathers and writes to the per-rank pool.
                 swa_loc = (
@@ -98,21 +104,11 @@ def _forward_extend_fp8(
                     if self.use_sliding_window_kv_pool
                     else None
                 )
-                if is_cp_v2_active(forward_batch):
-                    cp_strategy = get_cp_strategy()
-                    assert cp_strategy is not None
-                    cp_strategy.materialize_full_kv(
-                        forward_batch, layer, k, v, swa_loc=swa_loc
-                    )
-                else:
-                    cp_allgather_and_save_kv_cache(
-                        forward_batch,
-                        layer,
-                        k,
-                        v,
-                        self.attn_cp_size,
-                        swa_loc=swa_loc,
-                    )
+                cp_strategy = get_cp_strategy()
+                assert cp_strategy is not None
+                cp_strategy.materialize_full_kv(
+                    forward_batch, layer, k, v, swa_loc=swa_loc
+                )
             else:
                 k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
                 v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
@@ -174,7 +170,6 @@ def _forward_extend_fp8(
         and not is_swa_layer
     )
 
-    flash_attn_varlen_func = self.flash_attn_varlen_func
     flash_attn_with_kvcache = self.flash_attn_with_kvcache
 
     kwargs = {}
@@ -227,7 +222,6 @@ def _forward_extend_fp8(
         cache_seqlens = swa_spec_metadata.cache_seqlens_int32
         max_seqlen_q = swa_spec_metadata.max_seq_len_q
         cu_seqlens_k = swa_spec_metadata.cu_seqlens_k
-        max_seqlen_k = swa_spec_metadata.max_seq_len_k
     else:
         page_table = metadata.page_table
         if is_swa_layer and self.use_sliding_window_kv_pool:
@@ -241,35 +235,6 @@ def _forward_extend_fp8(
         cache_seqlens = metadata.cache_seqlens_int32
         max_seqlen_q = metadata.max_seq_len_q
         cu_seqlens_k = metadata.cu_seqlens_k
-        max_seqlen_k = metadata.max_seq_len_k
-        if (
-            is_swa_layer
-            and self.use_sliding_window_kv_pool
-            and not layer.is_cross_attention
-            and (
-                (
-                    forward_batch.forward_mode.is_target_verify()
-                    and self.topk <= 1
-                )
-                or forward_batch.forward_mode.is_draft_extend_v2()
-            )
-        ):
-            page_table, cache_seqlens = (
-                self._compact_swa_multi_token_block_table_for_fa2(
-                    page_table,
-                    cache_seqlens,
-                    cu_seqlens_q,
-                    max_seqlen_q,
-                    layer,
-                )
-            )
-            cu_seqlens_k = torch.nn.functional.pad(
-                torch.cumsum(cache_seqlens, dim=0, dtype=torch.int32), (1, 0)
-            )
-            max_seqlen_k = min(
-                max_seqlen_k,
-                int(layer.sliding_window_size) + int(max_seqlen_q) + self.page_size,
-            )
 
     # Use Flash Attention for prefill
     # Do multi-head attention
@@ -282,98 +247,38 @@ def _forward_extend_fp8(
         cu_seqlens_k = metadata.encoder_cu_seqlens_k
         window_size = (-1, -1)
 
-    if (
-        forward_batch.forward_mode.is_context_parallel_extend(
-            include_draft_extend_v2=True
+    if cp_active:
+
+        def _fa_cp_attn(q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp):
+            return flash_attn_with_kvcache(
+                q=q_chunk,
+                k_cache=key_cache,
+                v_cache=value_cache,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens_cp,
+                cu_seqlens_q=cu_seqlens_q_cp,
+                cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                max_seqlen_q=max_seqlen_q_cp,
+                softmax_scale=layer.scaling,
+                causal=False if use_cascade_attn else causal,
+                window_size=window_size,
+                softcap=layer.logit_cap,
+                return_softmax_lse=use_cascade_attn,
+                num_splits=self.num_splits,
+                ver=self.fa_impl_ver,
+                **kwargs,
+            )
+
+        q_cp = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+        cp_strategy = get_cp_strategy()
+        assert cp_strategy is not None
+        result = cp_strategy.run_attention(
+            q_cp,
+            forward_batch,
+            self.device,
+            _fa_cp_attn,
+            attention_backend=CPAttentionBackendKind.FLASH_ATTENTION,
         )
-        and forward_batch.attn_cp_metadata is not None
-        and self.attn_cp_size > 1
-    ):
-
-        def _fa_cp_attn(
-            q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp
-        ):
-            # assert True, "mimo need fit"
-            if forward_batch.forward_mode.is_target_verify() or forward_batch.forward_mode.is_draft_extend_v2():
-                return flash_attn_with_kvcache(
-                    q=q_chunk,
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    block_table=page_table,
-                    cache_seqlens=cache_seqlens_cp,
-                    # cu_seqlens_q=cu_seqlens_q,
-                    # cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    # max_seqlen_q=max_seqlen_q,
-                    softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    s_aux=sinks,
-                    # k_descale=k_descale,
-                    # v_descale=v_descale,
-                    # return_softmax_lse=use_cascade_attn,
-                    # num_splits=self.num_splits,
-                    # **kwargs,
-                )
-            else:
-                return flash_attn_varlen_func(
-                    q=q_chunk,
-                    k=key_cache,
-                    v=value_cache,
-                    block_table=page_table,
-                    cu_seqlens_q=cu_seqlens_q_cp,
-                    cu_seqlens_k=cu_seqlens_k,
-                    max_seqlen_q=max_seqlen_q_cp,
-                    max_seqlen_k=max_seqlen_k,
-                    softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    s_aux=sinks,
-                )
-        # q is a slice of the fused QKV projection: its head dim
-        # carries a stride of the full qkv width while the innermost
-        # dim stays contiguous, which is all the kernel needs.
-        if q.stride(-1) == 1 and envs.SGLANG_ENABLE_FA_COPY_OPT.get():
-            q_attn = q
-        else:
-            q_attn = q.contiguous()
-
-        is_target_or_draft = (
-            forward_batch.forward_mode.is_target_verify()
-            or forward_batch.forward_mode.is_draft_extend_v2()
-        )
-        if is_target_or_draft:
-            q_cp = q_attn.view(
-                page_table.shape[0],
-                -1,
-                layer.tp_q_head_num,
-                layer.head_dim,
-            )
-        else:
-            q_cp = q_attn.view(
-                -1,
-                layer.tp_q_head_num,
-                layer.head_dim,
-            )
-
-        if is_cp_v2_active(forward_batch):
-            cp_strategy = get_cp_strategy()
-            assert cp_strategy is not None
-            result = cp_strategy.run_attention(
-                q_cp,
-                forward_batch,
-                self.device,
-                _fa_cp_attn,
-                attention_backend=CPAttentionBackendKind.FLASH_ATTENTION,
-            )
-        else:
-            result = cp_attn_forward_extend(
-                forward_batch,
-                q_cp,
-                self.device,
-                _fa_cp_attn,
-            )
     else:
         # MetaX FA3 takes packed Q and a paged FP8 cache.
         result = self._fa3_kvcache(
@@ -391,6 +296,7 @@ def _forward_extend_fp8(
             s_aux=sinks,
             k_descale=fa_k_descale,
             v_descale=fa_v_descale,
+            return_softmax_lse=use_cascade_attn or return_lse,
         )
 
     if use_cascade_attn:
@@ -424,9 +330,17 @@ def _forward_extend_fp8(
             o_expand,
             softmax_lse_expand.T.contiguous(),
         )
+    elif return_lse:
+        if not isinstance(result, tuple):
+            raise RuntimeError("This extend path does not return an LSE.")
+        o, softmax_lse, *_ = result
+        o = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        return o, softmax_lse.T.contiguous()
     else:
         o = result
 
+    if return_lse:
+        raise RuntimeError("This extend path does not return an LSE.")
     return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
 
@@ -455,6 +369,7 @@ def _forward_decode_fp8(
     aux_tensors=None,
     rel_bias=None,
     rel_bias_event=None,
+    return_lse: bool = False,
 ) -> torch.Tensor:
     if score_mod is not None and self.fa_impl_ver != 4:
         raise RuntimeError("score_mod is only supported by the FA4 backend.")
@@ -556,6 +471,7 @@ def _forward_decode_fp8(
         layer,
     )
 
+    decode_lse = None
     if layer.is_cross_attention:
         # Always use non-chunked logic for cross-attention
         if self._decode_uses_static_max_seqlen_k:
@@ -609,16 +525,6 @@ def _forward_decode_fp8(
                     metadata.page_table
                 ).to(torch.int32)
 
-            if forward_batch.forward_mode.is_decode_or_idle():
-                page_table, cache_seqlens = self._compact_swa_multi_token_block_table_for_fa2(
-                    page_table,
-                    metadata.cache_seqlens_int32,
-                    metadata.cu_seqlens_q,
-                    metadata.max_seq_len_q,
-                    layer,
-                )
-        max_seqlen_q = metadata.max_seq_len_q
-
         pa_swa_active = False
         if self.is_prefill_aware_swa and metadata.pa_swa_page_table is not None:
             page_table = metadata.pa_swa_page_table
@@ -647,6 +553,7 @@ def _forward_decode_fp8(
             s_aux=sinks,
             k_descale=fa_k_descale,
             v_descale=fa_v_descale,
+            return_softmax_lse=use_cascade_attn or return_lse,
         )
         if use_cascade_attn:
             o, softmax_lse, *rest = result
@@ -680,10 +587,19 @@ def _forward_decode_fp8(
                 o_expand,
                 softmax_lse_expand.T.contiguous(),
             )
+        elif return_lse:
+            o, softmax_lse, *_ = result
+            # A fixed-length single-token query returns [batch, heads, 1].
+            decode_lse = softmax_lse.squeeze(-1).contiguous()
         else:
             o = result
 
-    return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+    o = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+    if return_lse:
+        if decode_lse is None:
+            raise RuntimeError("This decode path does not return an LSE.")
+        return o, decode_lse
+    return o
 
 
 def hooks():

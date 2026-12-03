@@ -372,3 +372,102 @@ def test_view_merge_unmerges_by_inverse_without_owned_clone():
     layer.unmerge_lora_weights()
     torch.testing.assert_close(layer.base_layer.weight, original)
     assert not layer.merged
+
+
+def _make_bf16_pipeline(
+    delta_scale: float,
+    rank: int = 16,
+    alpha: int = 1,
+    stacked_groups: int | None = None,
+) -> tuple[_TestLoRAPipeline, BaseLayerWithLoRA]:
+    out_dim = 64 * stacked_groups if stacked_groups else 64
+    base = torch.nn.Linear(64, out_dim, bias=False, dtype=torch.bfloat16)
+    base.weight.data.fill_(0.125)
+    layer = BaseLayerWithLoRA(base)
+    pipeline = object.__new__(_TestLoRAPipeline)
+    pipeline.modules = {"transformer": torch.nn.Module()}
+    pipeline.server_args = SimpleNamespace(
+        lora_alpha=alpha,
+        lora_merge_mode="auto",
+        model_path="/model",
+    )
+    pipeline.lora_initialized = True
+    pipeline.lora_adapters = defaultdict(dict)
+    pipeline.loaded_adapter_paths = {"adapter": "/adapter"}
+    pipeline.loaded_adapter_alphas = {"adapter": alpha}
+    pipeline.cur_adapter_name = {}
+    pipeline.cur_adapter_path = {}
+    pipeline.cur_adapter_strength = {}
+    pipeline.cur_adapter_config = {}
+    pipeline.lora_layers = {"linear": layer}
+    pipeline.lora_layers_transformer_2 = {}
+    pipeline.lora_layers_critic = {}
+    pipeline.is_lora_merged = {}
+    pipeline._temporarily_disable_offload = lambda *args, **kwargs: nullcontext([])
+
+    a_shape = (stacked_groups, rank, 64) if stacked_groups else (rank, 64)
+    b_shape = (stacked_groups, 64, rank) if stacked_groups else (64, rank)
+    pipeline.lora_adapters["adapter"]["linear.lora_A"] = torch.full(
+        a_shape, delta_scale, dtype=torch.bfloat16
+    )
+    pipeline.lora_adapters["adapter"]["linear.lora_B"] = torch.full(
+        b_shape, delta_scale, dtype=torch.bfloat16
+    )
+    return pipeline, layer
+
+
+@pytest.mark.parametrize("stacked_groups", [None, 3])
+def test_auto_mode_uses_dynamic_lora_when_bf16_merge_underflows(stacked_groups):
+    # delta = rank * delta_scale^2 * (alpha / rank) = 1 * 0.01^2 = 1e-4 << 0.125 bf16 half-ULP (4.9e-4)
+    pipeline, layer = _make_bf16_pipeline(
+        delta_scale=0.01, rank=16, alpha=1, stacked_groups=stacked_groups
+    )
+
+    assert not pipeline._should_merge_lora_for_layers(
+        "transformer",
+        {"linear": layer},
+        "auto",
+        lora_nicknames=["adapter"],
+        strengths=[1.0],
+    )
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora("adapter", "/adapter", target="transformer", merge_mode="auto")
+    assert not layer.merged
+    assert not layer.disable_lora
+
+    # Subsequent merge_lora_weights() call (e.g. generate_with_lora) must respect auto fallback.
+    pipeline.merge_lora_weights(target="transformer", strength=1.0)
+    assert not layer.merged
+    assert not layer.disable_lora
+
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora(
+            "adapter", "/adapter", target="transformer", merge_mode="merge"
+        )
+    assert layer.merged
+
+
+@pytest.mark.parametrize("stacked_groups", [None, 3])
+def test_auto_mode_merges_normal_scale_bf16_lora(stacked_groups):
+    # delta = rank * delta_scale^2 * (alpha / rank) = 1 * 0.15^2 = 0.0225 >> 0.125 bf16 half-ULP
+    pipeline, layer = _make_bf16_pipeline(
+        delta_scale=0.15, rank=16, alpha=1, stacked_groups=stacked_groups
+    )
+
+    assert pipeline._should_merge_lora_for_layers(
+        "transformer",
+        {"linear": layer},
+        "auto",
+        lora_nicknames=["adapter"],
+        strengths=[1.0],
+    )
+    assert pipeline._should_merge_lora_for_layers(
+        "transformer",
+        {"linear": layer},
+        "auto",
+        lora_nicknames=["adapter", "second"],
+        strengths=[0.5, 0.5],
+    )
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora("adapter", "/adapter", target="transformer", merge_mode="auto")
+    assert layer.merged
