@@ -4513,6 +4513,30 @@ class DeepseekV4AttnBackend(
             )
             self.forward_metadata.sparse_prefill_cache = cache
 
+        def compressed_reuse_key(
+            ratio: int,
+            source_k_cache: torch.Tensor,
+            page_size: int,
+            n_compressed: int,
+        ) -> Optional[tuple]:
+            if (
+                not envs.MX_ENABLE_PREFILL_COMPRESSED_KV_REUSE.get()
+                or not _is_maca
+                or ratio not in (1, 2)
+                or not is_cp_active(forward_batch)
+                or token_to_kv_pool.dtype is not torch.int8
+                or source_k_cache.dtype is not torch.int8
+            ):
+                return None
+            return (
+                token_to_kv_pool.source_layer_of(layer_id),
+                source_k_cache.data_ptr(),
+                str(token_to_kv_pool.get_extra_key_layout(layer_id)),
+                page_size,
+                n_compressed,
+                cache.swa_token_ids.numel(),
+            )
+
         # Resolve the workspace + indices for this ratio, then dequant
         # SWA + compressed regions directly into the workspace (no torch.cat).
         compressed_slice = None
@@ -4524,6 +4548,9 @@ class DeepseekV4AttnBackend(
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
             swa_slice = workspace
+            # Ratio-0 uses the full workspace and therefore overwrites any
+            # previously cached compressed prefix.
+            cache.invalidate_compressed_dequant()
         else:
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
@@ -4548,13 +4575,28 @@ class DeepseekV4AttnBackend(
         # main cache with V41_FP4 compressed caches, an INT8 main cache with
         # INT8 compressed ones).
         if compressed_slice is not None:
-            dequantize_k_cache_paged(
+            reuse_key = compressed_reuse_key(
+                compress_ratio,
                 extra_k_cache,
-                flat_token_ids,
-                page_size=extra_page_size,
-                out=compressed_slice,
-                layout=token_to_kv_pool.get_extra_key_layout(layer_id),
+                extra_page_size,
+                compressed_slice.shape[0],
             )
+            if reuse_key is None or not cache.has_reusable_compressed_dequant(
+                reuse_key, compressed_slice.shape[0], workspace
+            ):
+                dequantize_k_cache_paged(
+                    extra_k_cache,
+                    flat_token_ids,
+                    page_size=extra_page_size,
+                    out=compressed_slice,
+                    layout=token_to_kv_pool.get_extra_key_layout(layer_id),
+                )
+                if reuse_key is None:
+                    cache.invalidate_compressed_dequant()
+                else:
+                    cache.mark_compressed_dequant(
+                        reuse_key, compressed_slice.shape[0], workspace
+                    )
         dequantize_k_cache_paged(
             token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
             cache.swa_token_ids,

@@ -764,6 +764,7 @@ class Envs:
     # Skip bounded-replay late layers for intermediate chunked-prefill chunks.
     # The final chunk recomputes the complete SWA tail.
     MX_ENABLE_DSV41_SKIP_INTERMEDIATE_CHUNK_TAIL = EnvBool(False)
+    MX_ENABLE_PREFILL_COMPRESSED_KV_REUSE = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
