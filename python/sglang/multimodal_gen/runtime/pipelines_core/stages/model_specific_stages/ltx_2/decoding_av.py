@@ -2,8 +2,10 @@
 import gc
 import os
 
+import numpy as np
 import torch
 
+from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.distributed import (
     get_decode_parallel_world_size,
     get_local_torch_device,
@@ -17,6 +19,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     StageParallelismType,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import DecodingStage
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
@@ -43,7 +46,6 @@ class LTX2AVDecodingStage(DecodingStage):
         # Replaces the convolutional decoder; latents and denormalization are
         # identical either way.
         self.diffusion_decoder = diffusion_decoder
-        # Add video processor for postprocessing
         from diffusers.video_processor import VideoProcessor
 
         self.video_processor = VideoProcessor(vae_scale_factor=32)
@@ -106,6 +108,71 @@ class LTX2AVDecodingStage(DecodingStage):
         return server_args.pipeline_config.preprocess_decoding(
             latents, server_args, vae=module
         )
+
+    def _postprocess_video(
+        self, video: torch.Tensor, batch: Req, server_args: ServerArgs
+    ) -> np.ndarray:
+        from diffusers.video_processor import VideoProcessor
+
+        processor = self.video_processor
+        if video.shape[0] != 1:
+            return processor.postprocess_video(video, output_type="np")
+
+        frames = video[0].permute(1, 0, 2, 3)
+        # The worker encodes and discards the array for a file-only MP4.
+        # Other consumers retain the original singleton postprocess contract.
+        if (
+            video.device.type == "cuda"
+            and current_platform.is_maca()
+            and video.shape[1] == 3
+            and video.dtype in (torch.bfloat16, torch.float32)
+            and batch.save_output
+            and batch.return_file_paths_only
+            and not batch.return_raw_frames
+            and not batch.return_frames
+            and not batch.return_trajectory_decoded
+            and not batch.enable_frame_interpolation
+            and not batch.enable_upscaling
+            and not batch.use_diffusion_decoder
+            and not server_args.comfyui_mode
+            and batch.data_type == DataType.VIDEO
+            and (batch.output_file_name or "").lower().endswith(".mp4")
+            and not (batch.extra and "dynamic_batch_output_paths" in batch.extra)
+            and type(processor) is VideoProcessor
+            and not {
+                "postprocess_video",
+                "postprocess",
+                "denormalize",
+                "_denormalize_conditionally",
+                "pt_to_numpy",
+            }.intersection(vars(processor))
+        ):
+            logger.info_once(
+                "Packing LTX-2 file-only MP4 frames to RGB8 on MetaX "
+                "(shape=%s, dtype=%s)", tuple(video.shape), video.dtype
+            )
+            return self._postprocess_rgb8(frames)
+
+        # A batch-axis view avoids copying the singleton output in np.stack.
+        return processor.postprocess(frames, output_type="np")[None]
+
+    def _postprocess_rgb8(self, frames: torch.Tensor) -> np.ndarray:
+        """Return one host batch in the file writer's contiguous THWC layout."""
+        count, channels, height, width = frames.shape
+        output = torch.empty(
+            (1, count, height, width, channels), dtype=torch.uint8, device="cpu"
+        )
+        # Bound each float32 conversion to about 64 MiB at common resolutions.
+        frames_per_chunk = max(1, (64 << 20) // (height * width * channels * 4))
+        for start in range(0, count, frames_per_chunk):
+            stop = min(count, start + frames_per_chunk)
+            normalized = self.video_processor.postprocess(
+                frames[start:stop], output_type="pt"
+            )
+            # Match _sample_to_uint8_frames' float32 multiply and truncation.
+            rgb = (normalized.float().clamp(0, 1) * 255).to(torch.uint8)
+            output[0, start:stop].copy_(rgb.permute(0, 2, 3, 1).contiguous())
+        return output.numpy()
 
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         self.load_model()
@@ -187,7 +254,7 @@ class LTX2AVDecodingStage(DecodingStage):
             video = decode_output
         else:
             video = decode_output.sample
-        video = self.video_processor.postprocess_video(video, output_type="np")
+        video = self._postprocess_video(video, batch, server_args)
 
         output_batch = OutputBatch(
             output=video,

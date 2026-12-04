@@ -1621,7 +1621,7 @@ class DeepseekV2MoE(nn.Module):
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states, forward_batch=forward_batch)
-            if not sbo_enabled_flag and not self.use_single_stream_dispatch_overlap and self.num_fused_shared_experts == 0:
+            if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
                 if (self.alt_stream is not None
                     and sglang_enable_shared_experts_multi_stream
                 ):
@@ -1664,7 +1664,7 @@ class DeepseekV2MoE(nn.Module):
             )
         if self.balance_tensor is not None:
             topk_output.topk_ids[:,0:8] = self.balance_tensor[:topk_output.topk_ids.shape[0]]
-        if sbo_overlap_dispatch_flag or self.use_single_stream_dispatch_overlap:
+        if sbo_overlap_dispatch_flag:
             shared_output = None
 
             def _deepep_dispatch_hook(dispatcher: BaseDispatcher):

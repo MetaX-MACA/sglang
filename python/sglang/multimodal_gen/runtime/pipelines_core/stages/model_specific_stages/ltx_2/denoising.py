@@ -1201,7 +1201,20 @@ class LTX2DenoisingStage(DenoisingStage):
         batch: Req,
         model_inputs: LTX2ModelInputs,
     ) -> dict[str, object]:
+        args = self.server_args
         kwargs: dict[str, object] = {
+            "compact_frame_embeddings": (
+                args.attention_backend == "ab_attn"
+                and args.num_gpus == 1
+                and model_inputs.latent_model_input.shape[0] == 1
+                and not args.enable_torch_compile
+                and not args.regional_compile
+                and not args.enable_breakable_cuda_graph
+                and not args.use_fsdp_inference
+                and not self._cache_dit_enabled
+                and not batch.enable_teacache
+                and not batch.enable_spectrum
+            ),
             "hidden_states": model_inputs.latent_model_input,
             "audio_hidden_states": model_inputs.audio_latent_model_input,
             "timestep": model_inputs.timestep_video,
@@ -1271,6 +1284,61 @@ class LTX2DenoisingStage(DenoisingStage):
                 for k, v in kwargs.items()
             }
         return kwargs
+
+    def _shared_stg_prefix(
+        self,
+        step: DenoisingStepState,
+        model_inputs: LTX2ModelInputs,
+        pass_specs: list[LTX2GuidancePassSpec],
+        batch: Req,
+    ):
+        """Share only deterministic dense blocks within one split I2V evaluation."""
+        args = self.server_args
+        if (
+            args.attention_backend != "ab_attn"
+            or args.num_gpus != 1
+            or args.enable_torch_compile
+            or args.regional_compile
+            or args.enable_breakable_cuda_graph
+            or args.use_fsdp_inference
+            or self._cache_dit_enabled
+            or batch.enable_teacache
+            or batch.enable_spectrum
+        ):
+            return None
+
+        from sglang.multimodal_gen.runtime.layers.attention.backends.ab_attn import (
+            AbAttentionMetadata,
+        )
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+            is_layerwise_offloaded_module,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.ltx_2 import (
+            LTX2STGPrefix,
+            LTX2VideoTransformer3DModel,
+        )
+
+        model = step.current_model
+        meta = step.attn_metadata
+        if (
+            not isinstance(model, LTX2VideoTransformer3DModel)
+            or model.training
+            or is_layerwise_offloaded_module(model)
+            or not isinstance(meta, AbAttentionMetadata)
+            or model_inputs.latent_model_input.shape[1] >= meta.min_tokens
+        ):
+            return None
+
+        perturbed = next((spec for spec in pass_specs if spec.name == "perturbed"), None)
+        if perturbed is None:
+            return None
+        first = min(
+            (*perturbed.skip_video_self_attn_blocks, *perturbed.skip_audio_self_attn_blocks),
+            default=0,
+        )
+        if 0 < first < len(model.transformer_blocks):
+            return LTX2STGPrefix(first)
+        return None
 
     @staticmethod
     def _ltx2_guidance_perturbation_config(
@@ -2147,6 +2215,20 @@ class LTX2DenoisingStage(DenoisingStage):
                                 execution_pass_specs, batch_size_local
                             )
                         )
+                        # cond and STG use identical latents, text and cross-attention
+                        # settings. The snapshot lives only for this guided evaluation.
+                        stg_prefix = (
+                            self._shared_stg_prefix(
+                                step, model_inputs_local, execution_pass_specs, batch
+                            )
+                            if (
+                                batch_size_local == 1
+                                and not stage1_cfg_parallel
+                                and not use_split_pass_kwargs
+                                and need_perturbed
+                            )
+                            else None
+                        )
                         batched_video_chunks = []
                         batched_audio_chunks = []
                         with self._ltx2_model_forward_context(ctx, step):
@@ -2167,6 +2249,12 @@ class LTX2DenoisingStage(DenoisingStage):
                                     model_kwargs_chunk["perturbation_configs"] = (
                                         split_perturbation_configs[index],
                                     )
+                                if stg_prefix is not None:
+                                    model_kwargs_chunk["guidance_step"] = stg_prefix
+                                if stg_prefix is not None and pass_spec.name in (
+                                    "cond", "perturbed"
+                                ):
+                                    model_kwargs_chunk["stg_prefix"] = stg_prefix
                                 video_chunk, audio_chunk = (
                                     self._ltx2_call_current_model(
                                         ctx, step, model_kwargs_chunk
@@ -2175,6 +2263,8 @@ class LTX2DenoisingStage(DenoisingStage):
                                 batched_video_chunks.append(video_chunk)
                                 batched_audio_chunks.append(audio_chunk)
 
+                        if stg_prefix is not None:
+                            stg_prefix.video_time = None
                         batched_video = torch.cat(batched_video_chunks, dim=0)
                         batched_audio = torch.cat(batched_audio_chunks, dim=0)
                     else:

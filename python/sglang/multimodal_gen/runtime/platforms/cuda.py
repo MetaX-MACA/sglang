@@ -907,6 +907,25 @@ class CudaPlatformBase(Platform):
 
             resolved_backend = resolver.resolve(cls)
             if isinstance(resolved_backend, str):
+                if selected_backend == AttentionBackendEnum.AB_ATTN:
+                    # AB-Attention only ships head_dim=128 kernels. Modules
+                    # with other head sizes (LTX-2's audio self-attention,
+                    # head_dim 64) downgrade to FlashAttention for that
+                    # module -- the same per-module downgrade FA itself uses
+                    # (unsupported head -> SDPA) one level down.
+                    from sglang.multimodal_gen.runtime.layers.attention.backends.ab_attn import (
+                        AbAttentionBackend,
+                    )
+
+                    if head_size not in AbAttentionBackend.get_supported_head_sizes():
+                        logger.info(
+                            "AB-Attention does not support head size %d; "
+                            "using FlashAttention for this module.",
+                            head_size,
+                        )
+                        return cls._resolve_flash_attention_backend_cls_str(
+                            AttentionBackendEnum.FA, head_size, dtype
+                        )
                 return resolved_backend
             target_backend = resolved_backend
 

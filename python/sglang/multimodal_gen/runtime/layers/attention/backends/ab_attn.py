@@ -25,7 +25,9 @@ dense layer 0 is dropped — dense attention happens only in the window):
 * Video tokens are regrouped into 4x4x4 spatio-temporal cubes inside the
   attention call (reference ``use_cube_layout``): the permutation is applied
   after RoPE and undone on the output, so KV4 fine blocks pool a local
-  neighbourhood while the DiT keeps its raster token order.
+  neighbourhood while the DiT keeps its raster token order. ``use_cube_order
+  = False`` skips the permutation and samples the model-native raster order
+  (the reference LTX-2 hook has no cube step).
 
 The sparse kernels come from the ``ab_attention`` pip wheel
 (ab_attention-0.1.0+git, bundled native _C extension). Set ``AB_ATTN_DIR``
@@ -34,6 +36,14 @@ to an AB-Attention repo checkout to override the installed wheel.
 Wan2.2 specifics: self-attention sees video tokens only (text/image are
 handled by the cross-attention attn2, which the is_sparse fallback routes to
 a dense backend), so no video/text LSE merge is needed here.
+
+LTX-2 specifics: the video self-attention (attn1) shares this backend; its
+audio self-attention (head_dim 64) is rejected by ``get_supported_head_sizes``
+and resolves a dense backend, and sequences shorter than ``min_tokens``
+(reference ``AB_MIN_TOKENS``, default 16384 — every Wan2.2 benchmark shape
+is above it) stay dense, so LTX-2's stage-1 denoise (S=7812 at
+768x1344x241f) never enters the sparse path — only the stage-2 refinement
+(S=31248) does.
 """
 
 import math
@@ -166,6 +176,14 @@ class AbAttentionMetadata(AttentionMetadata):
     refresh_interval: int = 4
     # Sampled KV4 pages per 128-query block (paper default 64 -> 8192 keys).
     sample_pages: int = 64
+    # Sequences shorter than this many tokens stay dense (reference
+    # AB_MIN_TOKENS guard): LTX-2's stage-1 denoise (S=7812) and audio
+    # self-attention never enter the sparse path — only long sequences
+    # (stage-2 refinement, S=31248) do. Every Wan2.2 shape is above it.
+    min_tokens: int = 16384
+    # Wan2.2 pools KV4 blocks over 4x4x4 cubes; LTX-2 keeps the model's
+    # raster token order (the reference ltx2 hook has no cube step).
+    use_cube_order: bool = True
     # Per-request serial: plans cached under an older epoch are discarded.
     plan_epoch: int = 0
     # Sequence-length hints consumed by the dense FA impl that handles
@@ -244,6 +262,8 @@ class AbAttentionMetadataBuilder(AttentionMetadataBuilder):
         dense_layers: int = -1,
         refresh_interval: int = 4,
         sample_pages: int = 64,
+        min_tokens: int = 16384,
+        use_cube_order: bool = True,
         plan_epoch: int = 0,
         **kwargs: dict[str, Any],
     ) -> AbAttentionMetadata:
@@ -258,9 +278,16 @@ class AbAttentionMetadataBuilder(AttentionMetadataBuilder):
             )
         pt, ph, pw = patch_size
         if t % pt != 0 or h % ph != 0 or w % pw != 0:
-            raise ValueError(
-                "raw_latent_shape must be divisible by patch_size for AB attention"
+            # Auxiliary shapes (e.g. LTX-2's half-resolution warmup request)
+            # can have latent dims the patch grid cannot divide. No valid
+            # token grid exists then; keep the raw latent dims so the
+            # forward's sequence-mismatch guard runs every layer dense.
+            logger.info_once(
+                "AB-Attention: latent %dx%dx%d not divisible by patch "
+                "%dx%dx%d; no token grid, running dense",
+                t, h, w, pt, ph, pw,
             )
+            pt = ph = pw = 1
         return AbAttentionMetadata(
             step_index=step_index,
             current_timestep=current_timestep,
@@ -271,6 +298,8 @@ class AbAttentionMetadataBuilder(AttentionMetadataBuilder):
             dense_layers=int(dense_layers),
             refresh_interval=int(refresh_interval),
             sample_pages=int(sample_pages),
+            min_tokens=int(min_tokens),
+            use_cube_order=bool(use_cube_order),
             plan_epoch=int(plan_epoch),
         )
 
@@ -443,6 +472,11 @@ class _PlanStreamer:
 
 _PLAN_STREAMER = _PlanStreamer()
 
+# One KV4 wheel page = 32 fine blocks x 4 keys (page granularity of the
+# sequence-length guards below).
+_KV_PAGE_SIZE = 4
+
+
 class AbAttentionImpl(AttentionImpl):
 
     def __init__(
@@ -490,6 +524,10 @@ class AbAttentionImpl(AttentionImpl):
             return int(parts[-3])
         if len(parts) >= 3 and parts[-3] == "blocks" and parts[-2].isdigit():
             return int(parts[-2])
+        # LTX-2 wraps attention in an extra module below the block.
+        for part in reversed(parts):
+            if part.isdigit():
+                return int(part)
         raise ValueError(f"Invalid prefix for AbAttentionImpl: {prefix}")
 
     # -- forward -----------------------------------------------------------
@@ -502,21 +540,26 @@ class AbAttentionImpl(AttentionImpl):
         attn_metadata: AbAttentionMetadata,
         step: int,
     ) -> torch.Tensor:
-        """Sampled video attention: cube order -> plan -> apply -> undo."""
+        """Sampled video attention: (optional) cube order -> plan -> apply."""
         # q/k/v: [B, H, S, D] contiguous.
         if q.dtype != torch.bfloat16:
             raise ValueError(
                 f"AB-Attention sparse path requires BF16 (got {q.dtype})"
             )
-        order, inverse = _cube_order(
-            attn_metadata.num_frame,
-            attn_metadata.frame_h,
-            attn_metadata.frame_w,
-            q.device,
-        )
-        q_cube = q.index_select(2, order)
-        k_cube = k.index_select(2, order)
-        v_cube = v.index_select(2, order)
+        if attn_metadata.use_cube_order:
+            order, inverse = _cube_order(
+                attn_metadata.num_frame,
+                attn_metadata.frame_h,
+                attn_metadata.frame_w,
+                q.device,
+            )
+            q_in = q.index_select(2, order)
+            k_in = k.index_select(2, order)
+            v_in = v.index_select(2, order)
+        else:
+            # Raster (model-native) order: plan and apply sample the
+            # sequence exactly as the DiT lays it out.
+            q_in, k_in, v_in = q, k, v
 
         base = attn_metadata.dense_steps + 1
         interval = max(1, attn_metadata.refresh_interval)
@@ -528,7 +571,7 @@ class AbAttentionImpl(AttentionImpl):
         if plan is None:
             seed = 42 + self.layer_idx * 1_000_003 + anchor * 97
             plan = _ab.build_plan(
-                q_cube, k_cube,
+                q_in, k_in,
                 sample_pages=attn_metadata.sample_pages, seed=seed,
             )
             _PLAN_STREAMER.publish(
@@ -539,8 +582,10 @@ class AbAttentionImpl(AttentionImpl):
                 self.layer_idx, step, anchor, attn_metadata.sample_pages,
             )
 
-        output = _ab.apply_plan(q_cube, k_cube, v_cube, plan)
-        return output.index_select(2, inverse)
+        output = _ab.apply_plan(q_in, k_in, v_in, plan)
+        if attn_metadata.use_cube_order:
+            return output.index_select(2, inverse)
+        return output
 
     @torch.no_grad()
     def forward(
@@ -550,11 +595,7 @@ class AbAttentionImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AbAttentionMetadata,
     ) -> torch.Tensor:
-        # bshd -> bhsd (kept in bhsd throughout, like the SVOO backend).
-        query = query.transpose(1, 2).contiguous()
-        key = key.transpose(1, 2).contiguous()
-        value = value.transpose(1, 2).contiguous()
-        batch_size, num_heads, seq_len, dim = query.size()
+        batch_size, seq_len, num_heads, dim = query.size()
         if dim != 128:
             raise ValueError(f"AB-Attention requires head_dim=128 (got {dim})")
 
@@ -570,51 +611,69 @@ class AbAttentionImpl(AttentionImpl):
         sp_size = get_ulysses_parallel_world_size()
         ulysses_pad = seq_len - real_len
         if ulysses_pad != 0 and not (sp_size > 1 and 0 < ulysses_pad < sp_size):
-            raise AssertionError(
-                f"Query shape: {seq_len} is not equivalent to "
-                f"{real_len} video tokens "
-                f"(ulysses_pad={ulysses_pad}, sp_size={sp_size})"
+            # Not the video grid this metadata describes — e.g. LTX-2's
+            # audio self-attention would land here with a far shorter
+            # sequence when it resolves this backend (its head_dim 64 is
+            # normally rejected by get_supported_head_sizes already).
+            # Stay dense instead of failing the step.
+            logger.info_once(
+                "AB-Attention: sequence %d != grid %d (%dx%dx%d); running dense",
+                seq_len, real_len, attn_metadata.num_frame,
+                attn_metadata.frame_h, attn_metadata.frame_w,
             )
+            return flash_attn_func(query, key, value, dropout_p=0.0, causal=False)
         if ulysses_pad > 0:
-            query = query[:, :, :real_len, :].contiguous()
-            key = key[:, :, :real_len, :].contiguous()
-            value = value[:, :, :real_len, :].contiguous()
-            seq_len = real_len
+            query = query[:, :real_len]
+            key = key[:, :real_len]
+            value = value[:, :real_len]
 
         # Dense attention only inside the dense-step window (steps
         # 1..dense_steps): every layer when dense_layers < 0, else only
         # the first `dense_layers` DiT layers. Outside the window all
-        # layers (layer 0 included) run sparse.
+        # layers (layer 0 included) run sparse — provided the sequence
+        # clears the reference length guards: below min_tokens, not
+        # page-aligned, or a sample budget that already covers the whole
+        # sequence, all stay dense.
         step = attn_metadata.step_index + 1
         dense = step <= attn_metadata.dense_steps and (
             attn_metadata.dense_layers < 0
             or self.layer_idx < attn_metadata.dense_layers
         )
-        sparse = not _FORCE_DENSE and not dense
+        sparse_eligible = (
+            real_len >= attn_metadata.min_tokens
+            and real_len % _KV_PAGE_SIZE == 0
+            and attn_metadata.sample_pages * 32 * _KV_PAGE_SIZE < real_len
+        )
+        sparse = not _FORCE_DENSE and not dense and sparse_eligible
 
         if sparse:
-            res = self._sparse_forward(query, key, value, attn_metadata, step)
-        else:
-            # Dense full attention on MACA: flash_attn_func (bshd), matching
-            # the SVOO backend's dense path semantics.
-            res = flash_attn_func(
-                query.transpose(1, 2),
-                key.transpose(1, 2),
-                value.transpose(1, 2),
-                dropout_p=0.0,
-                causal=False,
+            logger.info_once(
+                "AB-Attention sparse path engaged: S=%d (%dx%dx%d), "
+                "pages=%d, cube_order=%s",
+                real_len, attn_metadata.num_frame, attn_metadata.frame_h,
+                attn_metadata.frame_w, attn_metadata.sample_pages,
+                attn_metadata.use_cube_order,
+            )
+            # Only the AB wheel needs contiguous BHSD tensors. FlashAttention
+            # accepts the model's BSHD layout directly on dense steps.
+            res = self._sparse_forward(
+                query.transpose(1, 2).contiguous(),
+                key.transpose(1, 2).contiguous(),
+                value.transpose(1, 2).contiguous(),
+                attn_metadata,
+                step,
             ).transpose(1, 2)
+        else:
+            res = flash_attn_func(query, key, value, dropout_p=0.0, causal=False)
 
         if ulysses_pad > 0:
             # Re-append the stripped tail-pad rows as zeros so the output
             # keeps the padded shape the ulysses output all-to-all expects.
-            padded = res.new_zeros(
-                batch_size, num_heads, seq_len + ulysses_pad, dim
-            )
-            padded[:, :, :seq_len] = res
+            padded = res.new_zeros(batch_size, seq_len, num_heads, dim)
+            padded[:, :real_len] = res
             res = padded
 
-        return res.transpose(1, 2).contiguous()
+        return res.contiguous()
 
     def _is_varlen_sparse_step(
         self, meta: AbPackedVarlenMetadata, step: int
