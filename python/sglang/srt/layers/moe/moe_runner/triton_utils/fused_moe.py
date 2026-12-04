@@ -966,6 +966,7 @@ def _fused_moe_kernel_sequence(
             w1.shape[1],
             hidden_states.shape[1],
             topk_ids.shape[1],
+            mul_weight=apply_router_weight_on_input,
         )
         assert kernel_m > 0, (
             "cutlass_fused_moe_bf16 BLOCK_SIZE_M must greater than zero."
@@ -998,7 +999,7 @@ def _fused_moe_kernel_sequence(
         num_tokens_post_padded,
         apply_router_weight_on_input,
         topk,
-        config,
+        stage1_config,
         compute_type=compute_type,
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
@@ -1243,6 +1244,7 @@ def _fused_moe_kernel_sequence(
         dtype=hidden_states.dtype,
     )
 
+    down_m = None
     if (is_fp4_experts and not use_fp4_w4a8) or (
         enable_mctlass_fused_moe_python_api
         and envs.ENABLE_MACA_SGLANG_FUSED_MOE_MCTLASS_W4A16.get()
@@ -1271,6 +1273,39 @@ def _fused_moe_kernel_sequence(
             is_b_e2m1fp4x2=is_fp4_experts,
         )
         assert down_m > 0, "FusedMoeGEMM.get_kernel_m must return a positive down tile"
+    elif (
+        enable_mctlass_fused_moe_python_api
+        and hidden_states.dtype == torch.bfloat16
+        and not any(
+            (
+                use_fp8_w8a8,
+                use_int8_w8a8,
+                use_int8_w8a16,
+                use_int4_w4a8,
+                use_int4_w4a16,
+                is_fp4_experts,
+            )
+        )
+        and b2 is None
+        and not down_moe_use_tma
+        and not use_fused_moe_sum_all_reduce
+    ):
+        # BF16 down can use M=32 even when gate/up (or fused SwiGLU) used M=64.
+        down_m = gemm.get_kernel_m(
+            intermediate_cache2,
+            w2,
+            intermediate_cache3.view(-1, w2.shape[1]),
+            E,
+            intermediate_cache2.shape[0],
+            w2.shape[1],
+            intermediate_cache2.shape[1],
+            1,
+            mul_weight=not apply_router_weight_on_input
+            and (not no_combine or no_combine_keep_router_weight),
+        )
+        assert down_m > 0, "FusedMoeGEMM.get_kernel_m must return a positive down tile"
+
+    if down_m is not None:
         stage2_config["BLOCK_SIZE_M"] = down_m
         if down_m != stage1_config["BLOCK_SIZE_M"]:
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
@@ -1333,7 +1368,7 @@ def _fused_moe_kernel_sequence(
         not apply_router_weight_on_input
         and (not no_combine or no_combine_keep_router_weight),
         1,
-        down_config or config,
+        stage2_config,
         compute_type=compute_type,
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
