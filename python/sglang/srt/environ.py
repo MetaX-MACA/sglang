@@ -810,6 +810,7 @@ class Envs:
     # Keep the draft CUDA graph on admission of a seedless request by
     # zero-padding its missing DSA top-k seed rows (verification stays exact).
     MX_DRAFT_SEED_GRAPH = EnvBool(True)
+    MX_DRAFT_RECOMPUTE_TOPK_GRAPH = EnvBool(False)
     # GLM5.3 prefill MoE: fuse top-k reduction with the shared-expert add.
     MX_FUSE_MOE_SUM_ADD = EnvBool(False)
     # GLM5.3 prefill MoE W8A8-Int8: quantize the shared/routed expert input once.
