@@ -81,7 +81,9 @@ class MoeRunner:
                 "--moe-runner-backend hpc_ops for this model."
             )
 
-        if get_moe_a2a_backend().is_deepep_v2() and not runner_backend.is_deep_gemm():
+        if get_moe_a2a_backend().is_deepep_v2() and not (
+            runner_backend.is_deep_gemm() or runner_backend.is_mxfp4_w4a8()
+        ):
             raise ValueError(
                 "--moe-a2a-backend deepep_v2 requires the deep_gemm MoE runner, "
                 f"but this MoE layer's quantization method selected the "
@@ -159,7 +161,10 @@ class MoeRunner:
             # register the hpc_ops fused func before the pool lookup.
             from sglang.srt.layers.moe.moe_runner import hpc_ops  # noqa: F401
         elif runner_backend.is_mxfp4_w4a8():
-            self.runner_core = None  # MCTlass MXFP4 W4A8 requires the fused path
+            # Uses the fused FusedMoeGEMM path when a2a_backend == "none", and
+            # falls back to DeepGemmRunnerCore (MaskedGroupedGEMM FP4xFP8) for
+            # A2A backends such as DeepEP low-latency.
+            self.runner_core = DeepGemmRunnerCore(config)
         else:
             raise NotImplementedError(f"Unsupported runner backend: {runner_backend}")
 
