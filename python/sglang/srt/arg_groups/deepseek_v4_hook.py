@@ -481,16 +481,18 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                     "--enable-decoder-swa-bounded-replay cannot be combined with "
                     f"{feature} yet; disable one of them."
                 )
+        logger.info("DeepSeek-V4.1 decoder SWA bounded replay is set to True")
         return
 
     if cfg.enable_decoder_swa_bounded_replay is False:
+        logger.info("DeepSeek-V4.1 decoder SWA bounded replay is set to False")
         return
 
     enabled = (
         (get_platform().is_cuda or get_platform().is_hip)
         # Both PD roles run it on CUDA; PD on ROCm has not been run with it.
         and (cfg.disaggregation_mode == "null" or get_platform().is_cuda)
-        and not (cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1)
+        and not cfg.dcp_size != 1
         # Returning every hidden state runs every prompt row: nothing to trim.
         and not cfg.enable_return_hidden_states
         and not any(enabled for _, enabled in incompatible)
