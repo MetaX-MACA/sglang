@@ -98,6 +98,7 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -2626,6 +2627,16 @@ class KimiK3DeltaAttention(nn.Module):
 
 class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     """MLA with output gate for K3. Gate is applied in TP-local space before o_proj."""
+
+    def _get_mla_kv_buffer(self, kv_indices, dst_dtype, forward_batch):
+        pool = get_token_to_kv_pool()
+        mla_pool = getattr(pool, "full_kv_pool", pool)
+        if getattr(mla_pool, "mla_kv_cache_store_int8", False):
+            # Packed INT8 rows include scales; a raw gather/cast is not a decode.
+            # Indices are already translated to local physical rows by the caller.
+            kv_a, k_pe = pool.get_mla_kv_buffer(self.attn_mha, kv_indices, dst_dtype)
+            return kv_a.squeeze(1), k_pe
+        return super()._get_mla_kv_buffer(kv_indices, dst_dtype, forward_batch)
 
     def __init__(
         self,
