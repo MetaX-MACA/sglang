@@ -2165,6 +2165,66 @@ class DeepseekV4AttnBackend(
             )
         return metadata
 
+    def _should_skip_late_layers_for_intermediate_chunk(
+        self, forward_batch: ForwardBatch
+    ) -> bool:
+        """Whether this whole TP rank set can omit the bounded-replay tail.
+
+        Intermediate chunks only need layers before the first bounded-replay
+        layer. The final chunk recomputes the tail rows, including the complete
+        SWA window, so earlier chunks need not materialize their late layers.
+        Keep a batch where any request finishes in this chunk, and keep mixed
+        prefill/decode batches on the existing path.
+        """
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+            is_in_breakable_cuda_graph,
+        )
+
+        if (
+            not self.enable_decoder_swa_bounded_replay
+            or not envs.MX_ENABLE_DSV41_SKIP_INTERMEDIATE_CHUNK_TAIL.get()
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+            # ``is_extend_in_batch`` is also true for an ordinary EXTEND
+            # batch. Only a genuinely mixed prefill/decode batch requires the
+            # decode rows to execute the bounded-replay tail.
+            or forward_batch.forward_mode.is_mixed()
+            or is_in_breakable_cuda_graph()
+            or forward_batch.orig_seq_lens is None
+            or forward_batch.extend_prefix_lens_cpu is None
+            or forward_batch.extend_seq_lens_cpu is None
+        ):
+            return False
+
+        bs = forward_batch.batch_size
+        orig_lens_cpu = forward_batch.orig_seq_lens[:bs].tolist()
+        if len(orig_lens_cpu) != bs:
+            return False
+
+        local_skip = all(
+            prefix + extend < orig
+            and orig - (prefix + extend) >= SWA_WINDOW
+            for prefix, extend, orig in zip(
+                forward_batch.extend_prefix_lens_cpu,
+                forward_batch.extend_seq_lens_cpu,
+                orig_lens_cpu,
+            )
+        )
+
+        # DP-attention ranks may have different requests. All ranks must make
+        # the same choice because the tail path participates in collectives.
+        # TP/CP ranks share the scheduler metadata, so their local decision is
+        # identical and does not require a per-prefill-chunk collective.
+        parallel = get_parallel()
+        if not parallel.attn_dp_enabled:
+            return local_skip
+        vote = torch.tensor(
+            [int(local_skip)],
+            dtype=torch.int32,
+            device=forward_batch.seq_lens.device,
+        )
+        vote = parallel.tp_group.all_reduce(vote)
+        return int(vote.item()) == parallel.tp_size
+
     def _late_layer_tail_cp_layout(
         self,
         forward_batch: ForwardBatch,
@@ -2946,10 +3006,17 @@ class DeepseekV4AttnBackend(
         self.encoder_replay = forward_batch.encoder_swa_replay
         self.forward_metadata = self._build_forward_metadata(forward_batch)
         self.init_forward_metadata_in_graph(forward_batch)
+        skip_intermediate_tail = (
+            self._should_skip_late_layers_for_intermediate_chunk(forward_batch)
+        )
+        forward_batch.skip_late_layers_for_intermediate_chunk = (
+            skip_intermediate_tail
+        )
         self.tail_forward_metadata = (
             self._build_late_layer_tail_metadata(forward_batch)
             if self.enable_decoder_swa_bounded_replay
             and forward_batch.forward_mode.is_extend_without_speculative()
+            and not skip_intermediate_tail
             else None
         )
 

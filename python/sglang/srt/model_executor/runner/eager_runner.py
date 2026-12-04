@@ -74,6 +74,28 @@ logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
 
+
+def _is_intermediate_prefill_chunk(forward_batch: ForwardBatch) -> bool:
+    if hasattr(forward_batch, "contains_last_prefill_chunk"):
+        return not forward_batch.contains_last_prefill_chunk
+    if (
+        forward_batch.orig_seq_lens is None
+        or forward_batch.extend_prefix_lens_cpu is None
+        or forward_batch.extend_seq_lens_cpu is None
+    ):
+        return False
+    bs = forward_batch.batch_size
+    orig_lens = forward_batch.orig_seq_lens[:bs].tolist()
+    return all(
+        prefix + extend < orig
+        for prefix, extend, orig in zip(
+            forward_batch.extend_prefix_lens_cpu,
+            forward_batch.extend_seq_lens_cpu,
+            orig_lens,
+        )
+    )
+
+
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -92,6 +114,8 @@ def _cp_late_layer_tail(model, forward_batch: ForwardBatch):
     if getattr(body, "late_layer_start", None) is None:
         return None
     if not forward_batch.forward_mode.is_extend_without_speculative():
+        return None
+    if forward_batch.skip_late_layers_for_intermediate_chunk:
         return None
     tail = getattr(
         getattr(get_attn_backend(), "tail_forward_metadata", None),
@@ -456,26 +480,83 @@ class EagerRunner(BaseRunner):
         #         else hidden_states
         #     )
 
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+        if forward_batch.skip_late_layers_for_intermediate_chunk:
+            # The intermediate chunk cannot emit a token and its partial aux
+            # hidden states are placeholders. Avoid both CP gathers and LM head.
+            output = LogitsProcessorOutput(next_token_logits=None)
+            postprocess = getattr(model, "postprocess_cp_logits_output", None)
+            if postprocess is not None:
+                output = postprocess(output, forward_batch)
+            return output
+
         stream = torch.cuda.current_stream()
         tail = (
             _cp_late_layer_tail(model, forward_batch)
             if aux_hidden_states is not None
             else None
         )
+        if (
+            hasattr(model, "postprocess_cp_logits_output")
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and _is_intermediate_prefill_chunk(forward_batch)
+        ):
+            # Intermediate chunks cannot emit a token. Preserve captured aux
+            # hidden for DSpark KV injection, but skip the unused main-state
+            # gather and LM head.
+            full_cp_metadata = forward_batch.attn_cp_metadata
+            if tail is not None:
+                forward_batch.attn_cp_metadata = tail.cp_metadata
+            captured_hidden = None
+            try:
+                if aux_hidden_states is not None:
+                    if isinstance(aux_hidden_states, torch.Tensor):
+                        aux_hidden_states = cp_gather_after_forward(
+                            aux_hidden_states, forward_batch, stream
+                        )
+                    else:
+                        aux_hidden_states = [
+                            cp_gather_after_forward(aux, forward_batch, stream)
+                            for aux in aux_hidden_states
+                        ]
+                    from sglang.srt.layers.aux_hidden_states import (
+                        pack_aux_hidden_states,
+                    )
+
+                    captured_hidden = pack_aux_hidden_states(aux_hidden_states)
+            finally:
+                forward_batch.attn_cp_metadata = full_cp_metadata
+            output = LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=captured_hidden,
+                skip_prefill_logits=True,
+            )
+            if tail is not None:
+                output.hidden_states_token_indices = tail.cp_extend_indices
+            postprocess = getattr(model, "postprocess_cp_logits_output", None)
+            if postprocess is not None:
+                output = postprocess(output, forward_batch)
+            return output
+
+        full_cp_metadata = forward_batch.attn_cp_metadata
         if tail is not None:
             forward_batch.attn_cp_metadata = tail.cp_metadata
-        hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
-        # DSpark aux tensors ride the same CP token split; gather them the same way.
-        if aux_hidden_states is not None:
-            if isinstance(aux_hidden_states, torch.Tensor):
-                aux_hidden_states = cp_gather_after_forward(
-                    aux_hidden_states, forward_batch, stream
-                )
-            else:
-                aux_hidden_states = [
-                    cp_gather_after_forward(aux, forward_batch, stream)
-                    for aux in aux_hidden_states
-                ]
+        try:
+            hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
+            # DSpark aux tensors ride the same CP token split; gather them the same way.
+            if aux_hidden_states is not None:
+                if isinstance(aux_hidden_states, torch.Tensor):
+                    aux_hidden_states = cp_gather_after_forward(
+                        aux_hidden_states, forward_batch, stream
+                    )
+                else:
+                    aux_hidden_states = [
+                        cp_gather_after_forward(aux, forward_batch, stream)
+                        for aux in aux_hidden_states
+                    ]
+        finally:
+            forward_batch.attn_cp_metadata = full_cp_metadata
         logits_kwargs = {}
         # DSV4 returns (hidden_states, hidden_states_before_norm) from its model body.
         if isinstance(hidden_states, tuple):
@@ -505,6 +586,9 @@ class EagerRunner(BaseRunner):
         )
         if tail is not None:
             output.hidden_states_token_indices = tail.cp_extend_indices
+        postprocess = getattr(model, "postprocess_cp_logits_output", None)
+        if postprocess is not None:
+            output = postprocess(output, forward_batch)
         return output
 
     def _execute_idle(

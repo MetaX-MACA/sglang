@@ -761,6 +761,9 @@ class Envs:
     MX_OPT_TOPK_TRANSFORM = EnvBool(True)
     MX_OPT_MHC_PRE = EnvBool(True)
     MX_OPT_MHC_POST = EnvBool(True)
+    # Skip bounded-replay late layers for intermediate chunked-prefill chunks.
+    # The final chunk recomputes the complete SWA tail.
+    MX_ENABLE_DSV41_SKIP_INTERMEDIATE_CHUNK_TAIL = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
