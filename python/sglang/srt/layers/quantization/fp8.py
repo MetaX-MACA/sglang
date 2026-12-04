@@ -81,6 +81,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     resolve_mxfp8_dense_gemm_backend,
     unshuffle_aiter_fp8_weight,
     use_aiter_bpreshuffle_gemm,
+    to_column_major_scale_layout,
 )
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.marlin_utils_fp8 import prepare_fp8_layer_for_marlin
@@ -145,6 +146,7 @@ _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_gfx95_supported = is_gfx95_supported()
+_is_maca = is_maca()
 
 if _is_hip:
     from sglang.srt.layers.quantization import fp8_hip
@@ -888,6 +890,16 @@ class Fp8LinearMethod(LinearMethodBase):
 
         layer.weight.data = weight.data
         layer.weight_scale_inv.data = weight_scale.data
+
+        if (
+            _is_maca
+            and envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
+            and layer.weight_scale_inv.dtype == torch.float32
+        ):
+            layer.weight_scale_inv.data = to_column_major_scale_layout(
+                layer.weight_scale_inv.data
+            )
+
         if use_deepgemm_runner and self.weight_block_size == [32, 32]:
             from sglang.srt.layers import deep_gemm_wrapper
 
@@ -2672,6 +2684,18 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         output_dtype=torch.bfloat16,
                         weight_shape=weight.shape[-2:],
                         grouped_moe=True,
+                    )
+                if (
+                    _is_maca
+                    and envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
+                    and layer.w13_weight_scale_inv.dtype == torch.float32
+                    and layer.w2_weight_scale_inv.dtype == torch.float32
+                ):
+                    layer.w13_weight_scale_inv.data = to_column_major_scale_layout(
+                        layer.w13_weight_scale_inv.data
+                    )
+                    layer.w2_weight_scale_inv.data = to_column_major_scale_layout(
+                        layer.w2_weight_scale_inv.data
                     )
 
     def _convert_mxfp8_moe_to_block_fp8(self, layer: Module) -> None:

@@ -76,6 +76,7 @@ _is_npu = is_npu()
 _is_cuda = is_cuda()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 _is_musa = is_musa()
+_is_maca = is_maca()
 
 import logging
 
@@ -2066,9 +2067,41 @@ def _varlen_deep_gemm_silu_mul_quant(
             down_input_scale = down_input_scale.transpose(-1, -2)
         return down_input, down_input_scale
 
+    if (
+        _is_maca
+        and envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get()
+        and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        and not swizzle
+        and not silu_mul_keep_fp32
+    ):
+        from mcoplib.op import (
+            fused_silu_mul_dq_mask_quant_fp8_nopack as _mcoplib_silu_mul_mask_quant,
+        )
+
+        column_major_scales = envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
+        down_input = torch.empty(
+            (E, N, D), device=hidden_states_device, dtype=torch.float8_e4m3fn
+        )
+        down_input_scale = torch.empty(
+            (E, G, N) if column_major_scales else (E, N, G),
+            device=hidden_states_device,
+            dtype=torch.float32,
+        )
+        if column_major_scales:
+            down_input_scale = down_input_scale.transpose(-1, -2)
+        _mcoplib_silu_mul_mask_quant(
+            down_input,
+            down_input_scale,
+            gateup_output,
+            masked_m,
+            group_size,
+            swiglu_limit,
+            *([True] if column_major_scales else []),
+        )
+        return down_input, down_input_scale
     # Only explicit precision requests opt additional callers into this kernel;
     # the generic fused quantizer rounds its SiLU intermediates to BF16.
-    if swiglu_limit is not None or swizzle or silu_mul_keep_fp32:
+    elif swiglu_limit is not None or swizzle or silu_mul_keep_fp32:
         assert N % 4 == 0 and G % 4 == 0 and D // 8 >= E, (
             "DSV4 JIT activation requires N % 4 == 0, G % 4 == 0 and "
             f"D // 8 >= num_experts, got N={N} G={G} D={D} E={E}"

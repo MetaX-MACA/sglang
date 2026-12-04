@@ -64,6 +64,7 @@ _is_cpu = is_cpu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 _is_xpu = is_xpu()
 _is_musa = is_musa()
+_is_maca = is_maca()
 
 
 if _is_cuda:
@@ -1140,7 +1141,37 @@ def _fused_moe_kernel_sequence(
                 swiglu_limit_for_silu_and_mul_clamp = swiglu_limit
 
             if not filter_expert:
-                if swiglu_limit_for_silu_and_mul_clamp is not None:
+                if (
+                    _is_maca
+                    and (use_fp8_w8a8 or use_fp4_w4a8)
+                    and envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get()
+                ):
+                    gate_up = intermediate_cache1.view(-1, N)
+                    M, N = gate_up.shape
+                    quant_group_size = 128
+                    x_quant = torch.empty(
+                        (M, N // 2),
+                        device=gate_up.device,
+                        dtype=torch.float8_e4m3fn,
+                    )
+                    column_major_scales = envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
+                    groups = (N // 2) // quant_group_size
+                    x_scale = torch.empty(
+                        (groups, M) if column_major_scales else (M, groups),
+                        device=gate_up.device,
+                        dtype=torch.float32,
+                    )
+                    if column_major_scales:
+                        x_scale = x_scale.transpose(-1, -2)
+                    torch.ops.sgl_kernel.fused_silu_mul_per_group_quant(
+                        x_quant,
+                        x_scale,
+                        gate_up,
+                        swiglu_limit_for_silu_and_mul_clamp,
+                        *([True] if column_major_scales else []),
+                    )
+                    intermediate_cache2 = (x_quant, x_scale)
+                elif swiglu_limit_for_silu_and_mul_clamp is not None:
                     from sglang.kernels.ops.activation.silu_and_mul_clamp import (
                         silu_and_mul_clamp,
                     )

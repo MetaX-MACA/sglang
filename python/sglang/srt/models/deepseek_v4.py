@@ -99,7 +99,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.engram import Engram, EngramHasher, EngramLayout
 from sglang.srt.layers.layer_boundary import append_stages, get_attn_tp_context
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
-from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.layernorm import RMSNorm, mx_can_use_group_fp8_quant
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
@@ -1137,7 +1137,10 @@ class MqaAttentionBase(nn.Module):
             )
         self.fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
         self.q_norm = RMSNorm(
-            self.q_lora_rank, eps=self.eps, fused_quant=self.fused_quant
+            self.q_lora_rank,
+            eps=self.eps,
+            fused_quant=self.fused_quant,
+            return_quant_tuple=mx_can_use_group_fp8_quant(quant_config),
         )
         self.wq_b = ColumnParallelLinear(
             self.q_lora_rank,

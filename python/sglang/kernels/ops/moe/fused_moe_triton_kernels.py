@@ -970,7 +970,13 @@ def invoke_fused_moe_kernel(
                 pad_k = (-A.shape[-1]) % block_k
                 if pad_k:
                     A = F.pad(A, (0, pad_k))
-                if _is_cuda:
+                if _is_maca:
+                    A, A_scale = sglang_per_token_group_quant_fp8(
+                        A,
+                        block_k,
+                        column_major_scales=envs.MX_TRANS_FP8_SCALE_LAYOUT.get(),
+                    )
+                elif _is_cuda:
                     A, A_scale = sglang_per_token_group_quant_fp8(A, block_k)
                 else:
                     A, A_scale = per_token_group_quant_fp8(A, block_k)

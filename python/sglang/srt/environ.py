@@ -920,6 +920,8 @@ class Envs:
     MX_OPT_TOPK_TRANSFORM = EnvBool(True)
     MX_OPT_MHC_PRE = EnvBool(True)
     MX_OPT_MHC_POST = EnvBool(True)
+    MX_ENABLE_FUSE_ACT_FP8_QUANT = EnvBool(False)
+    MX_TRANS_FP8_SCALE_LAYOUT = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

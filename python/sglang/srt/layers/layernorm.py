@@ -524,6 +524,41 @@ def _is_static_per_tensor_fp8_linear(quant_method, linear) -> bool:
     return False
 
 
+def mx_can_use_group_fp8_quant(quant_config) -> bool:
+    """The producer must match a group-128 block-FP8 consumer."""
+    from sglang.srt.layers import deep_gemm_wrapper
+
+    return (
+        quant_config is not None
+        and getattr(quant_config, "weight_block_size", None) == [128, 128]
+        and quant_config.get_name() == "fp8"
+        and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+    )
+
+
+def _mx_rms_norm_group_fp8(input, weight, eps, residual=None):
+    """Call the registered op directly; column scales require trans_scale support."""
+    hidden = input.shape[-1]
+    x = input.contiguous().reshape(-1, hidden)
+    r = residual.reshape(-1, hidden) if residual is not None else None
+    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    bf16 = torch.empty_like(x)
+    groups = hidden // 128
+    column = envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
+    op = torch.ops.sgl_kernel.rms_norm_dynamic_per_group_quant.default
+    scale = torch.empty(
+        (groups, x.shape[0]) if column else (x.shape[0], groups),
+        device=input.device, dtype=torch.float32,
+    )
+    if column:
+        scale = scale.transpose(-1, -2)
+    op(
+        q, bf16, x, weight, scale, 128, eps, None, r,
+        *([True] if column else []),
+    )
+    return q, bf16, scale
+
+
 class RMSNorm(BaseFusedOp):
     # Explicit opt-in: implementations must honor use_attn_tp_group=False.
     supports_non_attn_tp_allreduce = True
@@ -546,6 +581,7 @@ class RMSNorm(BaseFusedOp):
         fused_quant: bool = False,
         packed_quant: bool = False,
         packed_size: int = 3840,
+        return_quant_tuple: bool = False,
     ) -> None:
         super().__init__()
         self.has_weight = has_weight
@@ -600,6 +636,7 @@ class RMSNorm(BaseFusedOp):
         self.fused_quant = fused_quant
         self.packed_quant = packed_quant
         self.packed_size = packed_size
+        self.return_quant_tuple = return_quant_tuple
 
     def _torch_compile_forward(self, num_tokens: int):
         if self.fused_quant:
@@ -655,6 +692,31 @@ class RMSNorm(BaseFusedOp):
                     residual = residual + post_residual_addition
                 return x, residual
             return x
+
+        if (
+            self.return_quant_tuple
+            and envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get()
+        ):
+            assert x.shape[-1] % 128 == 0, (
+                "Fused group-FP8 RMSNorm requires hidden size divisible by 128"
+            )
+            if residual is not None:
+                if post_residual_addition is not None:
+                    residual = residual + post_residual_addition
+                if not residual.is_contiguous():
+                    residual = residual.contiguous()
+            original_shape = x.shape
+            fp8_out, bf16_out, scales = _mx_rms_norm_group_fp8(
+                x, self.weight.data, self.variance_epsilon, residual
+            )
+            quant_tuple = (
+                fp8_out.reshape(original_shape),
+                scales,
+                bf16_out.reshape(original_shape),
+            )
+            if residual is not None:
+                return quant_tuple, residual
+            return quant_tuple
 
         if self.fused_quant:
             if is_batch_invariant_mode_enabled() or quant_linear is not None:

@@ -911,7 +911,6 @@ def sglang_per_token_group_quant_fp8(
         and x.dim() == 2
         and group_size == 128
         and x_q.dtype == fp8_dtype
-        and not column_major_scales
         and not scale_tma_aligned
         and not scale_ue8m0
         and not fuse_silu_and_mul
@@ -921,7 +920,12 @@ def sglang_per_token_group_quant_fp8(
     if x.shape[0] > 0:
         if can_use_mcoplib:
             if _mcoplib_per_token_cast_to_fp8 is not None:
-                _mcoplib_per_token_cast_to_fp8(x_q, x_s, x)
+                _mcoplib_per_token_cast_to_fp8(
+                    x_q,
+                    x_s,
+                    x,
+                    *([True] if column_major_scales else []),
+                )
             else:
                 _mcoplib_per_token_group_quant_fp8(
                     x,

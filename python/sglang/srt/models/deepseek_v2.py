@@ -449,9 +449,34 @@ class DeepseekV2MLP(nn.Module):
         if self.use_fused_clamp_act_mul and not self._fused_clamp_fp8_checked:
             _hip_act.resolve_fused_clamp_route(self, gate_up.shape[-1] // 2)
 
+        if _is_maca and envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get():
+            M, N = gate_up.shape
+            quant_group_size = 128
+            x_quant = torch.empty(
+                (M, N // 2),
+                device=gate_up.device,
+                dtype=torch.float8_e4m3fn,
+            )
+            column_major_scales = envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
+            groups = (N // 2) // quant_group_size
+            x_scale = torch.empty(
+                (groups, M) if column_major_scales else (M, groups),
+                device=gate_up.device,
+                dtype=torch.float32,
+            )
+            if column_major_scales:
+                x_scale = x_scale.transpose(-1, -2)
+            torch.ops.sgl_kernel.fused_silu_mul_per_group_quant(
+                x_quant,
+                x_scale,
+                gate_up,
+                self.swiglu_limit,
+                *([True] if column_major_scales else []),
+            )
+            x = (x_quant, x_scale)
         # an MXFP8 down_proj takes fp8 + ue8m0 straight from the Triton epilogue instead of
         # aiter's bf16 output plus a separate quant launch.
-        if (
+        elif (
             self.use_fused_clamp_act_mul
             and self.swiglu_limit is not None
             and self._hip_act_fp8_grid

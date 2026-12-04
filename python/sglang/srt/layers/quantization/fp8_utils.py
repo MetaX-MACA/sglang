@@ -1888,7 +1888,13 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
     input_2d = input.view(-1, input.shape[-1])
     output_shape = [*input.shape[:-1], weight.shape[0]]
 
-    if get_platform().is_sm90 and act_scale_ue8m0:
+    if _is_maca and envs.MX_TRANS_FP8_SCALE_LAYOUT.get():
+        q_input, x_scale = sglang_per_token_group_quant_fp8(
+            input_2d,
+            block_size[1],
+            column_major_scales=True,
+        )
+    elif get_platform().is_sm90 and act_scale_ue8m0:
         # Keep the checkpoint's power-of-two activation quantization. SM90
         # consumes fp32 scales; DeepGEMM aligns their storage for TMA.
         q_input, x_scale = sglang_per_token_group_quant_fp8(
@@ -2769,6 +2775,27 @@ def transform_scale_ue8m0(sf, mn, use_torch_impl: bool = False, *, block_mn: int
             new_stride[-1] = aligned_mn
             sf = sf.as_strided(sf.shape, tuple(new_stride))
     return sf
+
+
+def to_column_major_scale_layout(scale: torch.Tensor) -> torch.Tensor:
+    """Return a scale tensor with the same shape but column-major physical order.
+
+    For a 2D scale with logical shape (N, K), the returned tensor keeps logical
+    shape (N, K) while allocating physical storage as (K, N).  This lets a later
+    `scale.T.contiguous()` become a no-op because `scale.T` is already
+    contiguous.  Batch dimensions before (N, K) are preserved.
+    """
+    if scale.ndim < 2:
+        return scale
+    if scale.transpose(-1, -2).is_contiguous():
+        return scale
+
+    *batch_shape, n, k = scale.shape
+    column_major = torch.empty(
+        (*batch_shape, k, n), device=scale.device, dtype=scale.dtype
+    ).transpose(-1, -2)
+    column_major.copy_(scale)
+    return column_major
 
 
 # Copied from DeepGEMM tests
