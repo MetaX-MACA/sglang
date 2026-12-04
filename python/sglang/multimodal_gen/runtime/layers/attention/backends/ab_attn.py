@@ -595,11 +595,7 @@ class AbAttentionImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AbAttentionMetadata,
     ) -> torch.Tensor:
-        # bshd -> bhsd (kept in bhsd throughout, like the SVOO backend).
-        query = query.transpose(1, 2).contiguous()
-        key = key.transpose(1, 2).contiguous()
-        value = value.transpose(1, 2).contiguous()
-        batch_size, num_heads, seq_len, dim = query.size()
+        batch_size, seq_len, num_heads, dim = query.size()
         if dim != 128:
             raise ValueError(f"AB-Attention requires head_dim=128 (got {dim})")
 
@@ -625,18 +621,11 @@ class AbAttentionImpl(AttentionImpl):
                 seq_len, real_len, attn_metadata.num_frame,
                 attn_metadata.frame_h, attn_metadata.frame_w,
             )
-            return flash_attn_func(
-                query.transpose(1, 2),
-                key.transpose(1, 2),
-                value.transpose(1, 2),
-                dropout_p=0.0,
-                causal=False,
-            )
+            return flash_attn_func(query, key, value, dropout_p=0.0, causal=False)
         if ulysses_pad > 0:
-            query = query[:, :, :real_len, :].contiguous()
-            key = key[:, :, :real_len, :].contiguous()
-            value = value[:, :, :real_len, :].contiguous()
-            seq_len = real_len
+            query = query[:, :real_len]
+            key = key[:, :real_len]
+            value = value[:, :real_len]
 
         # Dense attention only inside the dense-step window (steps
         # 1..dense_steps): every layer when dense_layers < 0, else only
@@ -665,28 +654,26 @@ class AbAttentionImpl(AttentionImpl):
                 attn_metadata.frame_w, attn_metadata.sample_pages,
                 attn_metadata.use_cube_order,
             )
-            res = self._sparse_forward(query, key, value, attn_metadata, step)
-        else:
-            # Dense full attention on MACA: flash_attn_func (bshd), matching
-            # the SVOO backend's dense path semantics.
-            res = flash_attn_func(
-                query.transpose(1, 2),
-                key.transpose(1, 2),
-                value.transpose(1, 2),
-                dropout_p=0.0,
-                causal=False,
+            # Only the AB wheel needs contiguous BHSD tensors. FlashAttention
+            # accepts the model's BSHD layout directly on dense steps.
+            res = self._sparse_forward(
+                query.transpose(1, 2).contiguous(),
+                key.transpose(1, 2).contiguous(),
+                value.transpose(1, 2).contiguous(),
+                attn_metadata,
+                step,
             ).transpose(1, 2)
+        else:
+            res = flash_attn_func(query, key, value, dropout_p=0.0, causal=False)
 
         if ulysses_pad > 0:
             # Re-append the stripped tail-pad rows as zeros so the output
             # keeps the padded shape the ulysses output all-to-all expects.
-            padded = res.new_zeros(
-                batch_size, num_heads, seq_len + ulysses_pad, dim
-            )
-            padded[:, :, :seq_len] = res
+            padded = res.new_zeros(batch_size, seq_len, num_heads, dim)
+            padded[:, :real_len] = res
             res = padded
 
-        return res.transpose(1, 2).contiguous()
+        return res.contiguous()
 
     def _is_varlen_sparse_step(
         self, meta: AbPackedVarlenMetadata, step: int
