@@ -944,7 +944,10 @@ class MqaAttentionBase(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("wkv", prefix),
             )
-        self.fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+        self.fused_quant = (
+            envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+            or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+        )
         self.q_norm = RMSNorm(
             self.q_lora_rank, 
             eps=self.eps,
@@ -2812,7 +2815,9 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
 
         self.fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
-        fuse_attention_input_quant = self.fused_quant
+        fuse_attention_input_quant = (
+            self.fused_quant or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+        )
         if fuse_attention_input_quant and is_maca() and config.hc_pre_from_prev_sublayer:
             fuse_attention_input_quant = (
                 (not is_nextn or self.self_attn.accepts_maca_int8_draft_input)

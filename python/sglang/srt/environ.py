@@ -765,6 +765,7 @@ class Envs:
     # The final chunk recomputes the complete SWA tail.
     MX_ENABLE_DSV41_SKIP_INTERMEDIATE_CHUNK_TAIL = EnvBool(False)
     MX_ENABLE_PREFILL_COMPRESSED_KV_REUSE = EnvBool(False)
+    MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
