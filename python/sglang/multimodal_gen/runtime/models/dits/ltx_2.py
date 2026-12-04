@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any, Optional, Tuple, Union
 
 import torch
@@ -55,6 +56,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 from sglang.multimodal_gen.runtime.layers.visual_embedding import timestep_embedding
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
+    is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT, CachableDiT
 from sglang.multimodal_gen.runtime.platforms import (
@@ -63,6 +65,7 @@ from sglang.multimodal_gen.runtime.platforms import (
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
+_IS_MACA = current_platform.is_maca()
 _is_npu = current_platform.is_npu()
 
 logger = init_logger(__name__)
@@ -201,6 +204,49 @@ def _ltx2_modulate(
     return x * (1 + scale) + shift
 
 
+def _ltx2_frame_gate_add(
+    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
+) -> torch.Tensor:
+    """Broadcast one gate per frame with the existing multiply/add rounding."""
+    if gate.shape[1] in (1, residual.shape[1]):
+        return residual_gate_add(residual, update, gate)
+    frames = gate.shape[1]
+    residual_by_frame = residual.reshape(frames, -1, residual.shape[-1])
+    updates = update.reshape_as(residual_by_frame) * gate.reshape(frames, 1, -1)
+    return (residual_by_frame + updates).reshape_as(residual)
+
+
+def _ltx2_compact_frame_embeddings(
+    embedding: torch.Tensor, frames: int
+) -> torch.Tensor:
+    """Use one BF16 modulation vector per frame when every spatial row is identical."""
+    if (
+        not embedding.is_cuda
+        or not embedding.is_contiguous()
+        or embedding.shape[0] != 1
+        or embedding.dtype != torch.bfloat16
+        or frames <= 1
+        or embedding.shape[1] % frames
+        or embedding.shape[1] // frames < 16
+        or embedding.numel() > 2**31 - 1
+    ):
+        return embedding
+    # Compare the actual GEMM outputs, including NaN payloads and signed zeros.
+    # On MACA torch.equal materializes a boolean mask; leave very large
+    # tensors and shapes that cannot allocate that scratch on the normal path.
+    full = embedding.unflatten(1, (frames, -1)).view(torch.int16)
+    first = full[:, :, :1]
+    try:
+        if not torch.equal(full, first.expand_as(full)):
+            return embedding
+        compact = embedding[:, :: full.shape[2]].contiguous()
+    except (RuntimeError, NotImplementedError) as exc:
+        logger.warning_once(f"Keeping full LTX-2 frame embeddings: {exc}")
+        return embedding
+    logger.info_once("LTX-2 Ada uses frame-constant conditioning rows")
+    return compact
+
+
 def _ltx2_rms_norm_modulate(
     block: nn.Module,
     rms_norm: nn.Module,
@@ -222,6 +268,12 @@ def _ltx2_rms_norm_modulate(
     ):
         return fused_ltx2_rms_norm_modulate(x, scale, shift, eps)
     normed = rms_norm(x, eps)
+    if 1 < scale.shape[1] < x.shape[1]:
+        frames = scale.shape[1]
+        by_frame = normed.reshape(frames, -1, normed.shape[-1])
+        return _ltx2_modulate(
+            by_frame, scale.reshape(frames, 1, -1), shift.reshape(frames, 1, -1)
+        ).reshape_as(x)
     if torch.compiler.is_compiling():
         # Let Inductor fuse this chain into its surrounding graph. Routing a
         # compiled call through the opaque custom op would be a regression.
@@ -270,6 +322,15 @@ def _ltx2_try_fused_ada_values9(
     except Exception as exc:
         _ltx2_disable_fused_ada_values(exc)
         return None
+
+
+@dataclass
+class LTX2STGPrefix:
+    """Dense STG prefix and video conditioning shared within one guidance evaluation."""
+
+    block_index: int
+    states: tuple[torch.Tensor, torch.Tensor] | None = None
+    video_time: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 def _ltx2_is_perturbed(
@@ -1405,7 +1466,9 @@ class LTX2TransformerBlock(nn.Module):
             gather_context_kv_for_sp=audio_replicated_for_sp,
             context_replicated_prefix_len=video_memory_prefix_len,
         )
-        hidden_states = residual_gate_add(hidden_states, attn_hidden_states, vgate_msa)
+        hidden_states = _ltx2_frame_gate_add(
+            hidden_states, attn_hidden_states, vgate_msa
+        )
 
         if audio_ada_values is None:
             ashift_msa, ascale_msa, agate_msa = self.get_ada_values(
@@ -1459,7 +1522,7 @@ class LTX2TransformerBlock(nn.Module):
                 context=mod_encoder_hidden_states,
                 mask=encoder_attention_mask,
             )
-            hidden_states = residual_gate_add(
+            hidden_states = _ltx2_frame_gate_add(
                 hidden_states, attn_hidden_states, vgate_q
             )
 
@@ -1513,93 +1576,94 @@ class LTX2TransformerBlock(nn.Module):
             )
             audio_hidden_states = audio_hidden_states + attn_audio_hidden_states
         # 3. Audio-to-Video and Video-to-Audio Cross-Attention
-        norm_hidden_states = self.rms_norm(hidden_states, self.norm_eps)
-        norm_audio_hidden_states = self.rms_norm(audio_hidden_states, self.norm_eps)
+        if not (skip_a2v_cross_attn and skip_v2a_cross_attn):
+            norm_hidden_states = self.rms_norm(hidden_states, self.norm_eps)
+            norm_audio_hidden_states = self.rms_norm(audio_hidden_states, self.norm_eps)
 
-        # Compute combined ada params
-        (
-            video_a2v_ca_scale,
-            video_a2v_ca_shift,
-            video_v2a_ca_scale,
-            video_v2a_ca_shift,
-        ) = self.get_ada_values(
-            self.video_a2v_cross_attn_scale_shift_table[:4],
-            batch_size,
-            temb_ca_scale_shift,
-            slice(None),
-        )
-        (a2v_gate,) = self.get_ada_values(
-            self.video_a2v_cross_attn_scale_shift_table[4:],
-            batch_size,
-            temb_ca_gate,
-            slice(None),
-        )
-        (
-            audio_a2v_ca_scale,
-            audio_a2v_ca_shift,
-            audio_v2a_ca_scale,
-            audio_v2a_ca_shift,
-        ) = self.get_ada_values(
-            self.audio_a2v_cross_attn_scale_shift_table[:4],
-            batch_size,
-            temb_ca_audio_scale_shift,
-            slice(None),
-        )
-        (v2a_gate,) = self.get_ada_values(
-            self.audio_a2v_cross_attn_scale_shift_table[4:],
-            batch_size,
-            temb_ca_audio_gate,
-            slice(None),
-        )
-
-        # A2V
-        mod_norm_hidden_states = _ltx2_modulate(
-            norm_hidden_states, video_a2v_ca_scale, video_a2v_ca_shift
-        )
-        mod_norm_audio_hidden_states = _ltx2_modulate(
-            norm_audio_hidden_states, audio_a2v_ca_scale, audio_a2v_ca_shift
-        )
-
-        if not skip_a2v_cross_attn:
-            a2v_attn_hidden_states = self.audio_to_video_attn(
-                mod_norm_hidden_states,
-                context=mod_norm_audio_hidden_states,
-                pe=ca_video_rotary_emb,
-                k_pe=ca_audio_rotary_emb,
-                mask=a2v_cross_attention_mask,
-                skip_sequence_parallel_override=audio_replicated_for_sp,
+            # Compute combined ada params
+            (
+                video_a2v_ca_scale,
+                video_a2v_ca_shift,
+                video_v2a_ca_scale,
+                video_v2a_ca_shift,
+            ) = self.get_ada_values(
+                self.video_a2v_cross_attn_scale_shift_table[:4],
+                batch_size,
+                temb_ca_scale_shift,
+                slice(None),
             )
-            if a2v_cross_attn_perturbation_mask is not None:
-                # the 0/1 mask commutes with the gate, so scale the [B, T, D] gate
-                # instead of the attention output
-                a2v_gate = a2v_gate * a2v_cross_attn_perturbation_mask
-            hidden_states = residual_gate_add(
-                hidden_states, a2v_attn_hidden_states, a2v_gate
+            (a2v_gate,) = self.get_ada_values(
+                self.video_a2v_cross_attn_scale_shift_table[4:],
+                batch_size,
+                temb_ca_gate,
+                slice(None),
+            )
+            (
+                audio_a2v_ca_scale,
+                audio_a2v_ca_shift,
+                audio_v2a_ca_scale,
+                audio_v2a_ca_shift,
+            ) = self.get_ada_values(
+                self.audio_a2v_cross_attn_scale_shift_table[:4],
+                batch_size,
+                temb_ca_audio_scale_shift,
+                slice(None),
+            )
+            (v2a_gate,) = self.get_ada_values(
+                self.audio_a2v_cross_attn_scale_shift_table[4:],
+                batch_size,
+                temb_ca_audio_gate,
+                slice(None),
             )
 
-        # V2A
-        mod_norm_hidden_states = _ltx2_modulate(
-            norm_hidden_states, video_v2a_ca_scale, video_v2a_ca_shift
-        )
-        mod_norm_audio_hidden_states = _ltx2_modulate(
-            norm_audio_hidden_states, audio_v2a_ca_scale, audio_v2a_ca_shift
-        )
+            # A2V
+            mod_norm_hidden_states = _ltx2_modulate(
+                norm_hidden_states, video_a2v_ca_scale, video_a2v_ca_shift
+            )
+            mod_norm_audio_hidden_states = _ltx2_modulate(
+                norm_audio_hidden_states, audio_a2v_ca_scale, audio_a2v_ca_shift
+            )
 
-        if not skip_v2a_cross_attn:
-            v2a_attn_hidden_states = self.video_to_audio_attn(
-                mod_norm_audio_hidden_states,
-                context=mod_norm_hidden_states,
-                pe=ca_audio_rotary_emb,
-                k_pe=ca_video_rotary_emb,
-                mask=v2a_cross_attention_mask,
-                gather_context_kv_for_sp=audio_replicated_for_sp,
-                context_replicated_prefix_len=video_memory_prefix_len,
+            if not skip_a2v_cross_attn:
+                a2v_attn_hidden_states = self.audio_to_video_attn(
+                    mod_norm_hidden_states,
+                    context=mod_norm_audio_hidden_states,
+                    pe=ca_video_rotary_emb,
+                    k_pe=ca_audio_rotary_emb,
+                    mask=a2v_cross_attention_mask,
+                    skip_sequence_parallel_override=audio_replicated_for_sp,
+                )
+                if a2v_cross_attn_perturbation_mask is not None:
+                    # the 0/1 mask commutes with the gate, so scale the [B, T, D] gate
+                    # instead of the attention output
+                    a2v_gate = a2v_gate * a2v_cross_attn_perturbation_mask
+                hidden_states = residual_gate_add(
+                    hidden_states, a2v_attn_hidden_states, a2v_gate
+                )
+
+            # V2A
+            mod_norm_hidden_states = _ltx2_modulate(
+                norm_hidden_states, video_v2a_ca_scale, video_v2a_ca_shift
             )
-            if v2a_cross_attn_perturbation_mask is not None:
-                v2a_gate = v2a_gate * v2a_cross_attn_perturbation_mask
-            audio_hidden_states = residual_gate_add(
-                audio_hidden_states, v2a_attn_hidden_states, v2a_gate
+            mod_norm_audio_hidden_states = _ltx2_modulate(
+                norm_audio_hidden_states, audio_v2a_ca_scale, audio_v2a_ca_shift
             )
+
+            if not skip_v2a_cross_attn:
+                v2a_attn_hidden_states = self.video_to_audio_attn(
+                    mod_norm_audio_hidden_states,
+                    context=mod_norm_hidden_states,
+                    pe=ca_audio_rotary_emb,
+                    k_pe=ca_video_rotary_emb,
+                    mask=v2a_cross_attention_mask,
+                    gather_context_kv_for_sp=audio_replicated_for_sp,
+                    context_replicated_prefix_len=video_memory_prefix_len,
+                )
+                if v2a_cross_attn_perturbation_mask is not None:
+                    v2a_gate = v2a_gate * v2a_cross_attn_perturbation_mask
+                audio_hidden_states = residual_gate_add(
+                    audio_hidden_states, v2a_attn_hidden_states, v2a_gate
+                )
         # 4. Feedforward
         if video_ada_values is None:
             vshift_mlp, vscale_mlp, vgate_mlp = self.get_ada_values(
@@ -1611,7 +1675,7 @@ class LTX2TransformerBlock(nn.Module):
             self, self.rms_norm, hidden_states, vscale_mlp, vshift_mlp, self.norm_eps
         )
         ff_output = self.ff(norm_hidden_states)
-        hidden_states = residual_gate_add(hidden_states, ff_output, vgate_mlp)
+        hidden_states = _ltx2_frame_gate_add(hidden_states, ff_output, vgate_mlp)
 
         if audio_ada_values is None:
             ashift_mlp, ascale_mlp, agate_mlp = self.get_ada_values(
@@ -1647,9 +1711,9 @@ class LTX2VideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
     # explicit --attention-backend ab_attn. Audio self-attention (head_dim
     # 64) and every cross-attention module resolve dense backends (head-
     # size check / is_sparse cross fallback).
-    _supported_attention_backends = (
-        BaseDiT._supported_attention_backends | {AttentionBackendEnum.AB_ATTN}
-    )
+    _supported_attention_backends = BaseDiT._supported_attention_backends | {
+        AttentionBackendEnum.AB_ATTN
+    }
 
     @staticmethod
     def _collapse_prompt_timestep(timestep: torch.Tensor) -> torch.Tensor:
@@ -2113,6 +2177,8 @@ class LTX2VideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         late_layer_ratio: float = 1.0,
         late_audio_self_attention_mask: Optional[torch.Tensor] = None,
         cached_prompt_kv: tuple[int, ...] | None = None,
+        stg_prefix: LTX2STGPrefix | None = None,
+        guidance_step: LTX2STGPrefix | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         batch_size = hidden_states.size(0)
@@ -2188,21 +2254,42 @@ class LTX2VideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
 
         # 2. Patchify input projections
-        hidden_states, _ = self.patchify_proj(hidden_states)
-        audio_hidden_states, _ = self.audio_patchify_proj(audio_hidden_states)
-        # 3. Prepare timestep embeddings
-        # 3.1. Prepare global modality (video and audio) timestep embedding and modulation parameters
-        timestep_for_adaln = self._scale_timestep_for_adaln(timestep)
-        audio_timestep_for_adaln = self._scale_timestep_for_adaln(audio_timestep)
-        temb, embedded_timestep = self.adaln_single(
-            timestep_for_adaln.flatten(),
-            hidden_dtype=hidden_states.dtype,
-        )
-        temb = temb.view(batch_size, -1, temb.size(-1))
-        embedded_timestep = embedded_timestep.view(
-            batch_size, -1, embedded_timestep.size(-1)
-        )
+        if stg_prefix is not None and stg_prefix.states is not None:
+            hidden_states, audio_hidden_states = stg_prefix.states
+        else:
+            hidden_states, _ = self.patchify_proj(hidden_states)
+            audio_hidden_states, _ = self.audio_patchify_proj(audio_hidden_states)
 
+        # Split guidance passes have identical video timesteps within one
+        # evaluation. Compute the original full-size projection once.
+        if guidance_step is not None and guidance_step.video_time is not None:
+            temb, embedded_timestep = guidance_step.video_time
+        else:
+            timestep_for_adaln = self._scale_timestep_for_adaln(timestep)
+            temb, embedded_timestep = self.adaln_single(
+                timestep_for_adaln.flatten(),
+                hidden_dtype=hidden_states.dtype,
+            )
+            temb = temb.view(batch_size, -1, temb.size(-1))
+            if (
+                kwargs.get("compact_frame_embeddings", False)
+                and _IS_MACA
+                and not self.training
+                and not torch.compiler.is_compiling()
+                and not is_layerwise_offloaded_module(self)
+                and not any(
+                    LTX2_RMS_NORM_MODULATE.is_enabled(block)
+                    for block in self.transformer_blocks
+                )
+            ):
+                temb = _ltx2_compact_frame_embeddings(temb, num_frames)
+            embedded_timestep = embedded_timestep.view(
+                batch_size, -1, embedded_timestep.size(-1)
+            )
+            if guidance_step is not None:
+                guidance_step.video_time = (temb, embedded_timestep)
+
+        audio_timestep_for_adaln = self._scale_timestep_for_adaln(audio_timestep)
         temb_audio, audio_embedded_timestep = self.audio_adaln_single(
             audio_timestep_for_adaln.flatten(),
             hidden_dtype=audio_hidden_states.dtype,
@@ -2365,8 +2452,21 @@ class LTX2VideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 )
             )
         late_layer_start = int(len(self.transformer_blocks) * float(late_layer_ratio))
-        for block_pos, block in enumerate(self.transformer_blocks):
+        blocks = self.transformer_blocks
+        first_block = 0
+        if stg_prefix is not None and stg_prefix.states is not None:
+            logger.info_once(
+                "LTX-2 STG shares the first %d dense blocks with the conditional pass",
+                stg_prefix.block_index,
+            )
+            first_block = stg_prefix.block_index
+            blocks = islice(blocks, first_block, None)
+            stg_prefix = None
+        for block_pos, block in enumerate(blocks, start=first_block):
             block_idx = getattr(block, "idx", -1)
+            if stg_prefix is not None and block_idx == stg_prefix.block_index:
+                # Snapshot before the branches diverge, including both modalities.
+                stg_prefix.states = (hidden_states.clone(), audio_hidden_states.clone())
             video_self_attn_perturbation_mask = None
             audio_self_attn_perturbation_mask = None
             a2v_cross_attn_perturbation_mask = None
