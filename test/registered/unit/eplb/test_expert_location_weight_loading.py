@@ -8,11 +8,13 @@ import contextlib
 import random
 import types
 import unittest
+from unittest import mock
 
 import torch
 
 from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
+    ModelConfigForExpertLocation,
     _compute_logical_to_all_physical_map,
     get_global_expert_location_metadata,
     set_global_expert_location_metadata,
@@ -166,6 +168,60 @@ def _scale_up_layout(num_logical, per_rank):
 
 
 class TestExpertLocationWeightLoading(CustomTestCase):
+    def test_trivial_layout_uses_one_slot_per_expert(self):
+        layout = ModelConfigForExpertLocation(
+            num_layers=2, num_logical_experts=4, num_groups=1
+        )
+        with (
+            mock.patch.object(
+                ModelConfigForExpertLocation, "from_model_config", return_value=layout
+            ),
+            get_context().override_server_args(
+                device="cpu",
+                ep_size=2,
+                moe_a2a_backend="deepep",
+                ep_dispatch_algorithm=None,
+            ),
+        ):
+            metadata = ExpertLocationMetadata.init_trivial(None, moe_ep_rank=1)
+            expected = torch.arange(4).repeat(2, 1).unsqueeze(-1)
+            torch.testing.assert_close(metadata.logical_to_all_physical_map, expected)
+            torch.testing.assert_close(metadata.logical_to_all_physical_map_cpu, expected)
+            self.assertEqual(
+                _load_with_fused_moe(
+                    metadata,
+                    layer_id=0,
+                    rank=1,
+                    num_local_routed=2,
+                    num_global_routed=4,
+                    num_shared=1,
+                ),
+                {0: 2, 1: 3, 2: 4},
+            )
+
+    def test_custom_layout_still_builds_dispatch_map(self):
+        layout = ModelConfigForExpertLocation(
+            num_layers=1, num_logical_experts=4, num_groups=1
+        )
+        with (
+            mock.patch.object(
+                ModelConfigForExpertLocation, "from_model_config", return_value=layout
+            ),
+            get_context().override_server_args(
+                device="cpu",
+                ep_size=2,
+                moe_a2a_backend="deepep",
+                ep_dispatch_algorithm="static",
+            ),
+        ):
+            metadata = ExpertLocationMetadata.init_by_mapping(
+                None, [[2, 0, 3, 1]], moe_ep_rank=1
+            )
+            self.assertEqual(metadata.logical_to_all_physical_map.shape, (1, 4, 4))
+            self.assertEqual(
+                metadata.logical_to_rank_dispatch_physical_map.tolist(), [[1, 3, 0, 2]]
+            )
+
     def test_lookup_returns_exactly_the_slots_of_each_expert(self):
         rng = random.Random(0)
         cases = [

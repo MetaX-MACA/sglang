@@ -105,7 +105,7 @@ class ExpertLocationMetadata:
 
     def __post_init__(self):
         num_layers_0, num_physical_experts_0 = self.physical_to_logical_map.shape
-        num_layers_1, num_logical_experts_0, num_physical_experts_1 = (
+        num_layers_1, num_logical_experts_0, num_dispatch_slots = (
             self.logical_to_all_physical_map.shape
         )
         num_layers_2, num_logical_experts_1 = (
@@ -113,7 +113,9 @@ class ExpertLocationMetadata:
         )
         assert num_layers_0 == num_layers_1 == num_layers_2
         assert num_logical_experts_0 == num_logical_experts_1
-        assert num_physical_experts_0 == num_physical_experts_1
+        assert num_dispatch_slots == num_physical_experts_0 or (
+            num_dispatch_slots == 1 and num_logical_experts_0 == num_physical_experts_0
+        )
 
     # -------------------------------- construction ------------------------------------
 
@@ -135,6 +137,26 @@ class ExpertLocationMetadata:
             torch.arange(0, base_num_physical_experts).repeat(num_layers, 1)
             % num_logical_experts
         )
+
+        moe = get_exec().moe
+        if (
+            num_physical_experts == num_logical_experts
+            and not moe.enable_eplb
+            and moe.elastic_ep_backend is None
+            and moe.ep_dispatch_algorithm is None
+        ):
+            # A fixed identity layout has one destination per expert.
+            # Keep the metadata for weight loading without allocating a dense map.
+            physical_to_logical_map = physical_to_logical_map.to(get_device().device)
+            dispatch_map = physical_to_logical_map.unsqueeze(-1).clone()
+            return ExpertLocationMetadata._init_raw(
+                ep_size=common["ep_size"],
+                physical_to_logical_map=physical_to_logical_map,
+                logical_to_all_physical_map=dispatch_map,
+                moe_ep_rank=moe_ep_rank,
+                pad_logical_map=False,
+            )
+
         physical_to_logical_map = append_trivial_expert_slots(
             physical_to_logical_map,
             num_physical_experts - base_num_physical_experts,
@@ -283,15 +305,19 @@ class ExpertLocationMetadata:
         physical_to_logical_map: torch.Tensor,
         logical_to_all_physical_map: torch.Tensor,
         moe_ep_rank: Optional[int] = None,
+        *,
+        pad_logical_map: bool = True,
     ):
 
         _, num_physical_experts = physical_to_logical_map.shape
 
-        logical_to_all_physical_map_padded = F.pad(
-            logical_to_all_physical_map,
-            (0, num_physical_experts - logical_to_all_physical_map.shape[-1]),
-            value=-1,
-        )
+        dispatch_map = logical_to_all_physical_map
+        if pad_logical_map:
+            dispatch_map = F.pad(
+                logical_to_all_physical_map,
+                (0, num_physical_experts - logical_to_all_physical_map.shape[-1]),
+                value=-1,
+            )
 
         logical_to_all_physical_map_num_valid = torch.count_nonzero(
             logical_to_all_physical_map != -1, dim=-1
@@ -300,8 +326,8 @@ class ExpertLocationMetadata:
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
             physical_to_logical_map_cpu=physical_to_logical_map.cpu(),
-            logical_to_all_physical_map=logical_to_all_physical_map_padded,
-            logical_to_all_physical_map_cpu=logical_to_all_physical_map_padded.cpu(),
+            logical_to_all_physical_map=dispatch_map,
+            logical_to_all_physical_map_cpu=dispatch_map.cpu(),
             logical_to_all_physical_map_num_valid=logical_to_all_physical_map_num_valid,
             ep_size=ep_size,
             logical_to_rank_dispatch_physical_map=(
