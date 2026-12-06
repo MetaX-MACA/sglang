@@ -18,12 +18,11 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.utils import is_cuda, is_gfx1250_supported, is_hip
+from sglang.srt.utils import is_cuda, is_hip
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
-_is_gfx1250_supported = is_gfx1250_supported()
 
 GRAPH_WEIGHTS_PROJ_LORA_ERROR = (
     "DSA indexer weights_proj LoRA is incompatible with "
@@ -60,19 +59,16 @@ def pcg_dsa_indexer_prefill_split(
     #
     # A quantized activation tuple (x, x_s[, x_bf16]) cannot cross the custom-op
     # schema, so the call site passes its parts separately.
-    assert _is_cuda or _is_hip, (
-        "Internal error: DSA graph dispatch is only supported on CUDA and ROCm"
-    )
-    if _is_hip and not _is_gfx1250_supported:
-        from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
-    else:
-        from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+    assert (
+        _is_cuda or _is_hip
+    ), "Internal error: DSA graph dispatch is only supported on CUDA and ROCm"
     if x_s is not None:
         x = (x, x_s) if x_bf16 is None else (x, x_s, x_bf16)
 
     forward_context = get_tc_piecewise_forward_context()
     forward_batch = forward_context.forward_batch
     indexer = forward_context.dsa_indexers[layer_id]
+    act_quant = indexer._get_index_cache_quantizer()
     metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
 
     extend_num_tokens = forward_batch.extend_num_tokens
@@ -123,7 +119,7 @@ def pcg_dsa_indexer_prefill_split(
     # Fused path stores K and computes q_fp8 + head gate in the
     # fused kernels, sliced to the unpadded count. Single stream: the split op is
     # captured, so the dual-stream overlap is disabled.
-    if indexer.use_dsa_indexer_fusion and not in_cp:
+    if indexer.use_dsa_indexer_fusion and indexer.fp8_cache and not in_cp:
         q_fp8, weights = indexer._fused_q_prepare_and_store(
             x,
             q_lora,
@@ -160,6 +156,7 @@ def pcg_dsa_indexer_prefill_split(
         q_fp8, weights = dsa_indexer_hip.fp4_prefill_q(indexer, query, x)
     elif (
         _is_cuda
+        and indexer.fp8_cache
         and indexer.bf16_head_gate
         and indexer.skip_rope
         and indexer.head_dim == indexer.block_size == 128
