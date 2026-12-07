@@ -237,6 +237,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         enable_tp: bool = True,
         use_attn_tp_group: bool = False,
         use_presharded_weights: bool = False,
+        tp_group=None,
     ):
         super().__init__()
         self.quant_config = quant_config
@@ -244,13 +245,20 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         self.enable_tp = enable_tp
         self.use_attn_tp_group = use_attn_tp_group
-        self.tp_group = (
-            _resolve_linear_group("attn_tp" if use_attn_tp_group else "tp")
-            if enable_tp
-            else None
-        )
+        if tp_group is not None:
+            assert enable_tp and not use_attn_tp_group
+            self.tp_group = tp_group
+        else:
+            self.tp_group = (
+                _resolve_linear_group("attn_tp" if use_attn_tp_group else "tp")
+                if enable_tp
+                else None
+            )
         if self.enable_tp:
-            if use_attn_tp_group:
+            if tp_group is not None:
+                tp_rank = tp_group.rank_in_group
+                self.tp_size = tp_group.world_size
+            elif use_attn_tp_group:
                 tp_rank = get_parallel().attn_tp_rank
                 self.tp_size = get_parallel().attn_tp_size
             else:
@@ -568,6 +576,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         enable_tp: bool = True,
         use_attn_tp_group: bool = False,
         use_presharded_weights: bool = False,
+        tp_group=None,
     ):
         super().__init__(
             num_embeddings,
@@ -580,6 +589,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             enable_tp=enable_tp,
             use_attn_tp_group=use_attn_tp_group,
             use_presharded_weights=use_presharded_weights,
+            tp_group=tp_group,
         )
         self.quant_config = quant_config
 

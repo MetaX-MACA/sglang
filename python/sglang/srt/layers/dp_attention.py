@@ -665,6 +665,8 @@ def _dp_gather_via_all_reduce(
     forward_batch: ForwardBatch,
     is_partial: bool,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    group=None,
 ):
     local_start_pos, local_num_tokens = get_dp_local_info(forward_batch)
 
@@ -691,7 +693,9 @@ def _dp_gather_via_all_reduce(
             start, length = _cp_shard_rows(forward_batch, cp_shard_counts)
             global_tokens[start : start + length].copy_(local_tokens[:length])
 
-    if world_dp_gather_enabled():
+    if group is not None:
+        global_tokens.copy_(group.all_reduce(global_tokens))
+    elif world_dp_gather_enabled():
         torch.distributed.all_reduce(
             global_tokens,
             op=torch.distributed.ReduceOp.SUM,
@@ -1063,7 +1067,14 @@ def dp_gather_replicate(
     local_tokens: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    group=None,
 ):
+    if group is not None:
+        _dp_gather_via_all_reduce(
+            global_tokens, local_tokens, forward_batch, is_partial=False, group=group
+        )
+        return
     _dp_gather(
         global_tokens,
         local_tokens,

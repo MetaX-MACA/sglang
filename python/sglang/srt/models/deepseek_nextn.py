@@ -301,14 +301,18 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
             if not is_glm5_3(config)
             else add_prefix("model.language_model", prefix),
         )
+        lm_head_group = (
+            get_parallel().lm_head_tp_group if get_parallel().lm_head_tp_size > 1 else None
+        )
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
             quant_config=quant_config,
             prefix=add_prefix("model.shared_head.head", prefix),
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            tp_group=lm_head_group,
         )
-        self.logits_processor = LogitsProcessor(config)
+        self.logits_processor = LogitsProcessor(config, lm_head_group=lm_head_group)
 
     @torch.no_grad()
     def forward(

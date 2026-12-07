@@ -588,7 +588,7 @@ def _dsa_index_cache_dtype_default(view: Any) -> dict:
     """Set dsa index cache by default according to model quantization method."""
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
-    hf_config = view.get_model_config().hf_config
+    hf_config = model_config_of(view).hf_config
     if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS:
         return {}
     if not is_deepseek_dsa(hf_config):
@@ -1943,6 +1943,7 @@ def _tp_lm_head_all_to_all_default(view: Any) -> dict:
         and view.attn_dp_size > 1
         and view.tp_size == view.attn_dp_size
         and view.attn_cp_size == 1
+        and view.lm_head_tp_size == 1
         and not view.enable_dp_lm_head
     )
     return {"enable_tp_lm_head_all_to_all": enable}
@@ -1950,7 +1951,26 @@ def _tp_lm_head_all_to_all_default(view: Any) -> dict:
 
 @register_post_process
 def _dp_lm_head_validation(view: Any) -> dict:
-    """Require DP attention for DP LM head and TP LM-head all-to-all."""
+    """Validate the LM-head layout and its replica communication."""
+    width = view.lm_head_tp_size
+    if width < 1 or view.tp_size % width:
+        raise ValueError("--lm-head-tp-size must be a positive divisor of --tp-size")
+    if width > 1:
+        if view.attn_cp_size > 1:
+            raise ValueError("--lm-head-tp-size cannot be used with --attn-cp-size > 1")
+        hf_config = model_config_of(view).hf_config
+        if (
+            hf_config.architectures[0] != "GlmMoeDsaForCausalLM"
+            or getattr(hf_config, "tie_word_embeddings", False)
+        ):
+            raise ValueError("--lm-head-tp-size requires an untied GLM DSA LM head")
+        ranks_per_dp = view.tp_size // view.attn_dp_size
+        if width % ranks_per_dp and ranks_per_dp % width:
+            raise ValueError("LM-head TP subgroups must align with attention DP replicas")
+        if view.enable_dp_lm_head or view.enable_tp_lm_head_all_to_all:
+            raise ValueError(
+                "--lm-head-tp-size requires its own vocabulary collective layout"
+            )
     if view.enable_dp_lm_head:
         assert attn_dp_enabled_of(view), (
             "--enable-dp-lm-head requires attention DP (--attn-dp-size)."

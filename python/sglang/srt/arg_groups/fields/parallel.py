@@ -211,6 +211,10 @@ class Parallel(msgspec.Struct):
             resolvable=True,
         ),
     ] = False
+    lm_head_tp_size: A[
+        int,
+        "Tensor-parallel subgroup width for the LM head; 1 selects the default layout.",
+    ] = 1
     enable_tp_lm_head_all_to_all: A[
         Optional[bool],
         Arg(
@@ -449,6 +453,7 @@ class Parallel(msgspec.Struct):
     moe_dp_group = Derived(doc="The MoE data-parallel group.")
     moe_tp_group = Derived(doc="The MoE tensor-parallel group.")
     attn_tp_group = Derived(doc="The attention tensor-parallel group.")
+    lm_head_tp_group = Derived(doc="The vocabulary-parallel LM-head subgroup.")
     attn_cp_group = Derived(doc="The attention context-parallel group.")
     shared_experts_tp_group = Derived(doc=("The shared-expert tensor-parallel group."))
     dcp_group = Derived(doc="The decode context-parallel group.")

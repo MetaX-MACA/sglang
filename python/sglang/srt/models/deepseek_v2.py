@@ -3503,6 +3503,9 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
             config, quant_config, prefix=add_prefix("model", prefix)
         )
 
+        lm_head_group = (
+            get_parallel().lm_head_tp_group if get_parallel().lm_head_tp_size > 1 else None
+        )
         if self.pp_group.is_last_rank:
             if self.pp_group.world_size == 1 and config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
@@ -3513,11 +3516,12 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                     quant_config=quant_config,
                     prefix=add_prefix("lm_head", prefix),
                     use_attn_tp_group=get_parallel().enable_dp_lm_head,
+                    tp_group=lm_head_group,
                 )
         else:
             # ranks other than the last rank will have a placeholder layer
             self.lm_head = PPMissingLayer()
-        self.logits_processor = LogitsProcessor(config)
+        self.logits_processor = LogitsProcessor(config, lm_head_group=lm_head_group)
 
         self._routed_experts_weights_of_layer = LazyValue(
             lambda: {
