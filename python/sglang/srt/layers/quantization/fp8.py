@@ -1811,6 +1811,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         tp_size = layer.moe_tp_size
         w13_num_shards = 2 if layer.moe_runner_config.is_gated else 1
 
+        if is_fp4_expert and (
+            hidden_size % 32 != 0 or intermediate_size_per_partition % 32 != 0
+        ):
+            raise ValueError(
+                "MXFP4 experts require hidden_size and the TP-local intermediate "
+                "size to be divisible by 32 (two E2M1 weights per byte, one "
+                "E8M0 scale per 32 weights); got "
+                f"hidden_size={hidden_size}, "
+                f"intermediate_size_per_partition={intermediate_size_per_partition}."
+            )
+
         w13_up_dim, w2_up_dim, weight_padded = get_moe_weight_sizes(
             intermediate_size_per_partition,
             is_aiter_moe=_use_aiter,
@@ -1824,7 +1835,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             weight_block_size = quant_config.weight_block_size
         if w2_weight_block_size is None:
             w2_weight_block_size = weight_block_size
-        if block_quant:
+        if block_quant and not is_fp4_expert:
             block_n, block_k = weight_block_size[0], w2_weight_block_size[1]
 
             padding_size = get_moe_padding_size(_use_aiter)
