@@ -4398,7 +4398,7 @@ class DeepseekSparseAttnBackend(
             # The current chunk has already been written to the paged INT8 pool.
             slots = self.forward_metadata.page_table_1_flattened
             assert slots is not None
-            return dequantize_k_cache_paged(kv_cache, slots)
+            return dequantize_k_cache_paged_dsa(kv_cache, slots)
         return k if k_rope is None else torch.cat((k, k_rope), dim=-1)
 
     def _forward_tilelang(
