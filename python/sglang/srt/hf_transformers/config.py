@@ -318,6 +318,15 @@ class HfModelConfigParser(ModelConfigParserBase):
                 if not hasattr(config, key):
                     setattr(config, key, val)
 
+        if config.model_type == "qwen4_moe" and config.architectures == [
+            "Qwen4MoeForConditionalGeneration"
+        ]:
+            # The public MoE checkpoint uses the Qwen4-Exp implementation.
+            config.model_type = "qwen4_exp"
+            config.text_config.model_type = type(config.text_config).model_type
+            config.vision_config.model_type = type(config.vision_config).model_type
+            _set_architectures(config, "Qwen4ExpForConditionalGeneration")
+
         if config.model_type == "multi_modality":
             _set_architectures(config, "MultiModalityCausalLM")
 

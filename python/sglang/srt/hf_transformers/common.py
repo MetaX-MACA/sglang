@@ -198,6 +198,18 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
 }
 
 
+class _Qwen4MoeConfig(Qwen4ExpConfig):
+    model_type = "qwen4_moe"
+
+    @classmethod
+    def from_dict(cls, config_dict, **kwargs):
+        # Use the Exp constructor to build typed vision and text sub-configs.
+        return Qwen4ExpConfig.from_dict(config_dict, **kwargs)
+
+
+_CONFIG_REGISTRY[_Qwen4MoeConfig.model_type] = _Qwen4MoeConfig
+
+
 # DeepSeek V3.2 / V4 reuse the V3 config schema. Subclass the upstream
 # transformers class with each model_type so AutoConfig.register passes its
 # consistency check (which requires class.model_type == registered key).
