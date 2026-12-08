@@ -7,6 +7,19 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
+from sglang.srt.utils.common import is_maca
+
+_USE_MCOPLIB_QDQ = is_maca() and envs.MX_ENABLE_NSA_FP8_KV_MCOPLIB_QDQ.get()
+
+if _USE_MCOPLIB_QDQ:
+    from mcoplib.triton_dequantize_k_cache import (
+        dequantize_k_cache_paged_optimized as _mcoplib_dequantize,
+    )
+    from mcoplib.triton_quantize_k_cache import (
+        quantize_k_cache_separate_optimized as _mcoplib_quantize,
+    )
+
 
 @lru_cache(maxsize=1)
 def get_available_fp8_dtype() -> torch.dtype:
@@ -17,7 +30,8 @@ DIM_NOPE = 512
 DIM_ROPE = 64
 GROUP_SIZE = 128
 NUM_NOPE_BLOCKS = DIM_NOPE // GROUP_SIZE
-PACKED_BYTES = DIM_NOPE + NUM_NOPE_BLOCKS * 4 + DIM_ROPE * 2
+NOPE_PACKED_BYTES = DIM_NOPE + NUM_NOPE_BLOCKS * 4
+PACKED_BYTES = NOPE_PACKED_BYTES + DIM_ROPE * 2
 
 
 def quantize_k_cache_separate(
@@ -160,14 +174,16 @@ def _quantize_k_cache_fast_separate(k_nope, k_rope, group_size: int = 128):
 
 def quantize_k_cache_separate_optimized(
     k_nope: torch.Tensor,
-    k_rope: torch.Tensor,
+    k_rope: torch.Tensor | None,
     tile_size: int = 128,
     block_m: int | None = None,
     num_warps: int | None = None,
 ):
     """Quantize FP8 MLA K cache with multiple tokens handled per program."""
     k_nope_2d = k_nope.squeeze(1) if k_nope.ndim == 3 else k_nope
-    if k_rope is None or k_rope.numel() == 0:
+    if k_rope is None or (k_rope.numel() == 0 and k_rope.shape[-1] != DIM_ROPE):
+        if _USE_MCOPLIB_QDQ:
+            return _mcoplib_quantize(k_nope_2d, None, tile_size)
         # No-PE MLA (e.g. GLM-5.3: rope dim 0, 528-byte rows). The multi-token
         # optimized kernels below assume the 656-byte rope layout, so route to
         # the generic per-token kernel, which handles DIM_ROPE=0 natively.
@@ -176,6 +192,10 @@ def quantize_k_cache_separate_optimized(
         )
         return _quantize_k_cache_fast_separate(k_nope_2d, k_rope_2d, group_size=tile_size)
     k_rope_2d = k_rope.squeeze(1) if k_rope.ndim == 3 else k_rope
+    if _USE_MCOPLIB_QDQ:
+        return _mcoplib_quantize(
+            k_nope_2d, k_rope_2d, tile_size, block_m=block_m, num_warps=num_warps
+        )
 
     if k_nope_2d.ndim != 2 or k_nope_2d.shape[1] != DIM_NOPE:
         raise ValueError(
@@ -503,7 +523,7 @@ def dequantize_k_cache_paged_optimized(
     # dequantizer; the optimized Triton kernel interprets values as FP8.
     if (
         quant_k_cache.dtype != get_available_fp8_dtype()
-        or quant_k_cache.shape[-1] not in (528, PACKED_BYTES)
+        or quant_k_cache.shape[-1] not in (NOPE_PACKED_BYTES, PACKED_BYTES)
     ):
         from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
             dequantize_k_cache_paged as reference_dequantize,
@@ -512,12 +532,15 @@ def dequantize_k_cache_paged_optimized(
         return reference_dequantize(
             quant_k_cache, page_table_1_flattened, group_size, row_mask
         )
+    if _USE_MCOPLIB_QDQ and group_size == GROUP_SIZE:
+        return _mcoplib_dequantize(
+            quant_k_cache, page_table_1_flattened, group_size, row_mask
+        )
     dim_quant = quant_k_cache.shape[-1]
     # 528-byte rows are NoPE MLA (rope dim 0, e.g. GLM-5.3); 656-byte rows
     # carry 64 bf16 rope values. Derive the rope width from the row size.
-    _nope_scale_bytes = DIM_NOPE + NUM_NOPE_BLOCKS * 4
-    dim_rope = (dim_quant - _nope_scale_bytes) // 2
-    assert dim_rope in (0, DIM_ROPE) and dim_quant == _nope_scale_bytes + dim_rope * 2, (
+    dim_rope = (dim_quant - NOPE_PACKED_BYTES) // 2
+    assert dim_rope in (0, DIM_ROPE) and dim_quant == NOPE_PACKED_BYTES + dim_rope * 2, (
         f"dim_quant: {dim_quant} (derived rope {dim_rope}) != {PACKED_BYTES} or "
         "the NoPE 528-byte row width"
     )

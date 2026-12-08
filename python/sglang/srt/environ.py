@@ -817,6 +817,7 @@ class Envs:
     # kernels in place of the grid-per-block originals.
     MX_ENABLE_NSA_FP8_KV_STORE = EnvBool(False)
     MX_ENABLE_NSA_FP8_KV_OPTIMIZED_QDQ = EnvBool(False)
+    MX_ENABLE_NSA_FP8_KV_MCOPLIB_QDQ = EnvBool(False)
     # Use the mcoplib AOT kpool_topk_transform kernel instead of the CUDA-JIT
     # build. Requires an mcoplib version providing the op.
     MX_KPOOL_TOPK_TRANSFORM = EnvBool(False)
