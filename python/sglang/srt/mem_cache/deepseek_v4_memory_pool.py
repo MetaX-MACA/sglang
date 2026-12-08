@@ -613,6 +613,17 @@ class DeepSeekV4IndexerPool(KVCache):
         self.uses_aiter_fp4_layout = _is_hip and self.use_fp4_indexer
         # Low-ratio pools round to nearest even; c4 keeps threshold rounding.
         self.index_k_rne = False
+        kind = dsv4_index_cache_kind()
+        if kind.is_fp4:
+            from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+                gather_fp4_index_k,
+            )
+            self.index_k_gather_fn = gather_fp4_index_k
+        elif kind.is_int8:
+            from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+                gather_int8_index_k,
+            )
+            self.index_k_gather_fn = gather_int8_index_k
 
         self._create_buffer()
 
@@ -768,11 +779,7 @@ class DeepSeekV4IndexerPool(KVCache):
         [page_size * 128 payload | page_size * 4 scale]."""
         buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
         if buf.is_cuda:
-            from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
-                gather_fp4_index_k,
-            )
-
-            return gather_fp4_index_k(buf, slots, page_size=self.page_size)
+            return self.index_k_gather_fn(buf, slots, page_size=self.page_size)
         slots = slots.to(torch.int64)
         p = self.page_size
         page, off = (slots // p).unsqueeze(-1), slots % p
