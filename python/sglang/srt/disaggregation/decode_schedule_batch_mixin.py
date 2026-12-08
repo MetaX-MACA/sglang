@@ -5,6 +5,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, List
 
 import torch
+from sglang.srt.utils.common import async_h2d
 
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.mem_cache.common import maybe_cache_unfinished_req
@@ -80,13 +81,13 @@ class ScheduleBatchDisaggregationDecodeMixin:
         # process_prebuilt through FutureMap, so merge/forward-entry rebuilds
         # input_ids from the relay.
         self.input_ids = None
-        self.req_pool_indices = torch.tensor(
+        self.req_pool_indices = async_h2d(
             req_pool_indices, dtype=torch.int64, device=self.device
         )
         self.req_pool_indices_cpu = torch.tensor(req_pool_indices, dtype=torch.int64)
-        self.seq_lens = torch.tensor(seq_lens, dtype=torch.int64, device=self.device)
+        self.seq_lens = async_h2d(seq_lens, dtype=torch.int64, device=self.device)
         self.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
-        self.orig_seq_lens = torch.tensor(
+        self.orig_seq_lens = async_h2d(
             seq_lens, dtype=torch.int32, device=self.device
         )
         self.out_cache_loc = out_cache_loc
@@ -140,7 +141,7 @@ class ScheduleBatchDisaggregationDecodeMixin:
                         error_message, HTTPStatus.INTERNAL_SERVER_ERROR
                     )
                 req.grammar.finished = req.finished()
-        last_tokens_tensor = torch.tensor(
+        last_tokens_tensor = async_h2d(
             last_tokens, dtype=torch.int64, device=self.device
         )
 

@@ -45,6 +45,21 @@ def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
     return (kv_indices[::page_size] // page_size).cpu().numpy()
 
 
+def kv_to_page_indices_async(
+    kv_indices: torch.Tensor,
+    page_size: int,
+    dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    pages = kv_indices[::page_size] // page_size
+    if dtype is not None and pages.dtype != dtype:
+        pages = pages.to(dtype)
+    if not pages.is_cuda:
+        return pages
+    host_buf = torch.empty(pages.shape, dtype=pages.dtype, pin_memory=True)
+    host_buf.copy_(pages, non_blocking=True)
+    return host_buf
+
+
 def kv_to_page_num(num_kv_indices: int, page_size: int):
     return (num_kv_indices + page_size - 1) // page_size
 
