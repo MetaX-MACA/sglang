@@ -253,7 +253,7 @@ class EagerRunner(BaseRunner):
                 # Prepare model-specific attention metadata before planning,
                 # e.g. Moss-VL's prefill cross-attention custom mask.
                 model_runner.model.prepare_forward_batch(forward_batch)
-            model_runner.attn_backend.init_forward_metadata(forward_batch)
+            get_attn_backend().init_forward_metadata(forward_batch)
         # FIXME: add pp_proxy_tensors arg to all models
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
 
@@ -350,11 +350,9 @@ class EagerRunner(BaseRunner):
                 # Prepare model-specific attention metadata before planning,
                 # e.g. Moss-VL's prefill cross-attention custom mask.
                 model_runner.model.prepare_forward_batch(forward_batch)
-            model_runner.attn_backend.init_forward_metadata(forward_batch)
-            shared_read_ends = (
-                model_runner.attn_backend.resolve_prefill_shared_read_ends(
-                    forward_batch
-                )
+            get_attn_backend().init_forward_metadata(forward_batch)
+            shared_read_ends = get_attn_backend().resolve_prefill_shared_read_ends(
+                forward_batch
             )
             maybe_publish_prefill_shared_read_done(
                 model_runner,
@@ -507,9 +505,9 @@ class EagerRunner(BaseRunner):
         # drop stale forward_metadata to avoid an SWA use-after-free on req_pool.
         if forward_batch.batch_size > 0:
             forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
-            model_runner.attn_backend.init_forward_metadata(forward_batch)
+            get_attn_backend().init_forward_metadata(forward_batch)
         else:
-            model_runner.attn_backend.forward_metadata = None
+            get_attn_backend().forward_metadata = None
 
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
         with (

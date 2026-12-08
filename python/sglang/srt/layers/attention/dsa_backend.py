@@ -5420,6 +5420,10 @@ class DeepseekSparseAttnBackend(
 
 
 class DeepseekSparseAttnMultiStepBackend:
+    # Eager planning delegates independently to each step's backend, so DP
+    # padding may safely rebuild just the active step from the final batch.
+    eager_replan_per_step = True
+
     # Per-step draft decode replays from precomputed GPU metadata; opt out so
     # decide_needs_cpu_seq_lens' OR over the backends stays False.
     needs_cpu_seq_lens: bool = False

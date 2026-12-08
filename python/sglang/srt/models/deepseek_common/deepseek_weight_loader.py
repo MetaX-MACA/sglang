@@ -59,6 +59,9 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
+from sglang.srt.models.deepseek_common.online_rotation import (
+    check_online_rotation_weights,
+)
 from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_fp8_fnuz,
@@ -343,6 +346,7 @@ class DeepseekV2WeightLoaderMixin:
                 n.rsplit(".indexer.", 1)[0] for n in params_dict if ".indexer." in n
             }
             weight_names = []
+            loaded_rotation_weights = set()
 
             num_unused_expert_input_scale = 0
             for name, loaded_weight in weights:
@@ -504,8 +508,10 @@ class DeepseekV2WeightLoaderMixin:
                         # The last PP stage also owns an embedding for its NextN draft.
                         if ".embed_tokens." in name and name not in params_dict:
                             continue
-                        # Skip loading norm if not last rank in pipeline parallelism
-                        if ".norm." in name and not self.pp_group.is_last_rank:
+                        # The terminal norm and its checkpoint rotation live on the last PP rank.
+                        if not self.pp_group.is_last_rank and (
+                            ".norm." in name or ".prenorm_hadamard_rotation." in name
+                        ):
                             continue
                         if fuse_qkv_a_proj and (
                             "q_a_proj" in name or "kv_a_proj_with_mqa" in name
@@ -604,6 +610,8 @@ class DeepseekV2WeightLoaderMixin:
                                 func=weight_loader,
                                 func_args=(param, loaded_weight),
                             )
+                            if ".prenorm_hadamard_rotation." in name:
+                                loaded_rotation_weights.add(name)
 
             if num_unused_expert_input_scale:
                 log_info_on_rank0(
@@ -616,6 +624,8 @@ class DeepseekV2WeightLoaderMixin:
             for future in concurrent.futures.as_completed(futures):
                 future.result()
 
+        if getattr(self.config, "online_rotation", None):
+            check_online_rotation_weights(self, loaded_rotation_weights)
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
     def _initialize_nextn_conf(self, is_nextn: bool) -> NextNConfig:
@@ -646,6 +656,7 @@ class DeepseekV2WeightLoaderMixin:
             nextn_layer_prefix=f"model.layers.{nextn_layer_id}",
             nextn_spec_weight_names=[
                 "shared_head.norm",
+                "shared_head.prenorm_hadamard_rotation",
                 "eh_proj",
                 "enorm",
                 "hnorm",

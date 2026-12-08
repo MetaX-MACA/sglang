@@ -201,6 +201,10 @@ from sglang.srt.models.deepseek_common.attention_forward_methods import (
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
+from sglang.srt.models.deepseek_common.online_rotation import (
+    build_rotation,
+    get_online_rotation_module_config,
+)
 from sglang.srt.models.deepseek_common.utils import (
     _get_llama_4_scaling,
     _is_block_scale_fp8,
@@ -3218,8 +3222,14 @@ class DeepseekV2Model(nn.Module):
         self.next_full_attention_layer_id = dict(
             zip(local_layer_ids, local_layer_ids[1:])
         )
+        self.prenorm_hadamard_rotation = None
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            rotation_config = get_online_rotation_module_config(
+                config, add_prefix("prenorm_hadamard_rotation", prefix)
+            )
+            if rotation_config is not None:
+                self.prenorm_hadamard_rotation = build_rotation(rotation_config)
         else:
             self.norm = PPMissingLayer(return_tuple=True)
 
@@ -3455,7 +3465,10 @@ class DeepseekV2Model(nn.Module):
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
             if not forward_batch.forward_mode.is_idle():
                 hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.norm
+                    hidden_states,
+                    forward_batch,
+                    self.norm,
+                    pre_norm=self.prenorm_hadamard_rotation,
                 )
 
         if len(aux_hidden_states) == 0:

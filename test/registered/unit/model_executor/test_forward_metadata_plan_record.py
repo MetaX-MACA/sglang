@@ -8,7 +8,7 @@ Covers the contract behind ``skip_attn_backend_init`` deprecation:
   * the deprecated kwarg shim maps explicit values onto the marker
     (mapped, not ignored) and warns once per process
 
-Pure dataclass logic — CPU only.
+Plan-record and eager runner bookkeeping — CPU only.
 """
 
 import unittest
@@ -122,6 +122,91 @@ class TestDeprecatedSkipKwargShim(CustomTestCase):
             fb.apply_deprecated_skip_attn_backend_init(True)
             _make_batch().apply_deprecated_skip_attn_backend_init(False)
         self.assertEqual(len(caught), 1)
+
+
+class TestEagerStepMetadata(CustomTestCase):
+    """DP padding must rebuild the active draft step, leaving sibling plans intact."""
+
+    def test_padded_step_replan_and_idle_clear_are_scoped(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
+        from sglang.srt.layers.attention.dsa_backend import (
+            DeepseekSparseAttnMultiStepBackend,
+        )
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+            get_attn_backend,
+        )
+        from sglang.srt.model_executor.runner.eager_runner import EagerRunner
+        from sglang.srt.runtime_context import get_context
+
+        class Backend:
+            def __init__(self):
+                self.forward_metadata = 2
+
+            def init_forward_metadata(self, batch):
+                self.forward_metadata = batch.batch_size
+
+            def resolve_prefill_shared_read_ends(self, batch):
+                return SharedReadEnds.UNKNOWN
+
+        wrapper, sibling, step = Backend(), Backend(), Backend()
+
+        def model_forward(ids, positions, batch, **kwargs):
+            metadata = get_attn_backend().forward_metadata
+            if batch.batch_size:
+                # A stale two-row plan cannot serve a four-row padded batch.
+                self.assertEqual(metadata, batch.batch_size)
+            else:
+                self.assertIsNone(metadata)
+            return metadata
+
+        mr = SimpleNamespace(
+            attn_backend=wrapper,
+            model=SimpleNamespace(forward=model_forward),
+            device_timer=None,
+            device="cpu",
+            prefill_attention_backend_str="torch_native",
+            kv_cache_dtype=torch.bfloat16,
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["Glm5NextForConditionalGeneration"])
+            ),
+            _pp_kwargs=lambda proxy: {},
+            _extend_forward_kwargs=lambda batch, proxy: {},
+        )
+        runner = EagerRunner.__new__(EagerRunner)
+        runner.model_runner = mr
+        with (
+            get_context().override_server_args(),
+            envs.SGLANG_EAGER_INPUT_NO_COPY.override(True),
+            forward_context(ForwardContext(attn_backend=step)),
+        ):
+            for mode in (ForwardMode.DECODE, ForwardMode.EXTEND, ForwardMode.IDLE):
+                with self.subTest(mode=mode):
+                    fb = _make_batch()
+                    fb.forward_mode = mode
+                    fb.mark_forward_metadata_ready(
+                        replan_equivalent=DeepseekSparseAttnMultiStepBackend.eager_replan_per_step
+                    )
+                    fb.batch_size = 4
+                    fb.input_ids = torch.zeros(4, dtype=torch.long)
+                    step.forward_metadata = 2
+                    execute = {
+                        ForwardMode.DECODE: runner._execute_decode,
+                        ForwardMode.EXTEND: runner._execute_extend,
+                        ForwardMode.IDLE: runner._execute_idle,
+                    }[mode]
+                    self.assertEqual(execute(fb), 4)
+                    self.assertEqual(wrapper.forward_metadata, 2)
+                    self.assertEqual(sibling.forward_metadata, 2)
+            fb = _make_batch(bs=0, num_tokens=0)
+            fb.forward_mode = ForwardMode.IDLE
+            self.assertIsNone(runner._execute_idle(fb))
+            self.assertEqual(wrapper.forward_metadata, 2)
+            self.assertEqual(sibling.forward_metadata, 2)
 
 
 if __name__ == "__main__":

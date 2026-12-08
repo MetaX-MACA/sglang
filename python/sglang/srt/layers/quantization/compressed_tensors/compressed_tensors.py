@@ -219,8 +219,14 @@ class CompressedTensorsConfig(QuantizationConfig):
         in either direction: fusion would load BF16 weights into quantized
         expert buffers, or quantized weights into BF16 ones. Each projection
         is resolved per MoE layer with should_ignore_layer, so names and
-        regexes match alike.
+        regexes match alike. The explicit Linear and FusedMoE weight schemes
+        must also agree on bit width.
         """
+        linear = (self.target_scheme_map.get("Linear") or {}).get("weights")
+        moe = (self.target_scheme_map.get("FusedMoE") or {}).get("weights")
+        if linear is not None and moe is not None and linear.num_bits != moe.num_bits:
+            return False
+
         prefixes = set()
         for name in self.ignore:
             match = _LAYER_MLP_PREFIX.match(name)
