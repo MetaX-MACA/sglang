@@ -314,26 +314,10 @@ class DeepGemmMoeCompressedInfo(MoeQuantInfo):
     a13_scale: Optional[torch.Tensor] = None
     a2_scale: Optional[torch.Tensor] = None
     block_shape: Optional[List[int]] = None
-
-@dataclass
-class DeepGemmMoeCompressedInfo(MoeQuantInfo):
-    w13_weight: torch.Tensor
-    w2_weight: torch.Tensor
-    b13: Optional[torch.Tensor] = None
-    b2: Optional[torch.Tensor] = None
-    use_fp8_w8a8: bool = False
-    use_int8_w8a8: bool = False
-    use_int8_w8a16: bool = False
-    use_int4_w4a16: bool = False
-    per_channel_quant: bool = False
-    w13_scale: Optional[torch.Tensor] = None
-    w2_scale: Optional[torch.Tensor] = None
-    w13_zp: Optional[torch.Tensor] = None
-    w2_zp: Optional[torch.Tensor] = None
-    a13_scale: Optional[torch.Tensor] = None
-    a2_scale: Optional[torch.Tensor] = None
-    block_shape: Optional[List[int]] = None
     use_packed_int8_dispatch: bool = False
+    # Read by the DeepGEMM runner for compressed layouts; present in 0.5.19.
+    use_mxfp8: bool = False
+    use_fp4_w4a8: bool = False
 
 @dataclass
 class DeepGemmMoeQuantInfo(MoeQuantInfo):
@@ -566,7 +550,13 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             from sglang.kernels.ops.moe.ep_moe_kernels import (
                 silu_and_mul_masked,
             )
-            down_input_packed = silu_and_mul_masked(gateup_output, masked_m, self.swiglu_limit)
+            down_input_packed = silu_and_mul_masked(
+                gateup_output,
+                masked_m,
+                self.swiglu_limit,
+                gemm1_alpha=self.config.gemm1_alpha,
+                gemm1_limit=self.config.gemm1_clamp_limit,
+            )
         del gateup_output
 
         down_input_device = down_input_packed.device
@@ -1370,7 +1360,13 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         dispose_tensor(hidden_states)
 
         # Act
-        down_input = silu_and_mul_masked(gateup_output, masked_m, self.swiglu_limit)
+        down_input = silu_and_mul_masked(
+            gateup_output,
+            masked_m,
+            self.swiglu_limit,
+            gemm1_alpha=self.config.gemm1_alpha,
+            gemm1_limit=self.config.gemm1_clamp_limit,
+        )
         del gateup_output
 
         # GroupGemm-2

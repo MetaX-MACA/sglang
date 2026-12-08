@@ -164,7 +164,44 @@ if _is_cuda or _is_xpu or _is_musa:
     from sgl_kernel import fused_add_rmsnorm
 
     if is_maca():
-        from flashinfer import gemma_fused_add_rmsnorm, gemma_rmsnorm, rmsnorm
+        from flashinfer import gemma_fused_add_rmsnorm as _maca_gemma_fused_add_rmsnorm
+        from flashinfer import gemma_rmsnorm as _maca_gemma_rmsnorm
+        from flashinfer import rmsnorm as _maca_rmsnorm
+
+        # MetaX FlashInfer calls native Function objects, not dispatcher ops.
+        # Preserve those kernels behind explicit Dynamo/FakeTensor boundaries.
+        @torch.library.custom_op("sglang::maca_gemma_rmsnorm", mutates_args=())
+        def gemma_rmsnorm(
+            input: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
+        ) -> torch.Tensor:
+            return _maca_gemma_rmsnorm(input, weight, eps)
+
+        @gemma_rmsnorm.register_fake
+        def _maca_gemma_rmsnorm_fake(input, weight, eps=1e-6):
+            return torch.empty_like(input)
+
+        @torch.library.custom_op(
+            "sglang::maca_gemma_fused_add_rmsnorm", mutates_args=("input", "residual")
+        )
+        def gemma_fused_add_rmsnorm(
+            input: torch.Tensor, residual: torch.Tensor,
+            weight: torch.Tensor, eps: float = 1e-6,
+        ) -> None:
+            _maca_gemma_fused_add_rmsnorm(input, residual, weight, eps)
+
+        @gemma_fused_add_rmsnorm.register_fake
+        def _maca_gemma_fused_add_rmsnorm_fake(input, residual, weight, eps=1e-6):
+            return None
+
+        @torch.library.custom_op("sglang::maca_rmsnorm", mutates_args=())
+        def rmsnorm(
+            input: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
+        ) -> torch.Tensor:
+            return _maca_rmsnorm(input, weight, eps)
+
+        @rmsnorm.register_fake
+        def _maca_rmsnorm_fake(input, weight, eps=1e-6):
+            return torch.empty_like(input)
     else:
         from sgl_kernel import gemma_fused_add_rmsnorm, gemma_rmsnorm, rmsnorm
     sgl_rmsnorm = rmsnorm

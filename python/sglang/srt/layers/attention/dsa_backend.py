@@ -659,11 +659,8 @@ class DeepseekSparseAttnBackend(
         self.device_sm_major = self.device_capability[0]
         self.kv_cache_dtype = model_runner.kv_cache_dtype
 
-        # `flashmla_sparse_q8` = the native FP8 SM90 sparse-prefill kernel. It always
-        # runs FP8 (requires fp8_e4m3 KV) and is SM90-only, so validate both at
-        # construction: an unsupported config must fail at launch rather than
-        # mid-forward. `flashmla_sparse` remains the bf16 path with no such
-        # requirement.
+        # The FP8 sparse prefill implementation is supplied by mcoplib on MACA
+        # and by the SM90 JIT kernel on CUDA.
         if self.dsa_prefill_impl == "flashmla_sparse_q8":
             if self.kv_cache_dtype != torch.float8_e4m3fn:
                 raise ValueError(
@@ -671,11 +668,20 @@ class DeepseekSparseAttnBackend(
                     f"--kv-cache-dtype fp8_e4m3 (got kv_cache_dtype={self.kv_cache_dtype}); "
                     "use --dsa-prefill-backend flashmla_sparse for the bf16 path."
                 )
-            if self.device_sm_major != 9:
+            if is_maca():
+                from mcoplib.sparse_mla_q8kv8_prefill import (
+                    sparse_mla_q8kv8_prefill_fwd,
+                )
+            elif self.device_sm_major == 9:
+                from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
+                    sparse_mla_q8kv8_prefill_fwd,
+                )
+            else:
                 raise ValueError(
-                    "--dsa-prefill-backend flashmla_sparse_q8 is SM90-only; got compute "
+                    "--dsa-prefill-backend flashmla_sparse_q8 requires MACA or SM90; got compute "
                     f"capability sm_{self.device_sm_major}x."
                 )
+            self._sparse_q8_prefill = sparse_mla_q8kv8_prefill_fwd
 
         # `flashmla_sparse_q8` is prefill-only (FP8 decode goes through
         # `flashmla_kv`); reject it as a decode backend, since argparse accepts it
@@ -2342,7 +2348,7 @@ class DeepseekSparseAttnBackend(
                 page_table_1 = topk_indices
 
                 # `flashmla_sparse_q8` = native FP8 sparse prefill (constructor
-                # guarantees fp8_e4m3 KV + SM90). The helper consumes q_nope/q_rope
+                # guarantees fp8_e4m3 KV). The helper consumes q_nope/q_rope
                 # directly (fusing the concat with the bf16->fp8 cast), so no bf16
                 # q_all is materialized on this path. The prefix path hands over the
                 # paged fp8 KV as-is; the non-prefix path passes the gathered bf16 KV.
@@ -2363,7 +2369,9 @@ class DeepseekSparseAttnBackend(
                             v_head_dim=layer.v_head_dim,
                             layer_id=layer.layer_id,
                         )
-                    if self._q8kv8_kv_cat_fusion:
+                    if k_rope is None or k_rope.shape[-1] == 0:
+                        kv_cache = k
+                    elif self._q8kv8_kv_cat_fusion:
                         # Fused path: no bf16 concat materialization — k and
                         # k_rope are cast-concatenated straight into the fp8
                         # buffer inside the helper.
@@ -2380,7 +2388,8 @@ class DeepseekSparseAttnBackend(
                             v_head_dim=layer.v_head_dim,
                             layer_id=layer.layer_id,
                         )
-                    kv_cache = _cat([k, k_rope], dim=-1)
+                    else:
+                        kv_cache = _cat([k, k_rope], dim=-1)
                     return self._forward_flashmla_sparse_q8kv8(
                         q_nope=q_nope,
                         q_rope=q_rope,
@@ -2940,7 +2949,7 @@ class DeepseekSparseAttnBackend(
         kv_k: Optional[torch.Tensor] = None,
         kv_k_rope: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Native FP8 (q8 x kv8) sparse-prefill attention (SM90 JIT kernel).
+        """Native FP8 (q8 x kv8) sparse-prefill attention.
 
         Same contract as ``_forward_flashmla_sparse`` but executed through the
         FP8 ``sparse_mla_q8kv8_prefill_fwd`` kernel.  Identity per-tensor
@@ -2960,10 +2969,6 @@ class DeepseekSparseAttnBackend(
             (``gather_dequant_requant_fp8_paged``) — no intermediate bf16
             materialization.
         """
-        from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
-            sparse_mla_q8kv8_prefill_fwd,
-        )
-
         num_tokens, num_heads, d_nope = q_nope.shape
         head_dim = d_nope + q_rope.shape[-1]
         dev = q_nope.device
@@ -3056,6 +3061,12 @@ class DeepseekSparseAttnBackend(
         # they need it EVERY call because a previous, larger call may have
         # left real KV data there.  The gather kernel fuses the pad-row
         # zeroing; the bf16 path zeroes the tail explicitly.
+        # KPool appends real tail indices after the selected blocks. Keep
+        # those entries and mask only the padding required by the kernel.
+        padding = (-page_table_1.shape[-1]) % 128
+        if padding:
+            page_table_1 = torch.nn.functional.pad(page_table_1, (0, padding), value=-1)
+        page_table_1 = page_table_1.contiguous()
         topk = page_table_1.shape[-1]
         if paged_kv_cache is not None:
             num_kv_tokens = page_table_1_flattened.shape[0]
@@ -3126,7 +3137,7 @@ class DeepseekSparseAttnBackend(
             )
             self._q8kv8_out_bufs = out_bufs
 
-        o, _, _ = sparse_mla_q8kv8_prefill_fwd(
+        o, _, _ = self._sparse_q8_prefill(
             q=q_fp8,
             kv=kv_padded,
             indices=page_table_1.unsqueeze(1),

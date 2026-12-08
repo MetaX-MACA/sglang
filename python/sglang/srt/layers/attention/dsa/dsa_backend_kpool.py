@@ -57,7 +57,10 @@ class DeepseekSparseAttnBackendKPoolMixin:
                     or self._dequantize_flashmla_kpool_fp8
                 )
             )
-            or (phase == "prefill" and dsa_impl == "flashmla_sparse")
+            or (
+                phase == "prefill"
+                and dsa_impl in ("flashmla_sparse", "flashmla_sparse_q8")
+            )
         ):
             return
         raise NotImplementedError(

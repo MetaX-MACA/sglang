@@ -59,6 +59,20 @@ def get_alloc_reserve_per_decode() -> int:
     return 2 * get_alloc_len_per_decode()
 
 
+def swa_eviction_is_token_cadence() -> bool:
+    """True when SWA eviction is driven by token distance, not forward count.
+
+    The AMD MegaMoE path only evicts every ``SGLANG_SWA_EVICTION_INTERVAL``
+    forwards, so the dead zone can reach ``interval * draft`` tokens. The default
+    path evicts once ``interval`` tokens have slid out of the window, so the dead
+    zone is bounded by ``interval`` plus the page-alignment lag.
+    """
+    from sglang.srt.environ import envs
+    from sglang.srt.utils import is_hip
+
+    return not (is_hip() and envs.SGLANG_AMD_USE_FLYDSL_MEGA_MOE.get())
+
+
 def page_aligned_decode_alloc_lens(
     reqs,
     *,

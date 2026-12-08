@@ -75,11 +75,9 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
                 overrides["flashinfer_mla_disable_ragged"] = True
             return overrides
 
-        if cfg.dcp_size == 1 and attention_backends_of(cfg) in (
-            ("flashinfer", "flashmla"),
-            ("flashmla", "flashmla"),
-        ):
-            return {"flashinfer_mla_disable_ragged": True}
+        prefill_backend, decode_backend = attention_backends_of(cfg)
+        if cfg.dcp_size == 1 and decode_backend == "flashmla":
+            return {"flashinfer_mla_disable_ragged": prefill_backend != "flashinfer"}
 
     if cfg.dcp_size > 1:
         overrides = {}
@@ -117,7 +115,9 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides.update(
                 prefill_attention_backend=prefill_backend or "flashmla",
                 decode_attention_backend="flashmla",
-                flashinfer_mla_disable_ragged=True,
+                flashinfer_mla_disable_ragged=(
+                    cfg.kv_cache_dtype != "int8" or prefill_backend != "flashinfer"
+                ),
             )
         elif decode_backend == "cutedsl_mla" or (
             decode_backend is None and not get_platform().is_maca

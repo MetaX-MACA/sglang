@@ -247,6 +247,10 @@ def is_cpu() -> bool:
 
 @lru_cache(maxsize=1)
 def is_musa() -> bool:
+    # Dynamo cannot trace a failed optional import even inside try/except.
+    # MACA is known from the PyTorch build and must not probe the MUSA runtime.
+    if is_maca():
+        return False
     try:
         import torchada  # noqa: F401
     except ImportError:

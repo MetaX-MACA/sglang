@@ -258,21 +258,20 @@ class DSparkAttention(MqaAttentionBase):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        # Fused RMSNorm can return (int8, scale, bf16). Use the BF16 tensor
+        # for idle handling and all shape queries.
+        hidden_states_bf16 = (
+            hidden_states[2] if isinstance(hidden_states, tuple) else hidden_states
+        )
+
         if forward_batch.forward_mode.is_idle():
-            return torch.zeros_like(hidden_states)
+            return torch.zeros_like(hidden_states_bf16)
 
         from sglang.srt.model_executor.forward_context import get_attn_backend
 
         pool = _resolve_dspark_pool()
         attn_backend = get_attn_backend()
         rd = self.rope_head_dim
-
-        # Fused RMSNorm can return a quantized tuple. Keep that tuple as the
-        # input to the quantized linear layers, but use its BF16 tensor for
-        # shape queries and temporary buffer allocation.
-        hidden_states_bf16 = (
-            hidden_states[2] if isinstance(hidden_states, tuple) else hidden_states
-        )
 
         enable_multi_stream = (
             self.alt_streams is not None

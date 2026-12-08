@@ -516,9 +516,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # Same conservative live bound as compute_swa_request_cap, rounded
             # UP per request (not just after summing requests). No output-length
             # term: out-of-window SWA is recycled by the chunk-cache path.
-            self._dsv4_swa_live_cap = ceil_align(
-                window + interval * draft + page + decode_alloc, page
+            from sglang.srt.mem_cache.allocation_sizing import (
+                swa_eviction_is_token_cadence,
             )
+
+            if swa_eviction_is_token_cadence():
+                # Dead zone is bounded by one eviction interval, not interval * draft.
+                trailing = window + interval + page
+            else:
+                trailing = window + interval * draft + page
+            self._dsv4_swa_live_cap = ceil_align(trailing + decode_alloc, page)
             if self.token_to_kv_pool_allocator.size_swa < self._dsv4_swa_live_cap:
                 raise RuntimeError(
                     "DSV4 SWA pool cannot fit one conservative live envelope: "
