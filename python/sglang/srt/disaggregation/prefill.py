@@ -292,7 +292,7 @@ class PrefillBootstrapQueue:
             draft_kv_data_ptrs, draft_kv_data_lens, draft_kv_item_lens = (
                 draft_kv_pool.get_contiguous_buf_infos()
             )
-            if not self.is_mla_backend:
+            if not self.is_mla_backend and ENABLE_KV_LAYOUT_FIX:
                 # Always keep [All K] + [All V] layout when a draft pool exists, so the
                 # V-pointer offset (dst_num_total_layers + start_layer) in
                 # get_mha_kv_ptrs_with_pp is correct for both PP and MTP. (Previously gated

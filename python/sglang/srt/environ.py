@@ -670,6 +670,9 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
+    # PP: synchronize launch_event before async proxy send on prefill (EXTEND)
+    # batches to avoid PP P2P kernels contending with forward compute.
+    SGLANG_PP_SYNC_BEFORE_SEND = EnvBool(False)
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)
 
     # Use regular TP all-gather without multicast initialization.

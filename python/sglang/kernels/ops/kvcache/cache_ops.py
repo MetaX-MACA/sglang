@@ -364,9 +364,12 @@ def concat_and_cast_q_fp8_pad_kernel(
     no = tl.arange(0, NOPE)
     src_n = tl.load(q_nope_ptr + pid * nope_s0 + hr[:, None] * nope_s1 + no[None, :])
     tl.store(qpad_head + no[None, :], src_n)
-    ro = tl.arange(0, ROPE)
-    src_r = tl.load(q_rope_ptr + pid * rope_s0 + hr[:, None] * rope_s1 + ro[None, :])
-    tl.store(qpad_head + NOPE + ro[None, :], src_r)
+    if ROPE > 0:
+        ro = tl.arange(0, ROPE)
+        src_r = tl.load(
+            q_rope_ptr + pid * rope_s0 + hr[:, None] * rope_s1 + ro[None, :]
+        )
+        tl.store(qpad_head + NOPE + ro[None, :], src_r)
 
 
 def concat_and_cast_q_fp8_pad(q_fp8_pad, q_nope, q_rope, num_heads):

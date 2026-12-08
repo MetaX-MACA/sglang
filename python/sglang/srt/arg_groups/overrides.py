@@ -1364,9 +1364,9 @@ def _mla_kv_cache_dtype_checks(view: Any) -> dict:
             raise ValueError(
                 "Kimi-K3 INT8 KV cache does not support --enable-unified-memory."
             )
-        if view.enable_hierarchical_cache or view.enable_lmcache:
+        if view.enable_lmcache:
             raise ValueError(
-                "Kimi-K3 INT8 KV cache does not support host-tiered KV cache."
+                "Kimi-K3 INT8 KV cache does not support LMCache."
             )
 
     if (

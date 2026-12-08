@@ -3243,8 +3243,27 @@ def silu_and_mul_masked(
     input: torch.Tensor,
     masked_m: torch.Tensor,
     swiglu_limit: Optional[float] = None,
+    gemm1_alpha: Optional[float] = None,
+    gemm1_limit: Optional[float] = None,
 ):
     out_stride = (input.shape[-1]//4 + 257) // 256 * 256
     output = torch.empty((input.shape[0], input.shape[1], out_stride), device=input.device, dtype=input.dtype)
-    mcoplib.op.fused_silu_mul_dq_mask_quant(output, input, masked_m, swiglu_limit)
+    # The kernel rejects swiglu_limit together with gemm1_limit. Models that
+    # declare a gpt-oss/swigluoai activation (e.g. MiniMax swiglu_alpha=1.702,
+    # swiglu_limit=7) must use the gemm1 path, otherwise the activation is
+    # silently computed with alpha=1.
+    if gemm1_alpha is not None or gemm1_limit is not None:
+        mcoplib.op.fused_silu_mul_dq_mask_quant(
+            output,
+            input,
+            masked_m,
+            0.0,
+            None,
+            float(gemm1_alpha or 0.0),
+            float(gemm1_limit or 0.0),
+        )
+    else:
+        mcoplib.op.fused_silu_mul_dq_mask_quant(
+            output, input, masked_m, swiglu_limit
+        )
     return output
