@@ -20,4 +20,7 @@ def register():
     for target, callback, hook_type in hooks:
         HookRegistry.register(target, callback, hook_type)
 
+    from .models.Qwen4 import register as register_qwen4
+
+    register_qwen4()
     logger.warning("Registered MetaX Qwen runtime patches")

@@ -3,7 +3,6 @@
 
 from sglang.srt.layers.attention.qsa.mqa import T, tilelang
 from sglang.srt.plugins.hook_registry import HookType
-from sglang.srt.utils import is_maca
 
 
 def _fixed_grid_decode(heads: int, head_dim: int, page_size: int):
@@ -73,10 +72,16 @@ def hooks():
         },
     )
 
-    def build_decode_kernel(original, heads, head_dim, page_size=64, *args, **kwargs):
-        # Explicit tuning parameters belong to the original pipelined schedule.
-        if args or kwargs:
-            return original(heads, head_dim, page_size, *args, **kwargs)
+    def build_decode_kernel(
+        heads: int,
+        head_dim: int,
+        page_size: int = 64,
+        groups_per_cta: int = 1,
+        num_stages: int = 3,
+        threads: int = 128,
+    ):
+        # Accept upstream tuning arguments for API compatibility. The fixed-grid
+        # schedule only specializes on heads, head_dim and page_size.
         return fixed_grid(heads, head_dim, page_size)
 
     return (
