@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Build settings for Rust extensions that link against the active PyTorch."""
 
 from __future__ import annotations

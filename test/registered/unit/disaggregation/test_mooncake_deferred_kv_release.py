@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Deferred decode-side KV release on the Mooncake backend.
 
 The bootstrap thread records the ACK target while a transfer is outstanding.

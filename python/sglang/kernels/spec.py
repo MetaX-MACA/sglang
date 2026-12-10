@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Lightweight metadata for the unified ``sglang.kernels`` namespace.
 
 This module defines small, dependency-free descriptors used to *inventory*

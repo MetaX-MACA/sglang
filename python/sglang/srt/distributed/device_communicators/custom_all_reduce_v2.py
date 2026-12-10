@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """JIT custom all-reduce (v2) over a decoupled storage plane.
 
 The CUDA side is split into independent pieces:

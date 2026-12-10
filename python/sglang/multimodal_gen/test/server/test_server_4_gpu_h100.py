@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """PR-blocking diffusion smoke tests that require four H100 GPUs."""
 
 from __future__ import annotations

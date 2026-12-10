@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Device buffer facts consumed by host assembly.
 
 The device provider enumerates persistent tensors. Host assembly owns capacity,

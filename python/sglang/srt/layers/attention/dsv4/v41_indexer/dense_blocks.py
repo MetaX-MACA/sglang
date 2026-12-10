@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """The candidate scheme carried by dense block ids: a source publishes the ids of
 its best blocks, a consumer takes its top-k among them."""
 

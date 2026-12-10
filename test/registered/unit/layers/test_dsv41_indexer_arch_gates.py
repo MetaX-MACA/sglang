@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """DSV4.1 indexer arch gates: SM120/SM121 take the dense DeepGEMM path.
 
 Regression test for sgl-project/sglang#49173: #48399 replaced

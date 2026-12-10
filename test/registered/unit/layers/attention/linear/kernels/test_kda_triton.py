@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """KDA verify must support mcoplib's API without dropping request-ring indices."""
 
 import unittest

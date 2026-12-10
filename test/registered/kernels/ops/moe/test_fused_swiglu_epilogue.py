@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Correctness of the SwiGLU-in-the-up-GEMM-epilogue MoE fast path.
 
 Two claims are invisible at the call site and would break silently under an

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """MACA fast decode must plan the same KV rail that the updater submits."""
 
 import unittest

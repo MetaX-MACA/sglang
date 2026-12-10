@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """One-warp-per-token CUDA MoE router (sigmoid / sqrtsoftplus + bias, softmax).
 
 Softmax with a correction bias ranks and weighs ``softmax(logits + bias)``, as

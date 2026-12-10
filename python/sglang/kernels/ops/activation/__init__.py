@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Activation kernels.
 
 ``silu_and_mul`` (``silu(x[..., :d]) * x[..., d:]``) is a

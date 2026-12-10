@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """The native sgl_kernel package still imports this public Python wrapper."""
 
 import unittest

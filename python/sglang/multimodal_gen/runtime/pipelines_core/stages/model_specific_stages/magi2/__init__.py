@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.decoding import (
     Magi2DecodingStage,

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Real group-FP8 output ownership and scale-layout regressions on MACA."""
 
 import unittest

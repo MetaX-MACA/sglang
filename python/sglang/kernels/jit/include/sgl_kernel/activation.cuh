@@ -1,3 +1,4 @@
+/* 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved. */
 /// \file activation.cuh
 /// \brief FP32 activation functions shared by JIT kernels.
 ///
