@@ -50,6 +50,10 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_capture_scope,
     graph_pool_replay_scope,
 )
+from sglang.srt.model_executor.runner_utils.prefill_host_sync import (
+    maybe_sync_prefill_forward,
+    supports_prefill_host_sync,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import get_bool_env_var, is_cuda
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -77,6 +81,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
     ) -> None:
         self._cuda_graph_runner = cuda_graph_runner
         self._model_runner = cuda_graph_runner.model_runner
+        self._prefill_host_sync_supported = supports_prefill_host_sync(
+            self._model_runner.model_config
+        )
         self._graphs: Dict[Any, BreakableCUDAGraph] = {}
         self._outputs: Dict[Any, Any] = {}
         self._capture_inputs: Dict[Any, Any] = {}
@@ -302,6 +309,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             wait_for_layer_loads(self._model_runner.token_to_kv_pool)
         with graph_pool_replay_scope():
             self._graphs[shape_key].replay()
+            maybe_sync_prefill_forward(
+                static_forward_batch.forward_mode,
+                supported_model=self._prefill_host_sync_supported,
+            )
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:

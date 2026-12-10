@@ -49,6 +49,10 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
+from sglang.srt.model_executor.runner_utils.prefill_host_sync import (
+    maybe_sync_prefill_forward,
+    supports_prefill_host_sync,
+)
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
@@ -98,6 +102,7 @@ class EagerRunner(BaseRunner):
     def __init__(self, model_runner: ModelRunner, *, run_warmup: bool = True) -> None:
         super().__init__(model_runner)
         mr = model_runner
+        self._prefill_host_sync_supported = supports_prefill_host_sync(mr.model_config)
         sa = mr.server_args
         # Built first so the cg runners coalesce onto its buffers via the shared
         # input pool; size to the largest tokens/req across modes the worker hits.
@@ -387,6 +392,10 @@ class EagerRunner(BaseRunner):
                     forward_batch,
                     **kwargs,
                 )
+        maybe_sync_prefill_forward(
+            forward_batch.forward_mode,
+            supported_model=self._prefill_host_sync_supported,
+        )
         return ret
 
     def _execute_extend_cp(
