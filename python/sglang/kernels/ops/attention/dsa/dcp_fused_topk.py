@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Fused global top-k of the DSA indexer for decode context parallelism over 8
 ranks; the algorithm is described in ``jit/csrc/dsa/dcp_fused_topk.cuh``."""
 

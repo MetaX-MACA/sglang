@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """MoE operand transport and completion, preserving source residual rows."""
 
 from contextlib import contextmanager, nullcontext

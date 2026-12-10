@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Regression coverage for quantized V4.1 indexer key projections."""
 
 import unittest

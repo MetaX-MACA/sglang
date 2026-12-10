@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Exact global top-k merge for DSA decode context parallelism; the algorithm
 is described in ``jit/csrc/dsa/dcp_topk_merge.cuh``."""
 

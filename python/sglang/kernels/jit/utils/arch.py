@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """JIT compile target and default compile flags.
 
 Runtime decisions (capability, SM count, feature support) read

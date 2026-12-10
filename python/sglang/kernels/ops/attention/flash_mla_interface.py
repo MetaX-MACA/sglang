@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """FlashMLA from the ``sgl-flash-mla`` wheel, behind the call signatures of the
 FlashMLA ops sgl-kernel used to ship (``sgl_kernel.flash_mla`` and
 ``sgl_kernel.flash_mla_mega``).

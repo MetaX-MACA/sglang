@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """BF16 vendor GEMMs must consume routing metadata for their own M tile.
 
 Execute the real orchestration with CPU-only tensor/vendor stand-ins. Different

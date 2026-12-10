@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """
 This module provides JIT-compiled CUDA kernels for fusing multiple tensor
 copy operations into single kernel launches, reducing kernel launch overhead

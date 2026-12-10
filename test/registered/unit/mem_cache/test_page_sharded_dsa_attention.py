@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # Copyright 2023-2026 SGLang Team
 # SPDX-License-Identifier: Apache-2.0
 """DSA indexer caches and attention over page-interleaved KV pools.

@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Triton gather of DeepSeek-V4.1 engram rows from the rank that owns each row.
 
 Every rank's shard (local, or a peer mapping over NVLink) is addressed through

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Use device pointer tables for MACA's legacy per-layer host transfers.
 
 The tensor-based wheel entry points dereference raw CPU addresses. Registered

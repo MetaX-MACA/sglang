@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """The candidate scheme carried by a DeepGEMM sparse table (SM100): a source
 publishes its blocks with the schedule ``fp8_fp4_paged_sparse_mqa_logits`` needs,
 a consumer scores only those blocks out of the index-K pool."""

@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Unified multi-backend / multi-platform operator contract (RFC #29630, #26426).
 
 :class:`BaseFusedOp` is the single operator abstraction of the unified

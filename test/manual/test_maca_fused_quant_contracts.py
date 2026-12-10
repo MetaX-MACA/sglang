@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Real Python adapter checks; vendor arithmetic is replaced at its boundary."""
 
 import unittest

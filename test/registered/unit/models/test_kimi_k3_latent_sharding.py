@@ -1,3 +1,4 @@
+# Copyright (c) 2026 MetaX Integrated Circuits (Shanghai) Co., Ltd. All rights reserved.
 """Regression coverage for the K3 latent weight replication memory regression."""
 
 import tempfile

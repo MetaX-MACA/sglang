@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """Which physical slots the MoE weight loaders fill; no server, no model loading."""
 
 from sglang.test.ci.ci_register import register_cpu_ci

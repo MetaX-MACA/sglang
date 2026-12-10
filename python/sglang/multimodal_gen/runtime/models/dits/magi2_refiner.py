@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 """MAGI-2's 30-layer refiner DiT: one residual stream, dense GQA attention with
 output gating, dense swiglu7 MLP, and block-window local attention in every layer.

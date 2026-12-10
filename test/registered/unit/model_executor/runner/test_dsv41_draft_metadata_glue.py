@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 """The DSpark draft runner's metadata prep through the glue graph. Only a backend that declares its prep host-free accepts it
 (the DSV4 backend, then taking the draft block's extend lengths from device
 constants), and the runner hands the graph the registry's out_cache_loc slot instead

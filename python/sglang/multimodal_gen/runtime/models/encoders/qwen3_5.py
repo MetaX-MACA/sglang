@@ -1,3 +1,4 @@
+# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
 # Adapted from the Transformers Qwen3.5 text model (Apache-2.0).
