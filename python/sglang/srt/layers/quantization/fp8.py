@@ -398,6 +398,8 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return NPUMXFP8LinearMethod(self)
+            if prefix and not getattr(layer, "prefix", ""):
+                layer._fp8_prefix = prefix
             return Fp8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
             if is_layer_skipped(
@@ -557,30 +559,49 @@ def _requant_fp8_32_to_128(
 
 
 def _dequant_fp8_block_activation(xq: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Best-effort dequant of a pre-quantized activation tuple to bf16.
+    """Dequantize scalar, per-token or per-32/128-group scales to bf16.
 
-    Fused operators may hand Fp8LinearMethod a (q, scale) pair whose scale is
-    per-tensor, per-token, per-32-group or per-128-group; this helper only
-    needs to recover the values so they can be requantized at 128 groups.
+    Group scales use logical shape [..., groups] or [tokens, groups],
+    regardless of storage strides. Legacy [groups, tokens] scales are only
+    accepted when their shape is unambiguous; square shapes are token-major.
+    Packed integer scales must be decoded by their producer first.
     """
+    if xq.ndim < 1 or xq.shape[-1] == 0:
+        raise ValueError("FP8 activation must have a non-empty last dimension")
+    if scale.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        raise ValueError(f"Unsupported FP8 activation scale dtype: {scale.dtype}")
     xs = scale.detach().float()
-    m = xq.shape[0] if xq.ndim > 1 else 1
     k = xq.shape[-1]
-    if xs.ndim == 2 and xs.stride(0) == 1 and xs.stride(1) == m:
-        xs = xs.t()
-    if xs.ndim == 2 and xs.shape[0] == k // 32 and xs.shape[1] == m:
-        xs = xs.t()
+    m = xq.numel() // k
+    token_shape = tuple(xq.shape[:-1])
     if xs.numel() == 1:
         mul = xs.reshape(1, 1)
-    elif xs.numel() == m:
-        mul = xs.reshape(-1, 1)
-    elif xs.numel() == m * (k // 128):
-        mul = xs.reshape(m, k // 128).repeat_interleave(128, dim=1)[:, :k]
-    elif xs.numel() == m * (k // 32):
-        mul = xs.reshape(m, k // 32).repeat_interleave(32, dim=1)[:, :k]
+    elif tuple(xs.shape) in (token_shape, token_shape + (1,), (m,), (m, 1)):
+        mul = xs.reshape(m, 1)
     else:
-        mul = xs.reshape(1, 1)
-    return (xq.detach().float() * mul).to(torch.bfloat16)
+        # Prefer canonical logical shapes before considering legacy transposes.
+        group_size = None
+        for group in (128, 32):
+            groups = (k + group - 1) // group
+            if tuple(xs.shape) in (token_shape + (groups,), (m, groups)):
+                group_size = group
+                break
+        if group_size is None:
+            for group in (128, 32):
+                groups = (k + group - 1) // group
+                if tuple(xs.shape) == (groups, m):
+                    xs = xs.t()
+                    group_size = group
+                    break
+        if group_size is None:
+            raise ValueError(
+                f"Unsupported FP8 activation scale shape {tuple(scale.shape)} "
+                f"for activation shape {tuple(xq.shape)}"
+            )
+        groups = (k + group_size - 1) // group_size
+        mul = xs.reshape(m, groups).repeat_interleave(group_size, dim=1)[:, :k]
+    out = xq.detach().float().reshape(m, k) * mul
+    return out.reshape(xq.shape).to(torch.bfloat16)
 
 
 class Fp8LinearMethod(LinearMethodBase):
@@ -1280,7 +1301,7 @@ class Fp8LinearMethod(LinearMethodBase):
             or getattr(layer, "keep_plain_weight_layout", False)
         ):
             return
-        prefix = getattr(layer, "prefix", "")
+        prefix = getattr(layer, "prefix", "") or getattr(layer, "_fp8_prefix", "")
         if not _fp8_128_enabled(prefix):
             return
         weight = getattr(layer, "weight", None)
