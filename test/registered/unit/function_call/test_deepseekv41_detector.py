@@ -331,6 +331,112 @@ class TestDeepSeekV41ParameterGrammar(CustomTestCase):
         )
 
 
+class TestDeepSeekV41IncrementalStreaming(CustomTestCase):
+    """Verify incremental argument streaming, truncation recovery, and degraded XML."""
+
+    def setUp(self):
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="write_file",
+                    description="Write file",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                        },
+                    },
+                ),
+            ),
+            Tool(
+                type="function",
+                function=Function(
+                    name="Bash",
+                    description="Run shell command",
+                    parameters={
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                    },
+                ),
+            ),
+        ]
+
+    def _run_stream(self, text: str, chunk_size: int):
+        det = DeepSeekV41Detector()
+        normal = ""
+        calls = []
+        arg_chunks = {}
+        for i in range(0, len(text), chunk_size):
+            r = det.parse_streaming_increment(text[i : i + chunk_size], self.tools)
+            normal += r.normal_text
+            for c in r.calls:
+                calls.append(c)
+                if c.parameters:
+                    arg_chunks[c.tool_index] = arg_chunks.get(c.tool_index, 0) + 1
+        r_end = det.finish(self.tools)
+        normal += r_end.normal_text
+        for c in r_end.calls:
+            calls.append(c)
+            if c.parameters:
+                arg_chunks[c.tool_index] = arg_chunks.get(c.tool_index, 0) + 1
+        return normal, _assemble(calls), arg_chunks
+
+    def test_long_string_argument_streams_incrementally(self):
+        body = '# Chapter\nLine with "quotes" \\ slash and 中文。\n' * 300
+        text = (
+            f"<{DSML} calls>\n"
+            f'<{DSML} invoke name="write_file">\n'
+            f'<{DSML} parameter name="path" string="true">/tmp/a.md</{DSML} parameter>\n'
+            f'<{DSML} parameter name="content" string="true">{body}</{DSML} parameter>\n'
+            f"</{DSML} invoke>\n</{DSML} calls>"
+        )
+        normal, assembled, arg_chunks = self._run_stream(text, chunk_size=32)
+        self.assertEqual(normal, "")
+        self.assertEqual(
+            assembled, [("write_file", {"path": "/tmp/a.md", "content": body})]
+        )
+        self.assertGreater(arg_chunks[0], 100)
+
+    def test_truncation_mid_parameter_preserves_valid_tool_call(self):
+        text = (
+            f"<{DSML} calls>\n"
+            f'<{DSML} invoke name="write_file">\n'
+            f'<{DSML} parameter name="path" string="true">/tmp/a.md</{DSML} parameter>\n'
+            f'<{DSML} parameter name="content" string="true">partial body</｜DS'
+        )
+        normal, assembled, _ = self._run_stream(text, chunk_size=7)
+        self.assertEqual(normal, "")
+        self.assertEqual(
+            assembled, [("write_file", {"path": "/tmp/a.md", "content": "partial body"})]
+        )
+
+    def test_degraded_bare_xml_parsed_without_leaking_tags(self):
+        text = (
+            'Running tests.\n\n'
+            '<Bash"> <parameter name="command" string="true">pytest -q</parameter></invoke>'
+        )
+        for cs in (1, 3, 7, 1000):
+            with self.subTest(chunk_size=cs):
+                normal, assembled, _ = self._run_stream(text, chunk_size=cs)
+                self.assertEqual(normal, "Running tests.")
+                self.assertEqual(assembled, [("Bash", {"command": "pytest -q"})])
+        ns = DeepSeekV41Detector().detect_and_parse(text, self.tools)
+        self.assertEqual(ns.normal_text, "Running tests.")
+        self.assertEqual(len(ns.calls), 1)
+        self.assertEqual(ns.calls[0].name, "Bash")
+        self.assertEqual(json.loads(ns.calls[0].parameters), {"command": "pytest -q"})
+
+    def test_normal_prose_with_angle_brackets_not_swallowed(self):
+        text = "Use <Bash> to run tests when a < b."
+        for cs in (1, 3, 7, 1000):
+            with self.subTest(chunk_size=cs):
+                normal, assembled, _ = self._run_stream(text, chunk_size=cs)
+                self.assertEqual(normal, text)
+                self.assertEqual(assembled, [])
+
+
 if __name__ == "__main__":
     import unittest
 
