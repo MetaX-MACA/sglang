@@ -4340,11 +4340,15 @@ class DeepseekV4Model(nn.Module):
                 ):
                     # CP gathers the MoE input across ranks, so its per-token ids
                     # cannot be selected with this rank's local tail indices.
-                    input_ids_global = (
-                        tail.global_rows(forward_batch.input_ids)
-                        if tail.cp_metadata is not None
-                        else tail.rows(input_ids_global)
-                    )
+                    if tail.cp_metadata is not None:
+                        input_ids_global = tail.global_rows(forward_batch.input_ids)
+                        if getattr(self.config, "vision_n_layers", 0) > 0:
+                            input_ids_global = input_ids_global.masked_fill(
+                                input_ids_global >= MM_PAD_SHIFT_VALUE,
+                                self.config.image_token_id,
+                            )
+                    else:
+                        input_ids_global = tail.rows(input_ids_global)
                 positions = tail.positions
                 if hash_ids is not None:
                     hash_ids = tail.rows(hash_ids)
