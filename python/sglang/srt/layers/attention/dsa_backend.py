@@ -3559,6 +3559,12 @@ class DeepseekSparseAttnBackend(
             # helpers keep them aligned); fall back to full-width compute if
             # they ever diverge.
             topk_length = None
+        if (
+            topk_length is not None
+            and self.dsa_index_topk is not None
+            and page_table_1.shape[-1] < self.dsa_index_topk
+        ):
+            topk_length = topk_length.clamp(max=page_table_1.shape[-1])
 
         vendor_kwargs = {}
         if is_maca() and get_bool_env_var("MX_ENABLE_FLASH_MLA_OPT", default="false"):
