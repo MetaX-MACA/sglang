@@ -1737,6 +1737,26 @@ class Req(ReqDllmMixin):
             max_len_tail_str + max(new_accepted_len - 1, 0), len(self.output_ids)
         )
 
+    def _is_in_reasoning_phase(self) -> bool:
+        """True while a thinking-enabled request with a configured think-end
+        terminator has not yet closed its reasoning block."""
+        return (
+            self.require_reasoning
+            and not self._is_reasoning_over
+            and self._think_end_matcher is not None
+        )
+
+    def _stop_str_search_start(self) -> int:
+        """Earliest output_ids index eligible for user stop_strs / stop_regex matching.
+
+        When thinking is enabled and has ended, only post-think content tokens
+        (from ``self.reasoning_tokens`` onward) may trigger stop strings so a
+        mention of the stop string inside ``<think>`` cannot fire.
+        """
+        if self.require_reasoning and self._is_reasoning_over:
+            return min(self.reasoning_tokens, len(self.output_ids))
+        return 0
+
     def tail_str(self, new_accepted_len: int = 1) -> str:
         # Check stop strings and stop regex patterns together
         if (
@@ -1744,8 +1764,15 @@ class Req(ReqDllmMixin):
             and len(self.sampling_params.stop_regex_strs) == 0
         ):
             return ""
+        if self._is_in_reasoning_phase():
+            return ""
 
-        tail_len = self._stop_match_tail_len(new_accepted_len)
+        search_start = self._stop_str_search_start()
+        avail = len(self.output_ids) - search_start
+        if avail <= 0:
+            return ""
+
+        tail_len = min(self._stop_match_tail_len(new_accepted_len), avail)
         return self.tokenizer.decode(self.output_ids[-tail_len:])
 
     def check_match_stop_str_prefix(self) -> bool:
@@ -1782,7 +1809,13 @@ class Req(ReqDllmMixin):
         matched_eos = False
 
         for i, token_id in enumerate(new_accepted_tokens):
-            if self.sampling_params.stop_token_ids:
+            matched_pos = len(self.output_ids) - len(new_accepted_tokens) + i
+            in_reasoning_at_token = self._is_in_reasoning_phase() or (
+                self.require_reasoning
+                and self._is_reasoning_over
+                and matched_pos < self.reasoning_tokens
+            )
+            if self.sampling_params.stop_token_ids and not in_reasoning_at_token:
                 matched_eos |= token_id in self.sampling_params.stop_token_ids
             if self.eos_token_ids:
                 matched_eos |= token_id in self.eos_token_ids
@@ -1792,7 +1825,6 @@ class Req(ReqDllmMixin):
                     matched_eos |= token_id in self.tokenizer.additional_stop_token_ids
             if matched_eos:
                 self.finished_reason = FINISH_MATCHED_TOKEN(matched=token_id)
-                matched_pos = len(self.output_ids) - len(new_accepted_tokens) + i
                 self.finished_len = matched_pos + 1
                 return True
 
@@ -1812,7 +1844,9 @@ class Req(ReqDllmMixin):
                 return stop_str in text
             return re.search(stop_regex, text) is not None
 
-        tail_len = self._stop_match_tail_len(new_accepted_len)
+        search_start = self._stop_str_search_start()
+        avail = len(self.output_ids) - search_start
+        tail_len = min(self._stop_match_tail_len(new_accepted_len), max(avail, 0))
         start = len(self.output_ids) - tail_len
         token_window = self.output_ids[start:]
 
@@ -1831,13 +1865,25 @@ class Req(ReqDllmMixin):
             len(self.sampling_params.stop_strs) > 0
             or len(self.sampling_params.stop_regex_strs) > 0
         ):
+            if self._is_in_reasoning_phase():
+                return False
+
             tail_str = self.tail_str(new_accepted_len)
+            if not tail_str and self.require_reasoning and self._is_reasoning_over:
+                return False
+            # Do not scan self.decoded_text when thinking was active because it
+            # includes the <think> reasoning prefix where stop_strs are ignored.
+            check_full_decoded = not (
+                self.require_reasoning and self._is_reasoning_over
+            )
 
             # Check stop strings
             if len(self.sampling_params.stop_strs) > 0:
                 for stop_str in self.sampling_params.stop_strs:
                     stop_str_in_tail = stop_str in tail_str
-                    if stop_str_in_tail or stop_str in self.decoded_text:
+                    if stop_str_in_tail or (
+                        check_full_decoded and stop_str in self.decoded_text
+                    ):
                         self.finished_reason = FINISH_MATCHED_STR(matched=stop_str)
                         if stop_str_in_tail:
                             self.finished_len = self._locate_str_stop_finished_len(

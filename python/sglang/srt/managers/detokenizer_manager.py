@@ -80,6 +80,8 @@ class DecodeStatus:
     decode_ids: List[int]
     surr_offset: int
     read_offset: int
+    # Initial read_offset where generated output tokens start inside decode_ids.
+    init_read_offset: int = 0
     # Offset that's sent to tokenizer for incremental update.
     sent_offset: int = 0
     decoded_text_len: int = dataclasses.field(init=False)
@@ -188,7 +190,11 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             self.soft_watchdog.feed()
 
     def trim_matched_stop(
-        self, output: Union[str, List[int]], finished_reason: Dict, no_stop_trim: bool
+        self,
+        output: Union[str, List[int]],
+        finished_reason: Dict,
+        no_stop_trim: bool,
+        search_start: int = 0,
     ):
         if not finished_reason:
             return output
@@ -201,7 +207,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
         # Trim stop str.
         if isinstance(matched, str) and isinstance(output, str):
-            pos = output.find(matched)
+            pos = output.find(matched, search_start)
             if pos == -1:
                 return output
             end = pos + len(matched)
@@ -317,6 +323,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                     ),
                     surr_offset=0,
                     read_offset=recv_obj.read_offsets[i],
+                    init_read_offset=recv_obj.read_offsets[i],
                 )
                 self.decode_status[rid] = s
             else:
@@ -411,10 +418,38 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 del self.decode_status[rid]
 
             # Finished: materialize once, trim the matched stop, emit the tail.
+            # When reasoning was active, skip past the reasoning prefix so a stop
+            # string mentioned inside <think> is not mistaken for the matched stop.
+            search_start = 0
+            finished_reason = recv_obj.finished_reasons[i]
+            if (
+                isinstance(finished_reason, dict)
+                and isinstance(finished_reason.get("matched"), str)
+                and recv_obj.reasoning_tokens is not None
+                and i < len(recv_obj.reasoning_tokens)
+                and recv_obj.reasoning_tokens[i] > 0
+            ):
+                reasoning_end_idx = s.init_read_offset + recv_obj.reasoning_tokens[i]
+                if reasoning_end_idx <= len(s.decode_ids):
+                    skip_sp = recv_obj.skip_special_tokens[i]
+                    spaces_sp = recv_obj.spaces_between_special_tokens[i]
+                    surr_prefix = self.tokenizer.decode(
+                        s.decode_ids[: s.init_read_offset],
+                        skip_special_tokens=skip_sp,
+                        spaces_between_special_tokens=spaces_sp,
+                    )
+                    with_reasoning = self.tokenizer.decode(
+                        s.decode_ids[:reasoning_end_idx],
+                        skip_special_tokens=skip_sp,
+                        spaces_between_special_tokens=spaces_sp,
+                    )
+                    search_start = max(0, len(with_reasoning) - len(surr_prefix))
+
             output_str = self.trim_matched_stop(
                 s.get_decoded_text() + new_text,
-                recv_obj.finished_reasons[i],
+                finished_reason,
                 recv_obj.no_stop_trim[i],
+                search_start=search_start,
             )
             incremental_output = output_str[s.sent_offset :]
             s.sent_offset = len(output_str)
