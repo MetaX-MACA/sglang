@@ -210,8 +210,8 @@ class KDAKernelDispatcher:
 
             self.extend_kernel = FlashKDAKernel()
         elif prefill_backend.is_flashinfer():
-            if not is_cuda():
-                raise ValueError("KDA FlashInfer prefill backend requires CUDA")
+            if not (is_cuda() or get_platform().is_maca):
+                raise ValueError("KDA FlashInfer prefill backend requires CUDA or MACA")
             from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
                 FlashInferKDAPrefillKernel,
             )

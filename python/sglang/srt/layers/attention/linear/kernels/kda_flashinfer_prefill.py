@@ -1,4 +1,4 @@
-"""FlashInfer 0.7 CuTe DSL KDA prefill with radix-cache checkpoints."""
+"""FlashInfer KDA prefill with radix-cache checkpoints on CUDA and MACA."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from sglang.kernels.ops.attention.kda_input_pack import contiguous_kda_inputs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
+from sglang.srt.utils.device import is_maca
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
@@ -79,14 +80,20 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
     supports_safe_gate = True
 
     def __init__(self):
-        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        maca = is_maca()
+        self._backend = "flashkda" if maca else "cute-dsl"
+        if not maca and torch.cuda.get_device_capability() not in (
+            (10, 0),
+            (10, 3),
+        ):
             raise ValueError("FlashInfer KDA prefill requires SM100 or SM103")
         from flashinfer import kda
 
         self._recurrent_kda = kda.recurrent_kda
-        # Older FlashInfer installations retain the eager BCG break.
-        self.prefill_graph_wrapper_cls = getattr(
-            kda, "RecurrentKDAPrefillWrapper", None
+        # The graph wrapper has no backend selector. Use the eager graph
+        # break on MACA to ensure recurrent_kda receives backend="flashkda".
+        self.prefill_graph_wrapper_cls = (
+            None if maca else getattr(kda, "RecurrentKDAPrefillWrapper", None)
         )
 
     def decode(self, *args, **kwargs):
@@ -156,7 +163,7 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
             checkpoint_every_n_tokens=(
                 state_checkpoint_every_n_tokens if needs_checkpoint else 0
             ),
-            backend="cute-dsl",
+            backend=self._backend,
         )
         if needs_checkpoint:
             kwargs["track_state"][track_ssm_h_batch_src] = checkpoints.float()
