@@ -1028,9 +1028,11 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
+        # Reserve guard rows past max_position_embeddings so speculative
+        # lookahead windows at the context boundary cannot fault RoPE loads.
         freqs_cis = precompute_freqs_cis(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=config.max_position_embeddings + 64,
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),

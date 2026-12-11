@@ -28,6 +28,7 @@ struct FusedQKRopeParams {
   uint32_t num_q_heads;
   uint32_t num_k_heads;
   uint32_t batch_size;
+  int64_t max_pos;
 };
 
 template <bool kUsePDL, bool kInverse, typename IndexType>
@@ -43,7 +44,7 @@ __global__ __launch_bounds__(kBlockSize, 16)  //
   const auto& [
     q, k, freqs_cis, positions, //
     q_stride_batch, k_stride_batch, q_stride_head, k_stride_head, //
-    num_q_heads, num_k_heads, batch_size
+    num_q_heads, num_k_heads, batch_size, max_pos
   ] = param;
 
   const auto num_total_heads = num_q_heads + num_k_heads;
@@ -51,7 +52,9 @@ __global__ __launch_bounds__(kBlockSize, 16)  //
   const auto batch_id = global_warp_id / num_total_heads;
   if (batch_id >= batch_size) return;
 
-  const auto position = static_cast<const IndexType*>(positions)[batch_id];
+  auto position = static_cast<int64_t>(static_cast<const IndexType*>(positions)[batch_id]);
+  if (position < 0) position = 0;
+  if (position >= max_pos) position = max_pos - 1;
   const auto is_q = head_id < num_q_heads;
   const auto local_head = is_q ? head_id : (head_id - num_q_heads);
   const auto stride_batch = is_q ? q_stride_batch : k_stride_batch;
@@ -155,6 +158,7 @@ struct FusedQKRopeKernel {
         .num_q_heads = num_q_heads,
         .num_k_heads = num_k_heads,
         .batch_size = batch_size,
+        .max_pos = static_cast<int64_t>(freqs_cis.size(0)),
     };
 
     // dispatch: {inverse} x {pos_i32}

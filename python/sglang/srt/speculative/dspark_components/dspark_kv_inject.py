@@ -54,6 +54,11 @@ class TargetHiddenKvInjector:
         device = self.model_runner.device
         cache_loc = cache_loc.to(device=device, dtype=torch.int64, non_blocking=True)
         positions = positions.to(device=device, dtype=torch.int64, non_blocking=True)
+        max_pos = getattr(
+            getattr(self.model_runner, "model_config", None), "context_len", None
+        )
+        if max_pos is not None and max_pos > 0:
+            positions = positions.clamp(0, max_pos - 1)
         target_hidden = target_hidden.to(device=device, non_blocking=True)
         n_real = positions.shape[0]
         if target_hidden.shape[0] > n_real:
@@ -239,16 +244,27 @@ class TargetHiddenKvInjector:
                     commit_lens=commit_lens,
                     stride=stride,
                 )
+            positions = inject_layout.positions
+            max_pos = getattr(
+                getattr(self.model_runner, "model_config", None), "context_len", None
+            )
+            if max_pos is not None and max_pos > 0:
+                positions = positions.clamp(0, max_pos - 1)
             with torch.inference_mode():
                 self.draft_model.write_target_hidden_kv(
                     main_hidden=hidden.reshape(-1, hidden.shape[-1]),
                     swa_loc=inject_layout.swa_loc,
-                    positions=inject_layout.positions,
+                    positions=positions,
                     pool=pool,
                 )
             return
 
         positions_2d = prefix_lens.unsqueeze(1) + self._block_pos_offsets
+        max_pos = getattr(
+            getattr(self.model_runner, "model_config", None), "context_len", None
+        )
+        if max_pos is not None and max_pos > 0:
+            positions_2d = positions_2d.clamp(0, max_pos - 1)
         verify_cache_loc = self.ids_for(kv_loc_plan)
         verify_cache_loc_2d = verify_cache_loc.view(bs, stride)
         self.inject_target_hidden(

@@ -796,6 +796,9 @@ def alloc_verify_window(
     prefix_lens = batch.seq_lens
     verify_w = verify_num_draft_tokens
     positions_2d = prefix_lens.unsqueeze(1) + block_pos_offsets
+    max_pos = getattr(getattr(model_runner, "model_config", None), "context_len", None)
+    if max_pos is not None and max_pos > 0:
+        positions_2d = positions_2d.clamp(0, max_pos - 1)
     verify_cache_loc = assign_extend_cache_locs_func(
         req_pool_indices=batch.req_pool_indices,
         req_to_token=model_runner.req_to_token_pool.req_to_token,
