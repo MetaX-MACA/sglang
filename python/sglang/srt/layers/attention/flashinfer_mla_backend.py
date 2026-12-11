@@ -288,7 +288,6 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             and get_disagg().disaggregation_mode != "decode"
             and not get_schedule().disable_chunked_prefix_cache
             and not get_exec().kernel.flashinfer_mla_disable_ragged
-            and not self.mla_kv_cache_store_int8
         )
 
         # Allocate buffers

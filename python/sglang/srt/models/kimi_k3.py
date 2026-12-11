@@ -119,6 +119,10 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_context import (
+    get_kv_layers,
+    get_token_to_kv_pool,
+)
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
@@ -2834,6 +2838,20 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     # Kimi-K3.1 DSA layers (K3 has no indexer)
     dsa_decode_absorb_under_indexer = True
     dcp_v_preproject = True
+
+    def _get_mla_kv_buffer(self, kv_indices, dst_dtype, forward_batch):
+        pool = get_token_to_kv_pool()
+        mla_pool = getattr(pool, "full_kv_pool", pool)
+        if getattr(mla_pool, "mla_kv_cache_store_int8", False):
+            # Use the layer router to wait for HiCache load-back before decoding
+            # packed INT8 rows at the already translated physical indices.
+            kv_a, k_pe = (
+                get_kv_layers()
+                .read(self.attn_mha.layer_id)
+                .read_mla(self.attn_mha, kv_indices, dst_dtype)
+            )
+            return kv_a.squeeze(1), k_pe
+        return super()._get_mla_kv_buffer(kv_indices, dst_dtype, forward_batch)
 
     def __init__(
         self,
