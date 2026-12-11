@@ -750,7 +750,8 @@ def mhc_pre_gemm_sqrsum_splitk_kernel(
 
                 for jj in T.serial(hidden_block // 4):
                     for i, j in T.Parallel(token_block, 4):
-                        v = x_f[i, jj * 4 + j]
+                        # Keep the reduction independent of the GEMM fragment layout.
+                        v = T.float32(x_smem[i, jj * 4 + j])
                         sq_part4[i, j] += v * v
 
                 T.gemm(

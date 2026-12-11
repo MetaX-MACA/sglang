@@ -960,6 +960,7 @@ class Ernie5_5_MoeForCausalLM(nn.Module):
         check_supported_deployment(config)
         self.config = config
         self.quant_config = quant_config
+        self.enable_dequant_bf16 = envs.MX_ENABLE_DEQUANT_BF16.get()
         self.pp_group = get_parallel().pp_group
         self.model = Ernie5_5Model(config, quant_config, add_prefix("model", prefix))
         if self.pp_group.is_last_rank:

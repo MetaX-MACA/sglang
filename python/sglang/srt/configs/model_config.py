@@ -880,6 +880,18 @@ class ModelConfig:
             self.is_fp4_experts = True
             logger.info("Detected MiMo-V2 mxfp4 routed-expert layout.")
 
+
+        if is_ernie5_5(self.hf_config) and routed_experts_quant_method is None:
+            from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
+
+            detected = try_detect_fp4_experts(self.model_path)
+            if detected is not None:
+                self.is_fp4_experts = detected
+                logger.info(
+                    "Auto-detected ERNIE routed-expert layout: is_fp4_experts=%s",
+                    self.is_fp4_experts,
+                )
+
         # DSV4 mxfp4 layout applies only when the ckpt does not opt in above.
         if is_deepseek_v4(self.hf_config) and routed_experts_quant_method is None:
             self.is_fp4_experts = envs.SGLANG_DSV4_FP4_EXPERTS.get()
