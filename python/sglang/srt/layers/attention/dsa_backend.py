@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
     Dict,
@@ -132,6 +133,24 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.spec_info import SpecInput
 
 
+@lru_cache(maxsize=None)
+def _support_fp8_mma(device_index: int = 0) -> bool:
+    # MACA3.10 renumbered C600U's computation capacity; treat sm_87/88/89 as
+    # C600U FP8-MMA, and keep sm_80/86 (C500/C600) as known but non-FP8.
+    # Ref: sw-wiki C500 chip ISA version table (SKU and DID decouple solution)
+    # and deepgemm: 80) C500, 86) C600, 87|88|89) C600U, 90) H200.
+    major, minor = torch.cuda.get_device_capability(device_index)
+    arch = major * 10 + minor
+    known_sms = (80, 86, 87, 88, 89)
+    fp8_mma_sms = (87, 88, 89)
+    if arch not in known_sms:
+        supported = ", ".join(f"sm_{cc}" for cc in known_sms)
+        raise RuntimeError(
+            f"Unsupported GPU architecture: sm_{arch}, supported: {supported}"
+        )
+    return arch in fp8_mma_sms
+
+
 def _dequantize_selected_kv_cache(
     kv_cache: torch.Tensor, page_table_1: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -148,6 +167,32 @@ def _dequantize_selected_kv_cache(
         valid, local_indices, torch.full_like(local_indices, -1)
     )
     return selected, local_indices.view_as(page_table_1)
+
+
+def _dequantize_selected_kv_cache_for_flashmla_kv(
+    kv_cache: torch.Tensor, page_table_1: torch.Tensor, page_size: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    selected_kv_cache, local_page_table = _dequantize_selected_kv_cache(
+        kv_cache, page_table_1
+    )
+    num_tokens = selected_kv_cache.shape[0]
+    padding = (-num_tokens) % page_size
+    if padding:
+        selected_kv_cache = torch.cat(
+            [
+                selected_kv_cache,
+                selected_kv_cache.new_zeros(
+                    (padding, *selected_kv_cache.shape[1:])
+                ),
+            ],
+            dim=0,
+        )
+    return (
+        selected_kv_cache.view(
+            -1, page_size, 1, selected_kv_cache.shape[-1]
+        ),
+        local_page_table,
+    )
 
 
 def prepare_kv_for_attention(
@@ -3439,6 +3484,22 @@ class DeepseekSparseAttnBackend(
         topk_length = None
         if dcp_partial:
             page_table_1, topk_length = dcp_localize_compact(page_table_1)
+
+        # FP8 KV store on a device without FP8-MMA support (MACA C500/C600):
+        # dequantize only the selected KV rows to bf16 for FlashMLA.
+        kv_cache_is_fp8 = self.dsa_kv_cache_is_quantized
+        if self.dsa_kv_cache_store_fp8 and not _support_fp8_mma(
+            torch.cuda.current_device()
+        ):
+            kv_cache, page_table_1 = _dequantize_selected_kv_cache_for_flashmla_kv(
+                kv_cache, page_table_1, self.physical_page_size
+            )
+            kv_cache_is_fp8 = False
+
+        if kv_cache_is_fp8:
+            # MACA's packed FP8 sparse-decode consumes the absorbed NoPE query.
+            q_all = q_all[..., : self.kv_lora_rank]
+
         if target_q_heads != num_q_heads:
             q_input = q_all.new_zeros(
                 q_all.shape[0], q_all.shape[1], target_q_heads, q_all.shape[3]
@@ -3449,7 +3510,7 @@ class DeepseekSparseAttnBackend(
 
         assert self.physical_page_size == 64, "only page size 64 is supported"
 
-        kv_cache = kv_cache.view(-1, self.physical_page_size, 1, self.kv_cache_dim)
+        kv_cache = kv_cache.view(-1, self.physical_page_size, 1, kv_cache.shape[-1])
         indices = page_table_1.unsqueeze(1)
         assert indices.shape[-1] == self.dsa_index_topk
         kwargs = {}
@@ -3471,7 +3532,7 @@ class DeepseekSparseAttnBackend(
             block_table=torch.empty(
                 (q_all.shape[0], 0), dtype=torch.int32, device=q_all.device
             ),
-            is_fp8_kvcache=self.dsa_kv_cache_is_quantized,
+            is_fp8_kvcache=kv_cache_is_fp8,
             **kwargs,
         )
         o = o[:, :, :num_q_heads, :]
