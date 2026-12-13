@@ -43,6 +43,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     get_embedding_tp_kwargs,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.models.deepseek_common.online_rotation import (
+    build_rotation,
+    get_online_rotation_module_config,
+)
 from sglang.srt.models.deepseek_common.utils import enable_nextn_moe_bf16_cast_to_fp8
 from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV3ForCausalLM
 from sglang.srt.models.utils import WeightsMapper
@@ -140,6 +144,13 @@ class DeepseekModelNextN(nn.Module):
 
         self.shared_head = nn.Module()
         self.shared_head.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        rotation_config = get_online_rotation_module_config(
+            config,
+            f"model.layers.{config.num_hidden_layers}.shared_head.prenorm_hadamard_rotation",
+        )
+        self.shared_head.prenorm_hadamard_rotation = (
+            build_rotation(rotation_config) if rotation_config is not None else None
+        )
 
     def embed_input_ids(
         self, input_ids: torch.Tensor, forward_batch: ForwardBatch
@@ -236,9 +247,24 @@ class DeepseekModelNextN(nn.Module):
                 )
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
             if not forward_batch.forward_mode.is_idle():
-                hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.shared_head.norm
-                )
+                rotation = self.shared_head.prenorm_hadamard_rotation
+                if rotation is not None:
+                    stream = residual_batch.stream_of(forward_batch)
+                    hidden_states, residual = stream.export(hidden_states)
+                    if stream.pending is None:
+                        if residual is not None:
+                            hidden_states = hidden_states + residual
+                    else:
+                        hidden_states = stream.pending.update.update(
+                            hidden_states, residual
+                        )
+                    forward_batch.residual_stream = None
+                    hidden_states = rotation(hidden_states)
+                    hidden_states = self.shared_head.norm(hidden_states)
+                else:
+                    hidden_states = residual_batch.final_norm(
+                        hidden_states, forward_batch, self.shared_head.norm
+                    )
 
             index_topk_share.update(topk_indices)
             index_topk_share.publish()

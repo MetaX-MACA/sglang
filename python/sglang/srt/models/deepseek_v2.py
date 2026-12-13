@@ -185,6 +185,10 @@ from sglang.srt.models.deepseek_common.attention_forward_methods import (
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
+from sglang.srt.models.deepseek_common.online_rotation import (
+    build_rotation,
+    get_online_rotation_module_config,
+)
 from sglang.srt.models.deepseek_common.utils import (
     _get_llama_4_scaling,
     _is_block_scale_fp8,
@@ -3012,6 +3016,15 @@ class DeepseekV2Model(nn.Module):
         else:
             self.norm = PPMissingLayer(return_tuple=True)
 
+        rotation_config = get_online_rotation_module_config(
+            config, add_prefix("prenorm_hadamard_rotation", prefix)
+        )
+        self.prenorm_hadamard_rotation = (
+            build_rotation(rotation_config)
+            if rotation_config is not None and self.pp_group.is_last_rank
+            else None
+        )
+
         self.gemm_output_zero_allocator_size = 0
         if (
             _use_aiter_gfx95
@@ -3242,9 +3255,24 @@ class DeepseekV2Model(nn.Module):
         else:
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
             if not forward_batch.forward_mode.is_idle():
-                hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.norm
-                )
+                rotation = self.prenorm_hadamard_rotation
+                if rotation is not None:
+                    stream = residual_batch.stream_of(forward_batch)
+                    hidden_states, residual = stream.export(hidden_states)
+                    if stream.pending is None:
+                        if residual is not None:
+                            hidden_states = hidden_states + residual
+                    else:
+                        hidden_states = stream.pending.update.update(
+                            hidden_states, residual
+                        )
+                    forward_batch.residual_stream = None
+                    hidden_states = rotation(hidden_states)
+                    hidden_states = self.norm(hidden_states)
+                else:
+                    hidden_states = residual_batch.final_norm(
+                        hidden_states, forward_batch, self.norm
+                    )
 
         if len(aux_hidden_states) == 0:
             return hidden_states
