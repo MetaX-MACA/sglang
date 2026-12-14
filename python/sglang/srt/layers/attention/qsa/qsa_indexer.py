@@ -35,6 +35,7 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.utils import is_npu
+from sglang.srt.utils.device import is_maca
 
 _is_npu = is_npu()
 
@@ -430,7 +431,11 @@ class QSAIndexer(MultiPlatformOp):
             sin,
             self.rotary_emb.is_neox_style,
         )
-        return torch.cat([rotated, tensor[..., rotary_dim:]], dim=-1)
+        tail = tensor[..., rotary_dim:]
+        if is_maca() and tensor.dtype == torch.bfloat16:
+            # Avoid MACA's non-contiguous BF16 cat kernel on partial RoPE views.
+            tail = tail.contiguous()
+        return torch.cat([rotated, tail], dim=-1)
 
     def select_prefill_tokens(
         self,
