@@ -208,6 +208,7 @@ def _sparse_gqa_chunk_prefill(
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     SLOT_INDICES: tl.constexpr,
+    SPLIT_FP8: tl.constexpr = False,
 ):
     """One query row x one KV head group over its ``topk`` selected tokens.
 
@@ -232,22 +233,29 @@ def _sparse_gqa_chunk_prefill(
     row_topk = tl.minimum(topk, visible)
     row_limit = tl.minimum(topk, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
     offs_h = tl.arange(0, BLOCK_M)
-    offs_d = tl.arange(0, HEAD_DIM)
-    q_values = tl.load(
-        q
-        + query * sq_m
-        + (group * GROUP_SIZE + offs_h[:, None]) * sq_h
-        + offs_d[None, :] * sq_d,
-        mask=(offs_h < GROUP_SIZE)[:, None],
-        other=0.0,
-    )
-    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    # Tile the head dimension to limit live registers in the paged FP8 loop.
+    TILE_D: tl.constexpr = 64 if SPLIT_FP8 else HEAD_DIM
+    PARTS: tl.constexpr = HEAD_DIM // TILE_D
+    qs = ()
+    accumulators = ()
+    for i in tl.static_range(PARTS):
+        offs_d = tl.arange(0, TILE_D) + i * TILE_D
+        q_values = tl.load(
+            q
+            + query * sq_m
+            + (group * GROUP_SIZE + offs_h[:, None]) * sq_h
+            + offs_d[None, :] * sq_d,
+            mask=(offs_h < GROUP_SIZE)[:, None],
+            other=0.0,
+        )
+        q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+        qs += (q_values,)
+        accumulators += (tl.zeros([BLOCK_M, TILE_D], tl.float32),)
     k_base = k + k_start * sk_n + group * sk_h
     v_base = v + k_start * sv_n + group * sv_h
     idx_row = indices + query * si_m + group * si_g
     max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
     normalizer = tl.zeros([BLOCK_M], tl.float32)
-    accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
     offs_n = tl.arange(0, BLOCK_N)
     for start in range(0, row_limit, BLOCK_N):
         current = start + offs_n
@@ -256,38 +264,63 @@ def _sparse_gqa_chunk_prefill(
         if SLOT_INDICES:
             # 64-bit: slot * sk_n overflows int32 on a pool of a few M tokens.
             token = token.to(tl.int64)
-        keys = tl.load(
-            k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
-            mask=valid[None, :],
-            other=0.0,
-        )
-        values = tl.load(
-            v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
-            mask=valid[:, None],
-            other=0.0,
-        )
-        # Direct callers and the KV pool can be FP8; packing uses Q's dtype.
-        # QSA stores unscaled K/V, so a plain cast supports both callers.
-        keys = keys.to(q_values.dtype)
-        values = values.to(q_values.dtype)
-        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        scores = tl.zeros([BLOCK_M, BLOCK_N], tl.float32)
+        for i in tl.static_range(PARTS):
+            offs_d = tl.arange(0, TILE_D) + i * TILE_D
+            keys = tl.load(
+                k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
+                mask=valid[None, :],
+                other=0.0,
+            )
+            if SPLIT_FP8:
+                # FP16 represents every finite E4M3 value exactly.
+                keys = keys.to(tl.float16)
+            else:
+                prefetched_v = tl.load(
+                    v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+                prefetched_v = prefetched_v.to(qs[i].dtype)
+            keys = keys.to(qs[i].dtype)
+            scores = tl.dot(qs[i], keys, scores)
+        scores = tl.where(valid[None, :], scores, -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
         alpha = tl.math.exp2(max_value - next_max)
         probabilities = tl.math.exp2(scores - next_max[:, None])
-        accumulator = tl.dot(
-            probabilities.to(values.dtype), values, accumulator * alpha[:, None]
-        )
+        updated = ()
+        for i in tl.static_range(PARTS):
+            offs_d = tl.arange(0, TILE_D) + i * TILE_D
+            if SPLIT_FP8:
+                values = tl.load(
+                    v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+                values = values.to(tl.float16).to(qs[i].dtype)
+            else:
+                values = prefetched_v
+            updated += (
+                tl.dot(
+                    probabilities.to(values.dtype),
+                    values,
+                    accumulators[i] * alpha[:, None],
+                ),
+            )
+        accumulators = updated
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
-    output = accumulator / normalizer[:, None]
-    tl.store(
-        out
-        + query * so_m
-        + (group * GROUP_SIZE + offs_h[:, None]) * so_h
-        + offs_d[None, :] * so_d,
-        output,
-        mask=(offs_h < GROUP_SIZE)[:, None],
-    )
+    for i in tl.static_range(PARTS):
+        offs_d = tl.arange(0, TILE_D) + i * TILE_D
+        output = accumulators[i] / normalizer[:, None]
+        tl.store(
+            out
+            + query * so_m
+            + (group * GROUP_SIZE + offs_h[:, None]) * so_h
+            + offs_d[None, :] * so_d,
+            output,
+            mask=(offs_h < GROUP_SIZE)[:, None],
+        )
 
 
 # SR0 varies per batch for the KV-shard scratch slot table; do not recompile on it.
@@ -568,6 +601,12 @@ def sparse_gqa_paged_prefill_triton(
     )
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
+    split_fp8 = (
+        is_maca()
+        and head_dim == 256
+        and q.dtype == torch.bfloat16
+        and k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
+    )
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
         q,
         k_cache,
@@ -600,7 +639,8 @@ def sparse_gqa_paged_prefill_triton(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SLOT_INDICES=True,
-        num_warps=warps,
+        SPLIT_FP8=split_fp8,
+        num_warps=1 if split_fp8 else warps,
         num_stages=stages,
     )
     return out
