@@ -94,7 +94,12 @@ def _tail_rows_on_original(
     for n, r, tail in zip(folded.batch.extend_lens, folded.replay_lens, tail_lens):
         keep.append(torch.arange(off + max(0, tail - (n - r)), off + tail))
         off += tail
-    assert off == num_tail_rows, (off, num_tail_rows)
+    assert off == num_tail_rows, (
+        f"the tail rows ({num_tail_rows}) disagree with the per-request tail "
+        f"lengths {tail_lens} (sum={off}); they must use one layout, the global "
+        "one (LateLayerTail.global_token_indices) when the tail was gathered "
+        "across prefill CP"
+    )
     return torch.cat(keep)
 
 

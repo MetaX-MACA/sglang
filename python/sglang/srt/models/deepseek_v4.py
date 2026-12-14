@@ -5119,7 +5119,7 @@ class DeepseekV4ForCausalLM(
             ):
                 raise ValueError(
                     "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
-                    "MoE A2A requires CUDA MegaMoE"
+                    "MoE A2A requires CUDA MegaMoE / MACA deepep."
                 )
 
             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
@@ -5328,17 +5328,10 @@ class DeepseekV4ForCausalLM(
     def prepare_cp_logits_inputs(
         self, input_ids: torch.Tensor, forward_batch: ForwardBatch
     ) -> CPLogitsInputs:
-        if not (
-            self.capture_aux_hidden_states
-            and self.model.late_layer_start is not None
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and not forward_batch.skip_late_layers_for_intermediate_chunk
-        ):
+        tail = self._get_prefill_output_tail(forward_batch)
+        if tail is None:
             return CPLogitsInputs(input_ids, forward_batch)
 
-        tail = get_attn_backend().tail_forward_metadata.late_layer_tail
-        if tail is None:
-            raise RuntimeError("CP bounded-tail logits require prepared tail metadata")
         logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
         logits_metadata.extend_seq_lens = tail.extend_seq_lens
         logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
@@ -5425,15 +5418,30 @@ class DeepseekV4ForCausalLM(
             )
         )
 
-    def _get_dspark_prefill_tail(self, forward_batch):
-        if (
-            self.capture_aux_hidden_states
-            and self.model.late_layer_start is not None
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and not forward_batch.skip_late_layers_for_intermediate_chunk
-        ):
-            return get_attn_backend().tail_forward_metadata.late_layer_tail
-        return None
+    def _get_prefill_output_tail(self, forward_batch):
+        """The compact late-layer tail this prefill's body ran over.
+
+        Decoder SWA bounded replay already turns the late layers into a compact
+        tail whenever it is enabled; DSpark only adds the aux-hidden capture on
+        top. So the CP gather and the logits step must follow the tail the body
+        actually produced, not only when aux capture is on. An intermediate
+        chunk skips the late layers and therefore has no tail.
+        """
+        if not forward_batch.forward_mode.is_extend_without_speculative():
+            return None
+        if self.model.late_layer_start is None:
+            return None
+        if forward_batch.skip_late_layers_for_intermediate_chunk:
+            return None
+        # The body only takes this branch when the backend built the tail
+        # metadata for this batch; a missing one means the two disagree.
+        tail_metadata = get_attn_backend().tail_forward_metadata
+        if tail_metadata is None:
+            raise RuntimeError(
+                "decoder SWA bounded replay ran the late layers but their"
+                " prefill tail metadata is missing"
+            )
+        return tail_metadata.late_layer_tail
 
     def postprocess_cp_output(self, hidden_states, forward_batch):
         """Gather the model's output layout before logits and DSpark KV injection."""
@@ -5449,7 +5457,7 @@ class DeepseekV4ForCausalLM(
                 skip_prefill_logits=True,
             )
 
-        tail = self._get_dspark_prefill_tail(forward_batch)
+        tail = self._get_prefill_output_tail(forward_batch)
         if (
             forward_batch.forward_mode.is_extend_without_speculative()
             and not forward_batch.contains_last_prefill_chunk
@@ -5539,7 +5547,7 @@ class DeepseekV4ForCausalLM(
             )
 
         logits_metadata = forward_batch
-        tail = self._get_dspark_prefill_tail(forward_batch)
+        tail = self._get_prefill_output_tail(forward_batch)
         token_indices = None
         if tail is not None:
             # CP output has been gathered into compact global request order.
@@ -5589,7 +5597,7 @@ class DeepseekV4ForCausalLM(
             ),
         )
         if tail is not None:
-            output.hidden_states_token_indices = tail.token_indices
+            output.hidden_states_token_indices = token_indices
         output.skip_dspark_prefill_injection = skip_dspark
         return output
 

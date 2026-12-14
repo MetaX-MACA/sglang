@@ -1469,12 +1469,6 @@ class LateLayerTail(msgspec.Struct, frozen=True):
     # the CP all-gather the late layers' MoE runs on (one max_local chunk per rank).
     cp_packed_rows: int = 0
     cp_extend_indices: Optional[torch.Tensor] = None
-    # Prefill CUDA graph: token_indices/positions are persistent buffers of a fixed
-    # capacity (real rows first, padding after); scatter_indices maps every row back
-    # into the extend, padding rows to a dummy row past the end.
-    scatter_indices: Optional[torch.Tensor] = None
-    real_rows_count: Optional[int] = None
-    global_token_indices: Optional[torch.Tensor] = None
 
     @property
     def output_token_indices(self) -> torch.Tensor:
@@ -1956,6 +1950,19 @@ class DeepseekV4AttnBackend(
         self.shared_compressed_prefill_workspaces = {
             ratio: SparsePrefillKVBuffer(self.device) for ratio in (1, 2)
         }
+        # The fold rewrites the extend in global row order and maps the late-layer
+        # tail back through that order (drop_folded_rows); neither the fold nor that
+        # mapping has a CP layout, and the CP tail hands back only this rank's rows
+        # (LateLayerTail.local_lens_cpu), so the two disagree at the first hit.
+        # Prefill CP also skips host engram staging for the same reason (see
+        # EngramRowStager.from_model), so fall back to the separate replay forward,
+        # which runs through CP like any other extend.
+        if get_parallel().attn_cp_size > 1:
+            self.folds_encoder_swa_replay = False
+            logger.info(
+                "encoder SWA bounded replay: folding is disabled under prefill CP; "
+                "using the separate replay forward"
+            )
         self._online_c128_metadata_keep_alive = []
         spec_alg = model_runner.spec_algorithm
         self.needs_cpu_seq_lens = not spec_alg.is_dspark() and (
@@ -2690,13 +2697,7 @@ class DeepseekV4AttnBackend(
                 pos_global=metadata.low_ratio_pos_i64,
                 cp_extend_indices=cp_tail["extend_token_indices"],
                 cp_packed_rows=cp_tail["packed_rows"],
-                global_token_indices=token_indices if cp_encoder_replay else None,
             )
-        # Same requests as the extend in use, so the same index-K slots; other rows,
-        # so its own plans.
-        if self.low_ratios and self.forward_metadata.low_ratio_k_slots is not None:
-            metadata.low_ratio_k_slots = self.forward_metadata.low_ratio_k_slots
-            metadata.low_ratio_index_plans = {}
         return metadata
 
     def _late_layer_tail_cp_layout(
@@ -5941,9 +5942,14 @@ class DeepseekV4AttnBackend(
                     else None
                 ),
             )
-            swa_page_indices = _pad_last_dim(request_layout.indices)
+            # CP pads raw_positions past the live tokens (6 -> 8 with cp_size 2),
+            # so the layout above covers only the live rows. The read-side tables
+            # keep a row per padded query; the padding rows read nothing (-1) and
+            # must not be treated as live queries that commit window writes.
+            padding = raw_positions.numel() - request_layout.pos.numel()
+            window_indices = request_layout.indices
             swa_topk_lengths = request_layout.lengths
-            if padding:
+            if padding > 0:
                 window_indices = torch.nn.functional.pad(
                     window_indices, (0, 0, 0, padding), value=-1
                 )
