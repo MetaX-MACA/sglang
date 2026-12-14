@@ -30,7 +30,6 @@ def _prune_sparse_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     use_small_tiles = (
         is_maca()
-        and not args["IS_FP8"]
         and args["q_ptr"].dtype in (torch.float16, torch.bfloat16)
         and args["BLOCK_SIZE_K"] == 128
     )
@@ -513,7 +512,7 @@ def flash_prefill_with_gqa_share_sparse(
         o.stride(2),
         req_to_token.stride(0),
         BLOCK_SIZE_Q=BLOCK_SIZE_Q,
-        SUB_K=_sparse_subk(BLOCK_SIZE_K, None if is_fp8 else q.dtype),
+        SUB_K=_sparse_subk(BLOCK_SIZE_K, q.dtype),
         BLOCK_SIZE_K=BLOCK_SIZE_K,
         IS_FP8=is_fp8,
     )
