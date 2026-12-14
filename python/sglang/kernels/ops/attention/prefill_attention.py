@@ -60,7 +60,8 @@ def _fwd_kernel(
     cur_kv_head = cur_head // kv_group_num
 
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
-    cur_batch_start = tl.load(B_Start_Loc + cur_batch)
+    # Packed vision QKV views can exceed 2**31 elements when indexing by token stride.
+    cur_batch_start = tl.load(B_Start_Loc + cur_batch).to(tl.int64)
 
     offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = tl.arange(0, BLOCK_N)

@@ -168,6 +168,21 @@ def swiglu_clamped(y: torch.Tensor, limit: float):
     return F.silu(gate) * up
 
 
+def _forward_vision_mlp(self, x: torch.Tensor) -> torch.Tensor:
+    def mlp(x):
+        gate_up, _ = self.gate_up_proj(x)
+        x = swiglu_clamped(gate_up, self.swiglu_limit)
+        x, _ = self.down_proj(x)
+        return x
+
+    if is_maca():
+        # Bound the packed gate/up size before allocating the SwiGLU input.
+        max_rows = (2**31 - 1) // self.gate_up_proj.output_size_per_partition
+        if x.shape[0] > max_rows:
+            return torch.cat([mlp(chunk) for chunk in x.split(max_rows)], dim=0)
+    return mlp(x)
+
+
 class Glm5NextVisionMLP(GlmOcrVisionMLP):
     def __init__(
         self,
@@ -190,10 +205,7 @@ class Glm5NextVisionMLP(GlmOcrVisionMLP):
         self.swiglu_limit = swiglu_limit
 
     def forward(self, x: torch.Tensor):
-        gate_up, _ = self.gate_up_proj(x)
-        x = swiglu_clamped(gate_up, self.swiglu_limit)
-        x, _ = self.down_proj(x)
-        return x
+        return _forward_vision_mlp(self, x)
 
 
 class Glm5NextVisionPatchMerger(GlmOcrVisionPatchMerger):
@@ -220,10 +232,7 @@ class Glm5NextVisionPatchMerger(GlmOcrVisionPatchMerger):
     def forward(self, x: torch.Tensor):
         x, _ = self.proj(x)
         x = self.extra_activation_func(self.post_projection_norm(x))
-        gate_up, _ = self.gate_up_proj(x)
-        x = swiglu_clamped(gate_up, self.swiglu_limit)
-        x, _ = self.down_proj(x)
-        return x
+        return _forward_vision_mlp(self, x)
 
 
 class Glm5NextVisionBlock(GlmOcrVisionBlock):
