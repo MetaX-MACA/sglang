@@ -1790,6 +1790,12 @@ class Envs:
     SGLANG_FORCE_FUSED_OP_BACKEND = EnvStr(None)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
+    # HYV4 iHC backend policy: hpc | triton | mode (hpc for prefill, Triton/Torch
+    # for decode) | batch (Triton pre below the T threshold, hpc otherwise).
+    SGLANG_HY4_IHC_DECODE_POLICY = EnvStr("hpc")
+    # Token count at which the batch policy switches standalone pre to hpc.
+    # Measured H200 D=6144 crossover with 156 cycled weight matrices: ~130.
+    SGLANG_HY4_IHC_PRE_T_THRESHOLD = EnvInt(128)
 
     # ===================================================================
     # Logits and log-probability processing

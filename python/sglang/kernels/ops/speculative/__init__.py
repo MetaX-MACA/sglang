@@ -99,5 +99,13 @@ register_kernel(
         ),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="speculative.plan_dfly_inputs",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dfly:plan_dfly_inputs",
+        capabilities=CUDA_ONLY,
+    )
+)
 
 __all__ = []

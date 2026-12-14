@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Type, Union
 
 import torch
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.runtime_context import get_spec as get_spec_config
+from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
 from sglang.srt.speculative.spec_registry import (
     _RESERVED_ALIASES,
     CustomSpecAlgo,
@@ -225,7 +226,7 @@ class SpeculativeAlgorithm(Enum):
             return build_dspark_disagg_draft_input(
                 batch, last_tokens_tensor, future_map
             )
-        if self.is_dflash():
+        if self.is_dflash() or self.is_dfly():
             from sglang.srt.speculative.dflash_disaggregation import (
                 build_dflash_disagg_draft_input,
             )
@@ -338,9 +339,15 @@ class SpeculativeAlgorithm(Enum):
             return DFlashWorkerV2
 
         if self.is_dfly():
-            from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
+            if dfly_targets_hy4_flash(
+                model_config_of(server_args).hf_config.architectures
+            ):
+                from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
 
-            return DFlyWorkerV2
+                return DFlyWorkerV2
+            from sglang.srt.speculative.hy4_dfly_worker_v2 import HY4DFlyWorkerV2
+
+            return HY4DFlyWorkerV2
 
         if self.is_uno():
             from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2

@@ -788,3 +788,11 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="attention.build_dfly_sparse_indices_stacked",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dfly:build_dfly_sparse_indices_stacked",
+        capabilities=CUDA_ONLY,
+    )
+)

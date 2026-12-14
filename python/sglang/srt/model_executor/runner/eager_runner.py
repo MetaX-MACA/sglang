@@ -405,6 +405,13 @@ class EagerRunner(BaseRunner):
         rank-local slice, then gather hidden states before the logits step.
         """
         model = self.model_runner.model
+        # VLM wrappers without a `.model` keep the text body, head and logits
+        # processor on `.language_model` (same order as resolve_language_model).
+        text_model = (
+            model
+            if hasattr(model, "model")
+            else getattr(model, "language_model", model)
+        )
 
         input_ids = forward_batch.input_ids
         if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
@@ -431,7 +438,7 @@ class EagerRunner(BaseRunner):
             input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
             model_kwargs["input_embeds"] = sharded_input_embeds
-            body = model.model
+            body = getattr(model, "model", text_model.model)
             if hasattr(body, "logits_processor"):
                 # A multimodal wrapper exposes its causal LM as `.model`; run
                 # that LM's text body, as the gather/logits tail below does.
@@ -494,10 +501,10 @@ class EagerRunner(BaseRunner):
             logits_metadata.extend_seq_lens = tail.extend_seq_lens
             logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
             logits_metadata.extend_logprob_start_lens_cpu = tail.extend_seq_lens_cpu
-        output = model.logits_processor(
+        output = text_model.logits_processor(
             input_ids,
             hidden_states,
-            model.lm_head,
+            text_model.lm_head,
             logits_metadata,
             aux_hidden_states,
             **logits_kwargs,
