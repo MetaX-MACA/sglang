@@ -5,41 +5,18 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.attention.dsa.kv_cache_layout import (
-    QUANT_GROUP_SIZE,
-    validate_int8_kv_cache,
-)
 from sglang.srt.utils import is_gfx95_supported
 
 
 def quantize_k_cache_int8_separate(
     k_nope: torch.Tensor, k_rope: Optional[torch.Tensor]
 ):
-    """Pack [INT8 NoPE | FP32 scales] and BF16 RoPE as separate byte tensors."""
-    nope = k_nope.squeeze(1) if k_nope.ndim == 3 else k_nope
-    if k_rope is None:
-        rope = nope.new_empty((nope.shape[0], 0))
-    else:
-        rope = k_rope.squeeze(1) if k_rope.ndim == 3 else k_rope
-    if nope.ndim != 2 or rope.ndim != 2:
-        raise ValueError("DSA INT8 writer expects [tokens, dim] or [tokens, 1, dim]")
-    validate_int8_kv_cache(nope.shape[1], rope.shape[1])
-    if nope.shape[0] != rope.shape[0] or nope.device != rope.device:
-        raise ValueError("DSA INT8 NoPE and RoPE must have matching rows and devices")
-    if nope.dtype is not torch.bfloat16 or rope.dtype is not torch.bfloat16:
-        raise TypeError("DSA INT8 writer expects BF16 NoPE and RoPE inputs")
-
-    num_tokens, dim_nope = nope.shape
-    packed = torch.empty(
-        (num_tokens, dim_nope + dim_nope // QUANT_GROUP_SIZE * 4),
-        dtype=torch.uint8,
-        device=nope.device,
+    """Use the shared packed MLA writer with the existing DSA numeric policy."""
+    from sglang.kernels.ops.kvcache.mla_int8 import (
+        quantize_k_cache_int8_separate as quantize_mla_int8,
     )
-    if num_tokens:
-        quant, scales = act_quant_int8(nope.contiguous(), QUANT_GROUP_SIZE)
-        packed[:, :dim_nope] = quant.view(torch.uint8)
-        packed[:, dim_nope:] = scales.contiguous().view(torch.uint8)
-    return packed.unsqueeze(1), rope.contiguous().view(torch.uint8).unsqueeze(1)
+
+    return quantize_mla_int8(k_nope, k_rope, policy="dsa")
 
 
 def fp8_ds_mla_row_width(d_nope: int, d_rope: int) -> int:

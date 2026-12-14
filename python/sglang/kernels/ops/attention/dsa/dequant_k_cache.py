@@ -87,6 +87,15 @@ def _dequantize_k_cache_fast(
     num_tiles = dim_nope // group_size
     assert dim_quant == dim_nope + num_tiles * 4 + dim_rope * 2
 
+    if quant_k_cache.dtype is torch.int8:
+        from sglang.kernels.ops.kvcache.mla_int8 import dequantize_paged
+
+        if group_size != 128:
+            raise ValueError("Packed INT8 MLA requires group_size=128")
+        return dequantize_paged(quant_k_cache, None).view(
+            num_tokens, dim_nope + dim_rope
+        )
+
     output = torch.empty(
         (num_tokens, dim_nope + dim_rope),
         dtype=torch.bfloat16,
@@ -182,6 +191,13 @@ def dequantize_k_cache_paged_dsa(
     Returns:
         output: [num_tokens, 1, dim_nope + dim_rope], the de-quantized k-cache
     """
+    if quant_k_cache.dtype is torch.int8:
+        from sglang.kernels.ops.kvcache.mla_int8 import dequantize_paged
+
+        if group_size != 128:
+            raise ValueError("Packed INT8 MLA requires group_size=128")
+        return dequantize_paged(quant_k_cache, page_table_1_flattened)
+
     dim_quant = quant_k_cache.shape[-1]
     dim_nope, dim_rope = _infer_dsa_dims(dim_quant)
 
