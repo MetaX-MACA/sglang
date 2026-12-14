@@ -635,6 +635,8 @@ class Envs:
     # plane; off, or no such plane, keeps the NCCL all-gather.
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
+    # Optional physical expert capacity for a DeepSeek-V4 DSpark draft.
+    SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS = EnvInt(0)
     # Load draft-local vocabulary weights from quantized DSpark checkpoints.
     # whether dspark share embed and lmhead with target model
     SGLANG_DSPARK_SEPARATE_EMBED_AND_LMHEAD = EnvBool(False)
@@ -888,14 +890,11 @@ class Envs:
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
-    # DeepSeek-V4 PD only: declare the DECODE peer's speculative draft-token
-    # count on the PREFILL node. The prefill node does not load a draft model,
-    # but its compress-state rings (c4/c128) and SWA ring must have the same
-    # shape as the decode peer's, or the state transfer stride mismatches and
-    # the peer is rejected ("swa item length mismatch"). Set this to the same
-    # value as decode's --speculative-num-draft-tokens; 0 keeps today's
-    # behavior (rings sized from this process's own spec config).
-    SGLANG_PD_PEER_SPECULATIVE_NUM_DRAFT_TOKENS = EnvInt(5)
+    # DeepSeek-V4 PD: when only decode runs speculative decoding, set this on
+    # prefill to the decode peer's resolved draft-token count. The transfer
+    # requires matching compressor-state and SWA strides. By default each
+    # process sizes its rings from its own speculative decoding configuration.
+    SGLANG_PD_PEER_SPECULATIVE_NUM_DRAFT_TOKENS = EnvInt(0)
     # Deferred decode-side KV release: on abort, hold an in-flight request's KV
     # pages/slot until the prefill acks the transfer drained, or the timeout
     # below fires. Only applies to backends that ack the drain
@@ -909,6 +908,7 @@ class Envs:
     # ===================================================================
     # PD disaggregation optimization (Metax)
     # ===================================================================
+    MX_ENABLE_FUSE_MHC_PRE = EnvBool(False)
     MX_ENABLE_FUSE_RMSNORM_QUANT = EnvBool(False)
     MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL = EnvBool(False)
     MX_ENABLE_FUSE_SILUMUL_QUANT = EnvBool(False)
@@ -1743,6 +1743,8 @@ class Envs:
     # read by several call sites; do not use in new code.
     SGLANG_DEEPEP_BF16_DISPATCH = EnvBool(False)
     SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
+    # Size the shared low-latency buffer for the largest model using it.
+    SGLANG_DEEPEP_MAX_NUM_EXPERTS = EnvInt(0)
     # Per-rank buffer capacity, not a model token limit.
     SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     # 0 lets ElasticBuffer select its theoretical communication SM/QP counts.

@@ -14,6 +14,7 @@ from sglang.srt.layers.cp.utils import get_cp_strategy
 from sglang.srt.layers.dp_attention import (
     dp_gather_width,
     require_mlp_tp_gather,
+    requires_engram_dp_token_counts,
     world_dp_gather_enabled,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
@@ -751,10 +752,14 @@ def prepare_mlp_sync_batch_raw(
             batch_to_gather = local_batch.inner_idle_batch = get_idle_batch()
 
     if batch_to_gather is not None:
+        # Keep the per-rank counts for row-sharded Engram, including idle ranks.
+        require_engram_token_counts = (
+            metadata_ready and requires_engram_dp_token_counts(model_runner.model_config)
+        )
         _update_gather_batch(
             batch_to_gather,
             mlp_sync_info,
-            require_mlp_tp_gather,
+            require_mlp_tp_gather or require_engram_token_counts,
             draft_require_mlp_tp_gather,
             skip_global_metadata=not metadata_ready,
         )

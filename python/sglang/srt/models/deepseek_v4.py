@@ -233,6 +233,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
+    is_maca,
     log_info_on_rank0,
 )
 from sglang.srt.utils.common import align_packed_tensor_size
@@ -1021,6 +1022,8 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
 
 
 class MqaAttentionBase(nn.Module):
+    accepts_maca_int8_draft_input = False
+
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
     wo_a_fp8_block128: bool = False
@@ -1290,6 +1293,21 @@ class MqaAttentionBase(nn.Module):
             except (AttributeError, TypeError):
                 pass
         return buf[: x.shape[0]]
+
+    def accepts_maca_int8_input(self) -> bool:
+        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+            CompressedTensorsW8A8Int8,
+        )
+        from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8LinearMethod
+
+        projections = (self.wqkv_a,) if self.fuse_wqa_wkv else (self.wq_a, self.wkv)
+        return all(
+            isinstance(projection.quant_method, W8A8Int8LinearMethod)
+            or isinstance(
+                getattr(projection, "scheme", None), CompressedTensorsW8A8Int8
+            )
+            for projection in projections
+        )
 
     def _wo_a_quant_freqs(
         self, forward_batch: ForwardBatch, q_rope: Optional[torch.Tensor]
@@ -3307,8 +3325,20 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             self.mlp.experts.fp8_activations = config.model_type == "deepseek_v41"
 
         self.fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+        fuse_attention_input_quant = self.fused_quant
+        if (
+            fuse_attention_input_quant
+            and is_maca()
+            and config.hc_pre_from_prev_sublayer
+        ):
+            fuse_attention_input_quant = (
+                (not is_nextn or self.self_attn.accepts_maca_int8_draft_input)
+                and self.self_attn.accepts_maca_int8_input()
+            )
         self.input_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps, fused_quant=self.fused_quant
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            fused_quant=fuse_attention_input_quant,
         )
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size,
@@ -3350,6 +3380,12 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             hidden=config.hidden_size,
             pre_from_prev=self.hc_pre_from_prev_sublayer,
             cp_prefill=self.dsa_enable_prefill_cp,
+            maca_fused_pre=(
+                config.model_type == "deepseek_v41"
+                and not is_nextn
+                and is_maca()
+                and envs.MX_ENABLE_FUSE_MHC_PRE.get()
+            ),
         )
         self.attn_hc: Optional[mhc.HcSubLayer] = None
         self.ffn_hc: Optional[mhc.HcSubLayer] = None
@@ -4301,6 +4337,8 @@ class DeepseekV4Model(nn.Module):
                         source_x = fused_boundary_attn_input(source, state)
                     else:
                         source_x = mhc.combine(source.attn_hc, state)
+                        if isinstance(source_x, tuple):
+                            source_x = source_x[2]
                     if _low_ratio_sources_break(attn_backend, forward_batch):
                         bcg_deepseek_v4_write_tail_source_kv(
                             source.self_attn, source_x, positions
@@ -4863,7 +4901,11 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
 
 def _v41_vision_a2a_supported() -> bool:
     backend = get_moe_a2a_backend()
-    return backend.is_none() or (_is_cuda and backend.is_megamoe()) or (_is_maca and backend.is_deepep())
+    return (
+        backend.is_none()
+        or (_is_cuda and backend.is_megamoe())
+        or (_is_maca and backend.is_deepep())
+    )
 
 
 class DeepseekV4ForCausalLM(

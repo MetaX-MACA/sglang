@@ -82,6 +82,7 @@ from sglang.srt.runtime_context import (
     get_global_dwdp_manager,
     get_parallel,
     get_server_args,
+    get_spec,
     process_model_config,
 )
 from sglang.srt.utils import (
@@ -426,7 +427,13 @@ class FusedMoE(torch.nn.Module):
         self.layer_name = prefix
         self.layer_id = layer_id
         self.is_draft = get_flags().moe.in_speculative_scope
-        self.uses_expert_location = uses_expert_location and not self.is_draft
+        self.uses_expert_location = uses_expert_location and (
+            not self.is_draft
+            or (
+                envs.SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS.get() > 0
+                and get_spec().speculative_algorithm == "DSPARK"
+            )
+        )
         self.top_k = top_k
         self.hidden_size = hidden_size
         self.num_experts = num_experts

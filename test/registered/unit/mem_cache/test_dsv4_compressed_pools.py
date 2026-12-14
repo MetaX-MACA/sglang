@@ -1,4 +1,5 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+import os
 import unittest
 from functools import partial
 from itertools import product
@@ -27,6 +28,7 @@ from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     CompressStatePool,
     KVAndScore,
 )
+from sglang.srt.mem_cache import deepseek_v4_memory_pool as dsv4_pool
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4IndexerPool,
     DeepSeekV4SingleKVPool,
@@ -54,6 +56,47 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestDSV4CompressedPools(CustomTestCase):
+    def test_pd_pair_state_stride_matches_decode_speculation(self):
+        def item_length(mode, draft_tokens):
+            spec = SimpleNamespace(
+                speculative_algorithm="DSPARK" if draft_tokens else None,
+                speculative_num_draft_tokens=draft_tokens,
+            )
+            with (
+                patch.object(
+                    dsv4_pool,
+                    "get_disagg",
+                    return_value=SimpleNamespace(disaggregation_mode=mode),
+                ),
+                patch.object(dsv4_pool, "get_spec", return_value=spec),
+            ):
+                pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
+                pool.num_req_slots = 1
+                pool.qk_nope_head_dim = 448
+                pool.qk_rope_head_dim = 64
+                pool.device = "cpu"
+                pool.swa_page_size = 256
+                pool.compress_state_pools = [
+                    pool._make_pair_state_pool(enable_memory_saver=False)
+                ]
+                return pool.get_request_state_buf_infos()[2][0]
+
+        env_name = "SGLANG_PD_PEER_SPECULATIVE_NUM_DRAFT_TOKENS"
+        for p_drafts, d_drafts, declared, expected in (
+            (0, 0, None, 8192),
+            (6, 6, None, 32768),
+            (0, 6, "6", 32768),
+        ):
+            with self.subTest(p=p_drafts, d=d_drafts, declared=declared), patch.dict(
+                os.environ
+            ):
+                if declared is None:
+                    os.environ.pop(env_name, None)
+                else:
+                    os.environ[env_name] = declared
+                self.assertEqual(item_length("prefill", p_drafts), expected)
+                self.assertEqual(item_length("decode", d_drafts), expected)
+
     def test_checkpoint_pages_alias_complete_rings_and_exclude_trailing_rows(self):
         for dtype in (torch.float16, torch.bfloat16, torch.float32):
             with self.subTest(dtype=dtype):

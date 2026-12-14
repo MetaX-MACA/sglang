@@ -68,6 +68,34 @@ def deployment_attn_dp_size() -> int:
     return parallel.num_dp_ranks if parallel.attn_dp_enabled else 1
 
 
+def requires_engram_dp_token_counts(model_config: ModelConfig) -> bool:
+    """Whether row-sharded Engram needs per-rank token counts for its DP gather."""
+    if not getattr(model_config, "use_engram", False):
+        return False
+    parallel = get_parallel()
+    if parallel.tp_size <= 1 or parallel.attn_dp_size <= 1:
+        return False
+    from sglang.srt.arg_groups.engram_config import (
+        EngramLookup,
+        EngramPlacement,
+        EngramReplication,
+    )
+
+    cfg = get_exec().offload.engram_config
+    if cfg is None:
+        return True
+    if cfg.replication == EngramReplication.GROUP_SHARDS:
+        return False
+    if cfg.lookup == EngramLookup.PEER_READ:
+        return False
+    if (
+        cfg.placement == EngramPlacement.CPU
+        and cfg.replication == EngramReplication.PER_NODE
+    ):
+        return False
+    return True
+
+
 def dp_gather_width() -> int:
     """Return the DP gather width.
 

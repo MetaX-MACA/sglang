@@ -802,7 +802,10 @@ class DeepseekV2MoE(nn.Module):
             # with fused_shared_experts
             fused_shared_experts_scaling_factor = 1.0 / float(self.moe_ep_size)
 
-        uses_expert_location = not (is_nextn and is_deepseek_v4)
+        uses_expert_location = (
+            not (is_nextn and is_deepseek_v4)
+            or envs.SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS.get() > 0
+        )
         num_redundant_experts = (
             get_exec().moe.ep_num_redundant_experts if uses_expert_location else 0
         )

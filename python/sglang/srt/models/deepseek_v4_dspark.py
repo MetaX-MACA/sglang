@@ -18,6 +18,7 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
@@ -74,6 +75,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     builds_confidence_head,
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
+    resolve_dspark_num_logical_experts,
 )
 from sglang.srt.utils import is_gfx1250_supported, is_npu
 from sglang.srt.utils.device import is_maca
@@ -103,6 +105,8 @@ def apply_rotary_emb(
 
 
 class DSparkAttention(MqaAttentionBase):
+    accepts_maca_int8_draft_input = True
+
     def __init__(
         self,
         config: DeepSeekV4Config,
@@ -698,6 +702,20 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     precompile_kernels_after_loading = (
         DeepseekV4ForCausalLM.precompile_kernels_after_loading
     )
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        text_config = getattr(config, "text_config", None) or config
+        draft_config = parse_dspark_draft_config(draft_hf_config=text_config)
+        num_layers = (
+            len(draft_config.target_layer_ids)
+            if draft_config.target_layer_ids is not None
+            else int(getattr(text_config, "num_nextn_predict_layers", 1) or 1)
+        )
+        return ModelConfigForExpertLocation(
+            num_layers=num_layers,
+            num_logical_experts=resolve_dspark_num_logical_experts(config),
+        )
 
     @classmethod
     def shared_experts_fusion_disable_reason(

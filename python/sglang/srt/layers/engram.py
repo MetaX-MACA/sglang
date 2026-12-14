@@ -659,7 +659,10 @@ _page_cache_dropped = False
 def drop_checkpoint_page_cache() -> tuple[int, int]:
     """posix_fadvise(DONTNEED) on the checkpoint files; returns (files, bytes)."""
     try:
-        model_path = get_model().model_path
+        model_cfg = get_model()
+        if getattr(model_cfg, "load_format", None) == "dummy":
+            return 0, 0
+        model_path = model_cfg.model_path
     except (ValueError, AttributeError):
         # No published runtime context (unit tests, offline tools): nothing to drop.
         return 0, 0
@@ -1808,6 +1811,17 @@ def engram_gate(
     return out
 
 
+def _engram_table_is_int8(quant_config: Optional[QuantizationConfig]) -> bool:
+    if quant_config is None:
+        return False
+    name = quant_config.get_name()
+    if name == "w8a8_int8":
+        return True
+    if name == "compressed_tensors":
+        return getattr(quant_config, "quant_format", None) == "int-quantized"
+    return False
+
+
 class Engram(nn.Module):
     def __init__(
         self,
@@ -1849,8 +1863,7 @@ class Engram(nn.Module):
             layer_id,
             column_bounds=layout.column_bounds(self.layer_hash_index),
             mxfp4=_engram_table_is_mxfp4(config),
-            use_int8=quant_config is not None
-            and quant_config.get_name() == "w8a8_int8",
+            use_int8=_engram_table_is_int8(quant_config),
         )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self.wkv = ReplicatedLinear(

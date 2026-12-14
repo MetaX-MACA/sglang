@@ -128,6 +128,11 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     get_server_return_hidden_states_mode,
@@ -3513,7 +3518,16 @@ class DeepseekV4AttnBackend(
         cp_sparse_prefill = (
             cp_active
             and self.is_dsv41
-            and get_platform().is_sm90
+            and (
+                get_platform().is_sm90
+                # Paged FlashMLA decode metadata runs out of shared memory on
+                # long MACA CP chunks. Keep the sparse-prefill route for eager
+                # interleave CP.
+                or (
+                    _is_maca
+                    and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+                )
+            )
             and not self.mega_attn
             and self.token_to_kv_pool.request_window is None
             and isinstance(
