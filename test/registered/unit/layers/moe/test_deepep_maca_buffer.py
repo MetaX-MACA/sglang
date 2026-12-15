@@ -25,9 +25,9 @@ def runtime(monkeypatch):
     group.size.return_value = 16
     buffer = Mock()
     buffer.get_low_latency_rdma_size_hint.side_effect = (
-        lambda tokens, hidden, ranks, experts: RDMA_BYTES
-        if experts == 384
-        else 1_358_971_008
+        lambda tokens, hidden, ranks, experts: (
+            RDMA_BYTES if experts == 384 else 1_358_971_008
+        )
     )
     buffer.return_value.group_size = 16
 
@@ -75,7 +75,7 @@ def test_small_heap_fails_before_buffer_construction(runtime, monkeypatch):
 def test_peer_heap_error_is_visible_before_local_allocation(runtime):
     def small_peer(out, local, group):
         out[:] = [local] * group.size()
-        out[7] = (*local[:3], 2 * GIB)
+        out[7] = (*local[:-1], 2 * GIB)
 
     runtime.gather.side_effect = small_peer
     with pytest.raises(ValueError, match="rank 7.*MXSHMEM_SYMMETRIC_SIZE"):
@@ -90,6 +90,17 @@ def test_inconsistent_layout_fails_before_allocation(runtime):
 
     runtime.gather.side_effect = other_capacity
     with pytest.raises(ValueError, match="ranks 0 and 1 disagree"):
+        runtime.get()
+    runtime.buffer.assert_not_called()
+
+
+def test_peer_queue_pair_mismatch_fails_before_allocation(runtime):
+    def short_peer(out, local, group):
+        out[:] = [local] * group.size()
+        out[1] = (*local[:3], 8, local[-1])
+
+    runtime.gather.side_effect = short_peer
+    with pytest.raises(ValueError, match="ranks 0 and 1 disagree.*queue pairs"):
         runtime.get()
     runtime.buffer.assert_not_called()
 
@@ -164,6 +175,32 @@ def test_draft_first_requires_capacity_for_target(runtime):
     assert runtime.get(128) is first
     runtime.buffer.assert_called_once()
     runtime.gather.assert_called_once()
+
+
+def test_extra_rdma_space_cannot_replace_missing_queue_pairs(runtime):
+    # An allocation can have sufficient bytes while it still only has
+    # 128 / 16 = 8 queue pairs per rank. The target needs 384 / 16 = 24.
+    runtime.buffer.get_low_latency_rdma_size_hint.side_effect = None
+    runtime.buffer.get_low_latency_rdma_size_hint.return_value = RDMA_BYTES
+    first = runtime.get(128, rows=160)
+    with pytest.raises(ValueError, match="24 queue pairs.*8.*MAX_NUM_EXPERTS=384"):
+        runtime.get(384, rows=192)
+    assert runtime.get(128, rows=160) is first
+    runtime.buffer.assert_called_once()
+    runtime.gather.assert_called_once()
+
+
+def test_peer_input_ends_empty_warmup_on_every_rank(runtime):
+    first = runtime.get(rows=0)
+
+    def peer_has_rows(out, local, group):
+        out[:] = [local] * group.size()
+        out[7] = (192, *local[1:])
+
+    runtime.gather.side_effect = peer_has_rows
+    assert runtime.get(rows=0) is first
+    assert runtime.get(rows=160) is first
+    assert runtime.gather.call_count == 2
 
 
 def test_default_arguments_do_not_reach_the_layout_hint(runtime):

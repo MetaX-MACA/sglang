@@ -203,6 +203,7 @@ def _validate_maca_dispatch(
     rows: int,
     capacity: int,
     rdma_bytes: int = 0,
+    qps_per_rank: int = 0,
     heap_bytes: Optional[int] = None,
 ) -> bool:
     """Check startup limits and report whether any rank had input rows."""
@@ -210,9 +211,9 @@ def _validate_maca_dispatch(
     # decision, even if only one rank has a small heap or too many rows.
     requests = [None] * group.size()
     dist.all_gather_object(
-        requests, (rows, capacity, rdma_bytes, heap_bytes), group=group
+        requests, (rows, capacity, rdma_bytes, qps_per_rank, heap_bytes), group=group
     )
-    for rank, (tokens, limit, required, size) in enumerate(requests):
+    for rank, (tokens, limit, required, qps, size) in enumerate(requests):
         if tokens > limit:
             raise ValueError(
                 f"DeepEP rank {rank} needs {tokens} dispatch rows but "
@@ -225,9 +226,10 @@ def _validate_maca_dispatch(
                 f"but the RDMA buffer alone requires {required} bytes. "
                 "Increase the heap or reduce the dispatch capacity."
             )
-        if (limit, required) != requests[0][1:3]:
+        if (limit, required, qps) != requests[0][1:4]:
             raise ValueError(
-                f"DeepEP ranks 0 and {rank} disagree on dispatch capacity or RDMA size."
+                f"DeepEP ranks 0 and {rank} disagree on dispatch capacity, "
+                "RDMA size or queue pairs per rank."
             )
     return any(tokens for tokens, *_ in requests)
 
@@ -250,6 +252,7 @@ class DeepEPBuffer:
                 num_max_dispatch_tokens_per_rank=None,
                 num_experts=None,
                 maca_rdma_bytes=None,
+                maca_qps_per_rank=None,
                 check_dispatch=False,
                 init_memory=None,
             )
@@ -307,10 +310,18 @@ class DeepEPBuffer:
                     group.size(),
                     num_experts,
                 )
-                if required > state.maca_rdma_bytes:
+                # MXSHMEM fixes the number of queue pairs at construction.
+                # Spare RDMA bytes cannot cover additional local experts.
+                needed_qps = num_experts // group.size()
+                if (
+                    required > state.maca_rdma_bytes
+                    or needed_qps > state.maca_qps_per_rank
+                ):
                     raise ValueError(
-                        f"DeepEP requires {required} RDMA bytes but the shared "
-                        f"buffer has {state.maca_rdma_bytes}. Size the buffer for "
+                        f"DeepEP requires {needed_qps} queue pairs per rank and "
+                        f"{required} RDMA bytes but the shared buffer has "
+                        f"{state.maca_qps_per_rank} and {state.maca_rdma_bytes}, "
+                        "respectively. Size the buffer for "
                         "the largest target/draft layout before startup "
                         f"(SGLANG_DEEPEP_MAX_NUM_EXPERTS={max(state.num_experts, num_experts)})."
                     )
@@ -431,8 +442,9 @@ class DeepEPBuffer:
                 group,
                 dispatch_rows or 0,
                 num_max_dispatch_tokens_per_rank,
-                num_rdma_bytes,
-                heap_bytes,
+                rdma_bytes=num_rdma_bytes,
+                qps_per_rank=num_qps_per_rank,
+                heap_bytes=heap_bytes,
             )
             free, _ = torch.cuda.mem_get_info()
             reserved = torch.cuda.memory_reserved()
@@ -451,6 +463,7 @@ class DeepEPBuffer:
         if maca_low_latency:
             remaining, _ = torch.cuda.mem_get_info()
             state.maca_rdma_bytes = num_rdma_bytes
+            state.maca_qps_per_rank = num_qps_per_rank
             state.init_memory = (
                 free - remaining,
                 torch.cuda.memory_reserved() - reserved,
