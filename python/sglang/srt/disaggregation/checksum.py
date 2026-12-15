@@ -12,6 +12,79 @@ from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MiniMaxSparseKVPo
 
 NestedInts = Sequence[int] | Sequence[Sequence[int]]
 
+# On MACA the JIT adler32 kernel's block reduce drops items past one warp
+# (items >= 33 all return the digest of the first 32), so every kernel call is
+# kept within one warp and the chunk digests are combined with Adler-32's
+# combine rule here.
+_ADLER32_MOD = 65521
+_ADLER32_CHUNK_ITEMS = 32
+
+
+def _adler_split(digest: int) -> tuple[int, int]:
+    return digest & 0xFFFF, (digest >> 16) & 0xFFFF
+
+
+def _adler_join(state: tuple[int, int]) -> int:
+    return (state[1] << 16) | state[0]
+
+
+def _adler_combine(
+    left: tuple[int, int], right: tuple[int, int], right_len: int
+) -> tuple[int, int]:
+    a_left, b_left = left
+    a_right, b_right = right
+    new_a = (a_left + a_right - 1) % _ADLER32_MOD
+    new_b = (
+        b_left
+        + b_right
+        + (right_len % _ADLER32_MOD) * ((a_left - 1) % _ADLER32_MOD)
+    ) % _ADLER32_MOD
+    return new_a, new_b
+
+
+def adler32_strided_checksum_chunked(
+    data_ptrs: Sequence[int],
+    strides: Sequence[int],
+    indices: Sequence[torch.Tensor],
+    max_items: int = _ADLER32_CHUNK_ITEMS,
+) -> int:
+    state = (1, 0)
+    chunk_ptrs: List[int] = []
+    chunk_strides: List[int] = []
+    chunk_indices: List[torch.Tensor] = []
+    chunk_items = 0
+    chunk_len = 0
+
+    def flush() -> None:
+        nonlocal state, chunk_ptrs, chunk_strides, chunk_indices
+        nonlocal chunk_items, chunk_len
+        if chunk_ptrs:
+            digest = adler32_strided_checksum(
+                chunk_ptrs, chunk_strides, chunk_indices
+            )
+            state = _adler_combine(state, _adler_split(digest), chunk_len)
+            chunk_ptrs, chunk_strides, chunk_indices = [], [], []
+            chunk_items = 0
+            chunk_len = 0
+
+    for base, stride, idx in zip(data_ptrs, strides, indices):
+        assert idx.is_cuda and idx.is_contiguous()
+        n = idx.numel()
+        start = 0
+        while start < n:
+            take = min(max_items - chunk_items, n - start)
+            sub = idx[start : start + take]
+            chunk_ptrs.append(base)
+            chunk_strides.append(stride)
+            chunk_indices.append(sub)
+            chunk_items += take
+            chunk_len += take * stride
+            start += take
+            if chunk_items == max_items:
+                flush()
+    flush()
+    return _adler_join(state)
+
 
 def _flatten_ints(values: NestedInts) -> list[int]:
     flattened: list[int] = []
@@ -83,7 +156,74 @@ def state_indices_for_request(
             )
             for name in sub_pools
         ]
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    if isinstance(
+        scheduler.token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool
+    ):
+        return _dsv4_state_indices(scheduler, req, seq_len, start_idx)
     return _state_indices(scheduler, req, seq_len, start_idx)
+
+
+def _dsv4_state_indices(
+    scheduler, req: Req, seq_len: int, start_idx: int = 0
+) -> Union[None, List[torch.Tensor]]:
+    """Per-entry state indices for DeepSeek-V4: the SWA pages (which also carry
+    the c4 compressor state), the unified SWA ring rows when the pool keeps a
+    ring, and the request-scoped c128 ring rows. Ordered like the storage's wire
+    entries, which is the order ``KvChecksumComputer.for_kv_args`` keeps."""
+    from sglang.srt.disaggregation.base.conn import StateType
+    from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
+    from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+    pool = scheduler.token_to_kv_pool_allocator.get_kvcache()
+    storage = kv_storage_of(
+        scheduler.req_to_token_pool, scheduler.token_to_kv_pool_allocator
+    )
+    device = scheduler.req_to_token_pool.req_to_token.device
+
+    def _swa_units():
+        sub_pool = window_sub_pool_of(scheduler.token_to_kv_pool_allocator)
+        return storage.resume_units(
+            sub_pool, req, token_start=start_idx, token_boundary=seq_len
+        ).unit_ids
+
+    def _swa_ring_rows():
+        ring_stride = pool.unified_swa_ring_size
+        window_size = pool.unified_swa_window
+        window_start = max(0, seq_len - window_size)
+        positions = torch.arange(
+            window_start, seq_len, dtype=torch.int64, device=device
+        )
+        return int(req.kv.req_pool_idx) * ring_stride + (positions % ring_stride)
+
+    def _request_state_rows():
+        return pool.request_state_transfer_indices(int(req.kv.req_pool_idx), seq_len)
+
+    def _request_row_rows():
+        # A draft pool's SWA valid-from marks: one slot row per request, indexed
+        # by req_pool_idx (transferred as the REQUEST_ROW component).
+        return [int(req.kv.req_pool_idx)]
+
+    builders = {
+        StateType.SWA: _swa_units,
+        StateType.SWA_RING: _swa_ring_rows,
+        StateType.DSV4_REQUEST_STATE: _request_state_rows,
+        StateType.REQUEST_ROW: _request_row_rows,
+    }
+
+    indices: List[torch.Tensor] = []
+    for entry in storage.wire_entries():
+        state_type = entry.state_type
+        if not isinstance(state_type, StateType):
+            state_type = StateType(state_type)
+        builder = builders.get(state_type)
+        if builder is None:
+            return None
+        indices.append(
+            torch.as_tensor(builder(), dtype=torch.int64, device=device).contiguous()
+        )
+    return indices
 
 
 def _state_indices(
@@ -192,4 +332,5 @@ class KvChecksumComputer:
                 all_indices += [indices] * size
             all_ptrs += self._state_data_ptrs
             all_lens += self._state_item_lens
-        return adler32_strided_checksum(all_ptrs, all_lens, all_indices)
+        digest = adler32_strided_checksum_chunked(all_ptrs, all_lens, all_indices)
+        return digest

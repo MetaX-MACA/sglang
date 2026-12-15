@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import ctypes
 import dataclasses
 import logging
 import os
@@ -92,6 +93,72 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
+
+_CU_MEM_GET_ADDRESS_RANGE = None
+_CU_MEM_GET_ADDRESS_RANGE_LOOKED_UP = False
+
+
+def _cu_mem_get_address_range():
+    global _CU_MEM_GET_ADDRESS_RANGE, _CU_MEM_GET_ADDRESS_RANGE_LOOKED_UP
+    if _CU_MEM_GET_ADDRESS_RANGE_LOOKED_UP:
+        return _CU_MEM_GET_ADDRESS_RANGE
+    _CU_MEM_GET_ADDRESS_RANGE_LOOKED_UP = True
+    for name in (
+        None,
+        "libcuda.so.1",
+        "libcuda.so",
+        "libmcruntime.so",
+        "libcudart.so",
+    ):
+        try:
+            lib = ctypes.CDLL(name) if name else ctypes.CDLL(None)
+            fn = getattr(lib, "cuMemGetAddressRange", None)
+            if fn is None:
+                fn = getattr(lib, "mcMemGetAddressRange", None)
+            if fn is None:
+                continue
+            fn.argtypes = [
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_uint64,
+            ]
+            fn.restype = ctypes.c_int
+            _CU_MEM_GET_ADDRESS_RANGE = fn
+            break
+        except Exception:
+            continue
+    return _CU_MEM_GET_ADDRESS_RANGE
+
+
+def _expand_to_enclosing_alloc(ptr: int, length: int) -> Tuple[int, int]:
+    """Register the enclosing CUDA allocation instead of a sub-range.
+
+    On MACA a DMA-BUF MR registered for a range that starts at a non-zero
+    offset inside its CUDA allocation (e.g. two tensors packed in one PyTorch
+    caching-allocator segment) silently maps offset 0 of the allocation for
+    RDMA reads and writes, so sub-range buffers alias onto the allocation
+    base (reads return another tensor's bytes, writes are lost). Registering
+    the whole allocation keeps every MR at offset 0 of its dmabuf.
+    """
+    fn = _cu_mem_get_address_range()
+    if fn is None:
+        return ptr, length
+    base = ctypes.c_uint64(0)
+    size = ctypes.c_size_t(0)
+    try:
+        ret = fn(ctypes.byref(base), ctypes.byref(size), ctypes.c_uint64(ptr))
+    except Exception:
+        return ptr, length
+    if (
+        ret != 0
+        or base.value == 0
+        or size.value == 0
+        or base.value > ptr
+        or ptr + length > base.value + size.value
+    ):
+        return ptr, length
+    return base.value, size.value
+
 
 _REPLICATED_STATE_TYPES = frozenset(
     {
@@ -449,9 +516,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     #   support zero length memory region
                     # kv_args keeps the entry, so peers still pair positionally.
                     continue
-                if (ptr, length) not in seen:
-                    seen.add((ptr, length))
-                    regions.append((ptr, length))
+                reg_ptr, reg_len = _expand_to_enclosing_alloc(ptr, length)
+                if (reg_ptr, reg_len) not in seen:
+                    seen.add((reg_ptr, reg_len))
+                    regions.append((reg_ptr, reg_len))
 
         add(self.kv_args.kv_data_ptrs, self.kv_args.kv_data_lens)
         add(self.kv_args.aux_data_ptrs, self.kv_args.aux_data_lens)
