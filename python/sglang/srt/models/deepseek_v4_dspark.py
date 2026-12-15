@@ -600,7 +600,11 @@ class DSparkV4StageMixin:
             prefix=prefix,
             is_nextn=True,
             boundary_pre_from_prev=config.hc_pre_from_prev_sublayer,
-            boundary_mhc_fusions=False,
+            boundary_mhc_fusions=(
+                is_maca()
+                and config.model_type == "deepseek_v41"
+                and envs.MX_ENABLE_DSV41_MEGA_MHC.get()
+            ),
             alt_streams=alt_streams,
             hc_stats_stream=hc_stats_stream,
             moe_routed_quant_stream=moe_routed_quant_stream,
@@ -679,7 +683,11 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
             None,
             forward_batch,
             None,
-            allow_cross_layer_fusion=False,
+            allow_cross_layer_fusion=(
+                is_maca()
+                and self.config.model_type == "deepseek_v41"
+                and envs.MX_ENABLE_DSV41_MEGA_MHC.get()
+            ),
         )
 
 

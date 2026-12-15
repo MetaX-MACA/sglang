@@ -909,6 +909,7 @@ class Envs:
     # PD disaggregation optimization (Metax)
     # ===================================================================
     MX_ENABLE_FUSE_MHC_PRE = EnvBool(False)
+    MX_ENABLE_DSV41_MEGA_MHC = EnvBool(False)
     MX_ENABLE_FUSE_RMSNORM_QUANT = EnvBool(False)
     MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL = EnvBool(False)
     MX_ENABLE_FUSE_SILUMUL_QUANT = EnvBool(False)

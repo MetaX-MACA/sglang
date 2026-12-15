@@ -30,7 +30,10 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
+from sglang.kernels.ops.layernorm.mhc_mega import (
+    mhc_mega_boundary,
+    mhc_mega_boundary_maca,
+)
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
     MAX_ROWS as DECODE_POST_COMBINE_MAX_ROWS,
 )
@@ -134,6 +137,7 @@ class HcConfig(NamedTuple):
     pre_from_prev: bool
     cp_prefill: bool
     maca_fused_pre: bool = False
+    maca_mega_mhc: bool = False
 
 
 class HcSubLayer(NamedTuple):
@@ -164,11 +168,21 @@ class HcQuantized(NamedTuple):
     """Normed, and already quantized for the sublayer's first projection."""
 
     rows: torch.Tensor
-    # An Mxfp8SwizzledInput (FlashInfer 128x4) or a DeepGEMM-packed (fp8, scale) pair.
+    # An Mxfp8SwizzledInput (FlashInfer 128x4), a DeepGEMM-packed (fp8, scale) pair,
+    # or a MACA per-token (int8, scale) pair.
     pair: Tuple[torch.Tensor, torch.Tensor]
 
 
-HcPreOutput: TypeAlias = Union[HcNormed, HcQuantized]
+class HcPackedInt8(NamedTuple):
+    """Normed, INT8-quantized, and packed directly into the DeepEP dispatch layout."""
+
+    packed: torch.Tensor
+    rows: torch.Tensor
+    int8_rows: torch.Tensor
+    scale: torch.Tensor
+
+
+HcPreOutput: TypeAlias = Union[HcNormed, HcQuantized, HcPackedInt8]
 """The next sublayer's input, built by the previous post; a receiver skips step 2
 (and ``pre``) entirely. Always normed -- combine and norm travel together."""
 
@@ -268,6 +282,7 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8_deepgemm: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
+    maca_mega_ok: bool = False
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -307,25 +322,29 @@ def make_boundary(
     accepts_mxfp8_deepgemm: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
+    maca_mega_ok: bool = False,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
+    maca_norm_ok = (
+        not norm.cast_x_before_out_mul
+        and norm.variance_size_override is None
+        and norm.weight.shape == (5120,)
+        and norm.weight.is_contiguous()
+    )
     return HcNextBoundary(
         norm=norm,
         accepts_mxfp8=accepts_mxfp8,
         norm_fusable=(
             not norm.fused_quant
-            and not norm.cast_x_before_out_mul
-            and norm.variance_size_override is None
             and norm.weight.dtype == torch.bfloat16
-            # TODO: support other norm shape
-            and norm.weight.shape == (5120,)
-            and norm.weight.is_contiguous()
+            and maca_norm_ok
         ),
         hc=hc,
         accepts_mxfp8_deepgemm=accepts_mxfp8_deepgemm,
         mega_moe_input=mega_moe_input,
         extend=extend,
+        maca_mega_ok=maca_mega_ok and maca_norm_ok,
     )
 
 
@@ -516,6 +535,8 @@ def combine(
     """The sublayer's input: ``norm(sum_k pre[k] * R[k])``, short-circuited by
     whatever the previous post left in ``state.input``."""
     shortcut = state.input
+    if isinstance(shortcut, HcPackedInt8):
+        return (shortcut.packed, shortcut.rows, (shortcut.int8_rows, shortcut.scale))
     if isinstance(shortcut, HcQuantized):
         if quantized is not None:
             quantized.append(shortcut.pair)
@@ -800,6 +821,59 @@ def _post_fusion(
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
+    if (
+        next is not None
+        and next.maca_mega_ok
+        and next.hc is not None
+        and cfg.maca_mega_mhc
+        and cfg.mult == 4
+        and cfg.hidden == 5120
+        and not get_forward().sp_active
+        and not is_batch_invariant_mode_enabled()
+        and y.is_cuda
+        and y.dtype == torch.bfloat16
+        and y.shape[0] > 0
+        and residual.shape[1:] == (4, 5120)
+    ):
+        next_hc = next.hc
+        next_norm = next_hc.norm
+        fused_quant = bool(next_norm.fused_quant)
+        packed_quant = bool(fused_quant and next_norm.packed_quant)
+        updated, normalized, y_int8, y_int8_scale, packed, stats = (
+            mhc_mega_boundary_maca(
+                y,
+                residual,
+                pre,
+                post_mix,
+                comb,
+                next_hc.fn,
+                next_hc.scale,
+                next_hc.base,
+                next_norm.weight,
+                next_hc.cfg.rms_eps,
+                next_hc.cfg.eps,
+                next_norm.variance_epsilon,
+                next_hc.cfg.sinkhorn_iters,
+                fused_quant=fused_quant,
+                packed_quant=packed_quant,
+                packed_size=next_norm.packed_size if packed_quant else None,
+            )
+        )
+        if packed is not None:
+            return HcState(
+                updated,
+                pre,
+                HcPackedInt8(packed, normalized, y_int8, y_int8_scale),
+                stats,
+            )
+        if y_int8 is not None:
+            return HcState(
+                updated,
+                pre,
+                HcQuantized(normalized, (y_int8, y_int8_scale)),
+                stats,
+            )
+        return HcState(updated, pre, HcNormed(normalized), stats)
     if (
         next is not None
         and next.norm_fusable

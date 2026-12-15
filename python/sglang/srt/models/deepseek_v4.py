@@ -3408,7 +3408,16 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                 and is_maca()
                 and envs.MX_ENABLE_FUSE_MHC_PRE.get()
             ),
+            maca_mega_mhc=(
+                config.model_type == "deepseek_v41"
+                and is_maca()
+                and envs.MX_ENABLE_DSV41_MEGA_MHC.get()
+            ),
         )
+        if self.hc_cfg.maca_mega_mhc:
+            logger.info_once(
+                "DSV4.1 MACA: enabling fused DeepGEMM mega_mhc boundary."
+            )
         self.attn_hc: Optional[mhc.HcSubLayer] = None
         self.ffn_hc: Optional[mhc.HcSubLayer] = None
         self._hc_attn_tf32_parts = self._hc_ffn_tf32_parts = None
