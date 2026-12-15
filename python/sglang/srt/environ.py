@@ -947,6 +947,9 @@ class Envs:
     MX_TRANS_FP8_SCALE_LAYOUT = EnvBool(False)
     MX_ENABLE_SBO_OVERLAP_DISPATCH = EnvBool(False)
     MX_ENABLE_DSV4_SBO_MOE_SEPARATE_STREAM = EnvBool(False)
+    # Override the MACA W4A8 masked down-GEMM grid size in SBO mode.
+    # A non-positive value preserves the runtime-selected number of SMs.
+    MX_MASKED_INT8_INT4_GEMM_NUM_BLOCKS = EnvInt(0)
     # Skip bounded-replay late layers for intermediate chunked-prefill chunks.
     # The final chunk recomputes the complete SWA tail.
     MX_ENABLE_DSV41_SKIP_INTERMEDIATE_CHUNK_TAIL = EnvBool(False)
