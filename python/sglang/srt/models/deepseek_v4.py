@@ -1033,6 +1033,9 @@ class MqaAttentionBase(nn.Module):
     wo_a_fp8_block128: bool = False
     use_mega_attention: bool = False
 
+    def accepts_deepgemm_mxfp8_input(self) -> bool:
+        return False
+
     def __init__(
         self,
         config: DeepSeekV4Config,
