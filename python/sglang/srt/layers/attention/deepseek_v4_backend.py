@@ -254,27 +254,31 @@ def _maca_window_prefill(
 
     # Keep both cache address spaces intact. Only the query rows and their
     # lookup tables are local to each independent FlashMLA schedule.
-    out = q.new_empty((*q.shape[:-1], head_dim_v))
+    out = None
     for start in range(0, q.shape[0], _MACA_WINDOW_PREFILL_ROWS):
         rows = slice(start, start + _MACA_WINDOW_PREFILL_ROWS)
-        out[rows].copy_(
-            flash_mla_with_kvcache(
-                q=q[rows],
-                head_dim_v=head_dim_v,
-                block_table=None,
-                cache_seqlens=None,
-                tile_scheduler_metadata=_create_flashmla_metadata(),
-                indices=indices[rows],
-                topk_length=topk_length[rows],
-                extra_indices_in_kvcache=(
-                    None if extra_indices is None else extra_indices[rows]
-                ),
-                extra_topk_length=(
-                    None if extra_topk_length is None else extra_topk_length[rows]
-                ),
-                **shared,
-            )[0]
-        )
+        chunk = flash_mla_with_kvcache(
+            q=q[rows],
+            head_dim_v=head_dim_v,
+            block_table=None,
+            cache_seqlens=None,
+            tile_scheduler_metadata=_create_flashmla_metadata(),
+            indices=indices[rows],
+            topk_length=topk_length[rows],
+            extra_indices_in_kvcache=(
+                None if extra_indices is None else extra_indices[rows]
+            ),
+            extra_topk_length=(
+                None if extra_topk_length is None else extra_topk_length[rows]
+            ),
+            **shared,
+        )[0]
+        if out is None:
+            # Match the unchunked kernel's output dtype even for mixed precision.
+            out = chunk.new_empty((q.shape[0], *chunk.shape[1:]))
+        out[rows].copy_(chunk)
+        del chunk
+    assert out is not None
     return out.squeeze(1)
 
 

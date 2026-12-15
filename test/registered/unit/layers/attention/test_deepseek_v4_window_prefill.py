@@ -13,7 +13,9 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestWindowPrefill(unittest.TestCase):
-    def _check_dispatch(self, mode, rows, expected_sizes, *, compressed=False):
+    def _check_dispatch(
+        self, mode, rows, expected_sizes, *, compressed=False, save=True, mixed=False
+    ):
         pool = Mock(spec=backend.DeepSeekV4TokenToKVPool)
         pool.request_window = Mock()
         pool.dtype = torch.float8_e4m3fn
@@ -47,10 +49,12 @@ class TestWindowPrefill(unittest.TestCase):
         runner.softmax_scale = 0.5
         sink = torch.zeros(2)
         q = torch.arange(rows * 2 * 4, dtype=torch.float32).view(rows, 2, 4)
+        if mixed:
+            q = q.bfloat16()
         flash = Mock()
         flash.get_mla_metadata.side_effect = lambda: (object(), None)
         flash.flash_mla_with_kvcache.side_effect = lambda **kw: (
-            kw["q"][..., :2] + 1,
+            kw["q"][..., :2].float() + 1,
             None,
         )
         platform = SimpleNamespace(is_sm120=False, is_sm100=False, is_blackwell=False)
@@ -67,13 +71,17 @@ class TestWindowPrefill(unittest.TestCase):
                 SimpleNamespace(forward_mode=mode),
                 compress_ratio=2 if compressed else 0,
                 attn_sink=sink,
+                save_kv_cache=save,
             )
 
-        runner.store_cache.assert_called_once()
+        if save:
+            runner.store_cache.assert_called_once()
+        else:
+            runner.store_cache.assert_not_called()
         pool.request_window.commit.assert_called_once()
         calls = [c.kwargs for c in flash.flash_mla_with_kvcache.call_args_list]
         self.assertEqual([c["q"].shape[0] for c in calls], expected_sizes)
-        torch.testing.assert_close(result, q[..., :2] + 1)
+        torch.testing.assert_close(result, q[..., :2].float() + 1, rtol=0, atol=0)
         schedules = [c["tile_scheduler_metadata"] for c in calls]
         if len(calls) == 1:
             self.assertIs(schedules[0], core.get_flashmla_metadata.return_value)
@@ -106,6 +114,22 @@ class TestWindowPrefill(unittest.TestCase):
     def test_long_prefill(self):
         self._check_dispatch(ForwardMode.EXTEND, 8192, [1024] * 8)
         self._check_dispatch(ForwardMode.EXTEND, 1025, [1024, 1], compressed=True)
+
+    def test_chunked_output_preserves_kernel_dtype(self):
+        # The split path should have the same return contract as one launch.
+        self._check_dispatch(ForwardMode.EXTEND, 1024, [1024], mixed=True)
+        self._check_dispatch(ForwardMode.EXTEND, 1025, [1024, 1], mixed=True)
+
+    def test_reported_boundary_without_cache_store(self):
+        for rows in (6553, 6554):
+            with self.subTest(rows=rows):
+                self._check_dispatch(
+                    ForwardMode.EXTEND,
+                    rows,
+                    [1024] * 6 + [rows - 6144],
+                    compressed=True,
+                    save=False,
+                )
 
     def test_non_chunked_paths(self):
         self._check_dispatch(ForwardMode.EXTEND, 1024, [1024])
