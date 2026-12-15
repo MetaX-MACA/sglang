@@ -16,7 +16,11 @@ from sglang.kernels.ops.attention.dsv4.kv_layout import (
     get_kv_cache_format,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils.device import is_maca
+
+_is_maca = is_maca()
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 
@@ -70,6 +74,20 @@ def dequantize_k_cache_paged_dsv4(
         (num_tokens, 1, DIM_NOPE + DIM_ROPE) bfloat16.
     """
     layout = KVLayout.parse(layout)
+    if _is_maca and envs.MX_ENABLE_DEEP_GEMM_OPS.get() and layout is KVLayout.V4:
+        cache_format = get_kv_cache_format(quant_k_cache.dtype)
+        if cache_format is DSV4KVCacheFormat.FP8:
+            from deep_gemm import (
+                dequantize_k_cache_paged as deep_gemm_dequantize_k_cache_paged,
+            )
+
+            return deep_gemm_dequantize_k_cache_paged(
+                quant_k_cache,
+                page_table_1_flattened,
+                page_size,
+                out=out,
+                backend="maca_c",
+            )
     # Dispatch on layout, never on dtype: V4-INT8 and V41_INT8 both carry
     # torch.int8 but have different rows (576 B with a bf16 RoPE tail plus 32 B
     # of scales, vs 512 B of quantized RoPE plus 64 B of fp32 scales), so
@@ -246,6 +264,19 @@ def dequantize_k_cache_paged_int8_v41(
     assert quant_k_cache.is_contiguous()
     assert quant_k_cache.dtype in (torch.int8, torch.uint8)
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
+
+    if _is_maca and envs.MX_ENABLE_DEEP_GEMM_OPS.get():
+        from deep_gemm import (
+            dequantize_k_cache_paged_int8_v41 as _dg_dequant_v41_int8,
+        )
+
+        return _dg_dequant_v41_int8(
+            quant_k_cache,
+            page_table_1_flattened,
+            page_size,
+            out=out,
+            backend="maca_c",
+        )
 
     quant_k_cache_u8 = quant_k_cache.view(torch.uint8)
     num_tokens = page_table_1_flattened.shape[0]

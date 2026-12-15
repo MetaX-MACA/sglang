@@ -12,6 +12,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl, is_maca_runtime
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.moe import moe_route_radix, moe_route_warp
+from sglang.srt.environ import envs
 
 _SCORING_FUNC_MAP = {
     "sigmoid": 0,
@@ -335,6 +336,33 @@ def moe_fused_gate(
         ), "packed_out must be [M, topk]"
     if routed_scaling_factor is None:
         routed_scaling_factor = 1.0
+
+    if is_maca_runtime() and envs.MX_ENABLE_DEEP_GEMM_OPS.get():
+        from deep_gemm import moe_fused_gate as deep_gemm_moe_fused_gate
+
+        return deep_gemm_moe_fused_gate(
+            scores,
+            bias,
+            topk,
+            scoring_func=scoring_func,
+            num_fused_shared_experts=num_fused_shared_experts,
+            renormalize=renormalize,
+            routed_scaling_factor=routed_scaling_factor,
+            apply_routed_scaling_factor_on_output=(
+                apply_routed_scaling_factor_on_output
+            ),
+            moe_softcapping=moe_softcapping,
+            num_expert_group=num_expert_group,
+            topk_group=topk_group,
+            bias_alt=bias_alt,
+            input_ids=input_ids,
+            bias_alt_token_id=bias_alt_token_id,
+            num_token_non_padded=num_token_non_padded,
+            renormalize_epsilon=renormalize_epsilon,
+            packed_out=packed_out,
+            sqrtsoftplus_log1p=sqrtsoftplus_log1p,
+            backend="maca_c",
+        )
 
     cuda = current_arch().cuda
 

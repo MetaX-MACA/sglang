@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.activation.minimax_m3_swiglu import swiglu_oai_split
+from sglang.kernels.ops.moe.moe_sum_reduce import moe_sum_reduce
 from sglang.srt.layers import zero_copy_context
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_cuda
@@ -14,8 +15,6 @@ from sglang.srt.utils.custom_op import register_custom_op
 _is_cuda = is_cuda()
 
 if _is_cuda:
-    from sgl_kernel import moe_sum_reduce
-
     from sglang.kernels.ops.activation.activation import (
         silu_and_mul,
         silu_and_mul_with_activation_rounding,

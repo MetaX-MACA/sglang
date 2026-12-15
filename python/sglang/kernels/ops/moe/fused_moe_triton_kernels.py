@@ -4,7 +4,7 @@ from __future__ import annotations
 import functools
 import os
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -836,7 +836,7 @@ def _get_b_tma_desc_cached(B: torch.Tensor, block_n: int, block_k: int):
 
 
 def invoke_fused_moe_kernel(
-    A: torch.Tensor,
+    A: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
     B: torch.Tensor,
     bias: Optional[torch.Tensor],
     C: torch.Tensor,
@@ -992,7 +992,14 @@ def invoke_fused_moe_kernel(
             assert per_channel_quant, (
                 "INT8 activation quantization requires per-channel weight scales"
             )
-            if A.dtype == torch.int8:
+            if isinstance(A, tuple):
+                # The caller fused SiLU-and-mul with per-token INT8 quantization.
+                A, A_scale = A
+                assert A.dtype == torch.int8
+                assert A.is_contiguous()
+                assert A_scale is not None and A_scale.dtype == torch.float32
+                assert A_scale.shape == (A.shape[0], 1)
+            elif A.dtype == torch.int8:
                 assert A_scale is not None
             else:
                 A, A_scale = per_token_quant_int8(A)

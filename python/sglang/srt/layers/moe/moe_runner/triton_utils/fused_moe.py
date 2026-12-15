@@ -26,7 +26,11 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     moe_sum_reduce_triton,
     support_tensor_descriptor,
 )
-from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+from sglang.kernels.ops.moe.moe_sum_reduce import moe_sum_reduce
+from sglang.kernels.ops.quantization.int8_kernel import (
+    fused_silu_mul_clamp_quant_int8,
+    has_fused_silu_mul_clamp_quant_int8,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -69,8 +73,6 @@ _is_maca = is_maca()
 
 
 if _is_cuda:
-    from sgl_kernel import moe_sum_reduce
-
     from sglang.kernels.ops.activation.activation import (
         gelu_and_mul,
         gelu_tanh_and_mul,
@@ -93,10 +95,8 @@ elif _is_hip:
     # Note: vllm_ops is not needed for HIP when _use_aiter=False
     # because the code uses moe_sum_reduce_triton as fallback (line 619)
 elif _is_xpu:
-    from sgl_kernel import moe_sum_reduce, silu_and_mul
+    from sgl_kernel import silu_and_mul
 elif _is_musa:
-    from sgl_kernel import moe_sum_reduce
-
     _silu_and_mul_musa = torch.nn.SwishGLU()
 
 # Try to import vllm_ops for non-CUDA/HIP/XPU platforms
@@ -1073,10 +1073,31 @@ def _fused_moe_kernel_sequence(
         and 128 < N // 2 < 256
         and (N // 2) % 16 == 0
     )
+    use_maca_fused_silu_quant = (
+        _is_maca
+        and envs.MX_ENABLE_FUSE_SILUMUL_QUANT.get()
+        and has_fused_silu_mul_clamp_quant_int8()
+        and (use_int4_w4a8 or use_int8_w8a8)
+        and block_shape is None
+        and per_channel_quant
+        and not filter_expert
+        and activation == "silu"
+        and is_gated
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and not use_fp4_w4a8
+        and not fuse_swiglu_interleaved
+        and swiglu_limit is not None
+        and hidden_states.dtype == torch.bfloat16
+        and (
+            hooks is None
+            or (hooks.after_gate_up is None and hooks.after_down is None)
+        )
+    )
     if not fuse_swiglu_interleaved:
         intermediate_cache2 = (
             None
-            if use_native_fused_fp8_tail
+            if (use_native_fused_fp8_tail or use_maca_fused_silu_quant)
             else torch.empty(
                 (total_tokens, N // 2),
                 device=hidden_states.device,
@@ -1163,7 +1184,13 @@ def _fused_moe_kernel_sequence(
                 swiglu_limit_for_silu_and_mul_clamp = swiglu_limit
 
             if not filter_expert:
-                if (
+                if use_maca_fused_silu_quant:
+                    gate_up = intermediate_cache1.view(-1, N)
+                    quantized, scales = fused_silu_mul_clamp_quant_int8(
+                        gate_up, float(swiglu_limit)
+                    )
+                    intermediate_cache2 = (quantized, scales)
+                elif (
                     _is_maca
                     and (use_fp8_w8a8 or use_fp4_w4a8)
                     and envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get()
@@ -1496,8 +1523,14 @@ def moe_combine_topk(
                 out=out_hidden_states,
             ).squeeze(dim=1)
         else:
+            if _is_maca and envs.MX_ENABLE_DEEP_GEMM_OPS.get():
+                moe_sum_reduce(
+                    intermediate_cache3.view(*intermediate_cache3.shape),
+                    out_hidden_states,
+                    routed_scaling_factor,
+                )
             # According to micro benchmark results, torch.compile can get better performance for small token.
-            if _use_moe_sum_reduce_torch_compile(num_tokens):
+            elif _use_moe_sum_reduce_torch_compile(num_tokens):
                 if is_arch_support_pdl():
                     moe_sum_reduce_triton(
                         intermediate_cache3.view(*intermediate_cache3.shape),
@@ -1525,8 +1558,14 @@ def moe_combine_topk(
                 out_hidden_states,
             )
         else:
+            if _is_maca and envs.MX_ENABLE_DEEP_GEMM_OPS.get():
+                moe_sum_reduce(
+                    intermediate_cache3.view(*intermediate_cache3.shape),
+                    out_hidden_states,
+                    routed_scaling_factor,
+                )
             # According to micro benchmark results, torch.compile can get better performance for small token.
-            if _use_moe_sum_reduce_torch_compile(num_tokens):
+            elif _use_moe_sum_reduce_torch_compile(num_tokens):
                 moe_sum_reduce_torch_compile(
                     intermediate_cache3.view(*intermediate_cache3.shape),
                     out_hidden_states,

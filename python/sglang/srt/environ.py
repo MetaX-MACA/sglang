@@ -949,6 +949,7 @@ class Envs:
     # Skip bounded-replay late layers for intermediate chunked-prefill chunks.
     # The final chunk recomputes the complete SWA tail.
     MX_ENABLE_DSV41_SKIP_INTERMEDIATE_CHUNK_TAIL = EnvBool(False)
+    MX_ENABLE_DEEP_GEMM_OPS = EnvBool(False)
     MX_ENABLE_WARMUP_OUTPUT = EnvBool(True)
     MX_DSV4_PAGED_MQA_LOGITS_BACKEND = EnvStr("maca_c")
     MX_OPT_DSV4_PREFILL_ATTN = EnvBool(True)

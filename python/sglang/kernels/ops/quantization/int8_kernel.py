@@ -1,5 +1,6 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import logging
+import math
 from typing import Tuple
 
 import torch
@@ -7,6 +8,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_maca
 
 _is_cuda = is_cuda()
@@ -135,6 +137,16 @@ def per_token_quant_int8(x, scale_dtype=torch.float32, cal_sum=False):
         return x_q, scales
 
     assert x.is_contiguous()
+    if _is_maca and envs.MX_ENABLE_DEEP_GEMM_OPS.get() and x.is_cuda and x.numel() > 0:
+        from deep_gemm import per_token_quant_int8 as deep_gemm_per_token_quant_int8
+
+        return deep_gemm_per_token_quant_int8(
+            x,
+            scale_dtype=scale_dtype,
+            cal_sum=cal_sum,
+            backend="maca_c",
+        )
+
     if (
         _sgl_scaled_int8_quant is not None
         and not cal_sum
@@ -198,6 +210,88 @@ def per_token_quant_int8(x, scale_dtype=torch.float32, cal_sum=False):
         return x_q, scales, x_sum
     else:
         return x_q, scales
+
+
+def has_fused_silu_mul_clamp_quant_int8() -> bool:
+    """Return whether a MACA fused SiLU-mul-clamp + INT8 quant backend is available."""
+    if not _is_maca:
+        return False
+    if envs.MX_ENABLE_DEEP_GEMM_OPS.get():
+        try:
+            import deep_gemm
+
+            if hasattr(deep_gemm, "fused_silu_mul_clamp_quant_int8"):
+                return True
+        except ImportError:
+            pass
+    try:
+        from mcoplib import op as _mcoplib_op
+
+        if hasattr(_mcoplib_op, "fused_silu_mul_clamp_quant_int8"):
+            return True
+    except ImportError:
+        pass
+    return False
+
+
+def fused_silu_mul_clamp_quant_int8(
+    gate_up: torch.Tensor, swiglu_limit: float
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fuse clamped SiLU-and-mul with symmetric per-token INT8 quantization."""
+    if gate_up.dtype != torch.bfloat16:
+        raise TypeError(f"gate_up must be BF16, got {gate_up.dtype}")
+    if gate_up.dim() != 2:
+        raise ValueError(
+            f"gate_up must have shape [M, 2 * N], got {tuple(gate_up.shape)}"
+        )
+    if not gate_up.is_contiguous():
+        raise ValueError("gate_up must be contiguous")
+    if gate_up.shape[1] % 2:
+        raise ValueError("gate_up last dimension must be even")
+
+    limit = float(swiglu_limit)
+    if not math.isfinite(limit) or limit < 0:
+        raise ValueError(
+            f"swiglu_limit must be finite and non-negative, got {swiglu_limit}"
+        )
+
+    rows, width = gate_up.shape
+    output_width = width // 2
+    if rows == 0:
+        return (
+            torch.empty(
+                (0, output_width), dtype=torch.int8, device=gate_up.device
+            ),
+            torch.empty(
+                (0, 1), dtype=torch.float32, device=gate_up.device
+            ),
+        )
+
+    if envs.MX_ENABLE_DEEP_GEMM_OPS.get():
+        from deep_gemm import (
+            fused_silu_mul_clamp_quant_int8 as deep_gemm_fused_silu_quant,
+        )
+
+        quantized, scales = deep_gemm_fused_silu_quant(
+            gate_up, limit, backend="maca_c"
+        )
+    else:
+        from mcoplib.op import (
+            fused_silu_mul_clamp_quant_int8 as _mc_fused_silu_quant,
+        )
+
+        quantized, scales = _mc_fused_silu_quant(gate_up, limit)
+    if quantized.shape != (rows, output_width) or quantized.dtype != torch.int8:
+        raise RuntimeError(
+            "fused_silu_mul_clamp_quant_int8 returned an unexpected quantized "
+            f"tensor: shape={tuple(quantized.shape)}, dtype={quantized.dtype}"
+        )
+    if scales.shape != (rows, 1) or scales.dtype != torch.float32:
+        raise RuntimeError(
+            "fused_silu_mul_clamp_quant_int8 returned unexpected scales: "
+            f"shape={tuple(scales.shape)}, dtype={scales.dtype}"
+        )
+    return quantized, scales
 
 
 # Not fp8_kernel._per_token_group_quant_8bit: that kernel multiplies by 1 / scale and

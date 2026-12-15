@@ -164,6 +164,17 @@ class SiluAndMul(BaseFusedOp):
         if self.fused_quant:
             if x.ndim != 2:
                 raise ValueError("Fused INT8 SiLU requires a 2D input")
+            if (
+                _is_maca
+                and envs.MX_ENABLE_DEEP_GEMM_OPS.get()
+                and limit is not None
+                and x.dtype == torch.bfloat16
+            ):
+                from sglang.kernels.ops.quantization.int8_kernel import (
+                    fused_silu_mul_clamp_quant_int8,
+                )
+
+                return fused_silu_mul_clamp_quant_int8(x.contiguous(), float(limit))
             output = torch.empty(
                 (x.shape[0], x.shape[1] // 2), device=x.device, dtype=torch.int8
             )
