@@ -907,13 +907,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         if on_publish is not None:
             on_publish(batch_output.new_seq_lens)
 
-        if logits_output.hidden_states is None:
-            raise RuntimeError(
-                "DSpark requires target aux hidden capture for prefill, but got None. "
-                "Make sure the target model has DFlash layers-to-capture configured."
-            )
-        # Must inject before prefill returns: the scheduler may update radix
-        # afterward, invalidating out_cache_loc.
+        # Must update swa_valid_from for newly placed requests even when an
+        # intermediate chunk skips draft KV injection.
         device = placement.positions.device
         draft_pool = self._kv_injector.draft_model_runner.token_to_kv_pool
         if (
@@ -934,6 +929,24 @@ class DSparkWorkerV2(BaseSpecWorker):
                 draft_pool.set_swa_valid_from(
                     batch.req_pool_indices.index_select(0, placed_rows), valid_from
                 )
+        if getattr(logits_output, "skip_dspark_prefill_injection", False):
+            # The final chunk injects the real, recomputed SWA tail. Avoid
+            # projecting or writing this intermediate chunk's placeholders.
+            logits_output.hidden_states = None
+            logits_output.hidden_states_token_indices = None
+            batch_output.next_draft_input = make_next_draft_input(
+                bonus_tokens=next_token_ids,
+                new_seq_lens=new_seq_lens,
+            )
+            return batch_output
+
+        if logits_output.hidden_states is None:
+            raise RuntimeError(
+                "DSpark requires target aux hidden capture for prefill, but got None. "
+                "Make sure the target model has DFlash layers-to-capture configured."
+            )
+        # Must inject before prefill returns: the scheduler may update radix
+        # afterward, invalidating out_cache_loc.
         # Inject under the draft's TP placement, like the draft and decode paths.
         with self._draft_context():
             self._kv_injector.inject_prefill(

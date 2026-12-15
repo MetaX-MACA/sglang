@@ -234,6 +234,10 @@ class LogitsProcessorOutput:
 
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None
+    # Set when a DSpark capture layer was skipped on an intermediate prefill
+    # chunk. The packed capture rows are placeholders and must not enter draft KV.
+    skip_dspark_prefill_injection: bool = False
+    skip_prefill_logits: bool = False
     # When set, next_token_logits is this rank's [#seq, V / tp] vocabulary shard,
     # laid out as this VocabShard describes.
     next_token_logits_vocab_shard: Optional[Any] = None
