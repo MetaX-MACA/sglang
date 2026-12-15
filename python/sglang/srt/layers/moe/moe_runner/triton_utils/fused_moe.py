@@ -1235,10 +1235,29 @@ def _fused_moe_kernel_sequence(
             or (hooks.after_gate_up is None and hooks.after_down is None)
         )
     )
+    fused_situ_quant = None
+    if (
+        _is_maca
+        and activation == "situ"
+        and is_gated
+        and use_int4_w4a8
+        and hooks is None  # LoRA needs the unquantized activation.
+        and hidden_states.dtype == torch.bfloat16
+        and gemm1_limit is not None
+        and N <= 2 * 65536
+    ):
+        from mcoplib import op
+
+        fused_situ_quant = getattr(op, "fused_situ_and_mul_int8_quant", None)
+
     if not fuse_swiglu_interleaved:
         intermediate_cache2 = (
             None
-            if (use_native_fused_fp8_tail or use_maca_fused_silu_quant)
+            if (
+                use_native_fused_fp8_tail
+                or use_maca_fused_silu_quant
+                or fused_situ_quant is not None
+            )
             else torch.empty(
                 (total_tokens, N // 2),
                 device=hidden_states.device,
@@ -1402,14 +1421,21 @@ def _fused_moe_kernel_sequence(
                 intermediate_cache2.copy_(F.silu(x[..., :d]) * x[..., d:])
     elif activation == "situ" and is_gated:
         if is_maca():
-            from mcoplib.triton_situ_and_mul import situ_and_mul
+            x = intermediate_cache1.view(-1, N)
+            situ_beta = gemm1_alpha if gemm1_alpha is not None else 4.0
+            if fused_situ_quant is not None:
+                intermediate_cache2, a2_scale = fused_situ_quant(
+                    x, situ_beta, gemm1_limit
+                )
+            else:
+                from mcoplib.triton_situ_and_mul import situ_and_mul
 
-            situ_and_mul(
-                intermediate_cache1.view(-1, N),
-                situ_beta=(gemm1_alpha if gemm1_alpha is not None else 4.0),
-                situ_linear_beta=gemm1_limit,
-                out=intermediate_cache2.view(-1, N // 2),
-            )
+                situ_and_mul(
+                    x,
+                    situ_beta=situ_beta,
+                    situ_linear_beta=gemm1_limit,
+                    out=intermediate_cache2.view(-1, N // 2),
+                )
         else:
             d = N // 2
             x = intermediate_cache1.view(-1, N)
