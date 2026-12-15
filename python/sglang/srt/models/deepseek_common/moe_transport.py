@@ -108,6 +108,9 @@ def _attn_tp_all_gather_chunks(
 
 
 class MoeRowTransport(ComputeTransport):
+    pre_quant_input = None
+    precomputed_router_logits = None
+
     def __init__(
         self,
         moe,
@@ -120,6 +123,7 @@ class MoeRowTransport(ComputeTransport):
         use_cp=None,
         moe_gather=None,
         attn_scatter=None,
+        pre_quant_input=None,
     ):
         _use_cp = is_cp_active(forward_batch) if use_cp is None else use_cp
         _use_tp_moe_gather = (
@@ -176,10 +180,35 @@ class MoeRowTransport(ComputeTransport):
             # floating-point rows, so gather the actual normalized BF16 operand;
             # the no-A2A MoE runner performs its own activation quantization.
             hidden_states = hidden_states[1]
+        _pre_quant_out = None
+        _precomputed_router_logits = None
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
             if moe_a2a_backend.is_none():
-                hidden_states = attn_cp_interleave_gather(hidden_states)
+                if (
+                    pre_quant_input is not None
+                    and not isinstance(hidden_states, tuple)
+                    and hidden_states.shape[0] > 0
+                ):
+                    x_int8, x_scale = pre_quant_input
+                    if x_scale.ndim == 1:
+                        x_scale = x_scale.unsqueeze(-1)
+                    local_router_logits = moe.gate(hidden_states)
+                    x_int8_g = attn_cp_interleave_gather(x_int8)
+                    x_scale_g = attn_cp_interleave_gather(x_scale)
+                    router_logits_g = attn_cp_interleave_gather(local_router_logits)
+                    # All consumers of hidden_states on this path (shared_experts,
+                    # routed experts, topk) use pre_quant_input / precomputed_router_logits;
+                    # hidden_states itself serves only for shape/dtype/inplace output.
+                    hidden_states = torch.empty(
+                        x_int8_g.shape,
+                        dtype=hidden_states.dtype,
+                        device=x_int8_g.device,
+                    )
+                    _pre_quant_out = (x_int8_g, x_scale_g)
+                    _precomputed_router_logits = router_logits_g
+                else:
+                    hidden_states = attn_cp_interleave_gather(hidden_states)
             else:
                 assert (
                     moe_a2a_backend.is_deepep()
@@ -205,6 +234,17 @@ class MoeRowTransport(ComputeTransport):
             # self_attn has already reduced across attention TP, so these hidden
             # states are replicated and must not be summed by a partial gather.
             dp_gather_replicate(hidden_states, local_hidden_states, forward_batch)
+        elif (
+            pre_quant_input is not None
+            and not _use_tp_attn_a2a_scatter
+            and get_moe_a2a_backend().is_none()
+            and not isinstance(hidden_states, tuple)
+            and hidden_states.shape[0] > 0
+        ):
+            x_int8, x_scale = pre_quant_input
+            if x_scale.ndim == 1:
+                x_scale = x_scale.unsqueeze(-1)
+            _pre_quant_out = (x_int8, x_scale)
         _a2a_scatter_chunks = None
         if _use_tp_attn_a2a_scatter:
             s, r = get_parallel().attn_tp_size, get_parallel().attn_tp_rank
@@ -241,6 +281,8 @@ class MoeRowTransport(ComputeTransport):
             else nullcontext()
         )
         self.input = hidden_states
+        self.pre_quant_input = _pre_quant_out
+        self.precomputed_router_logits = _precomputed_router_logits
         self.input_ids, self.input_ids_global = input_ids, input_ids_global
         self.batch = forward_batch
         self.cp_return_contiguous = cp_return_contiguous

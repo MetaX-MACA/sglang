@@ -704,15 +704,23 @@ def _fused_moe_kernel_sequence(
         down_moe_use_tma = False
 
     if a1_q is not None:
-        assert (
+        valid_fp8 = (
             use_fp8_w8a8
             and block_shape is not None
-            and a1_scale is not None
             and a1_q.dtype == torch.float8_e4m3fn
+        )
+        valid_int8 = (
+            (use_int8_w8a8 or use_int4_w4a8)
+            and block_shape is None
+            and a1_q.dtype == torch.int8
+        )
+        assert (
+            (valid_fp8 or valid_int8)
+            and a1_scale is not None
             and a1_q.is_contiguous()
             and a1_q.shape[0] >= num_tokens
             and a1_q.shape[1] == hidden_states.shape[1]
-        ), "a1_q requires block-wise fp8 with matching pre-quantized activation"
+        ), "a1_q requires block-wise fp8 or per-token int8 with matching pre-quantized activation"
 
     padded_tokens = (
         min(num_tokens * topk, E + 1) * (config["BLOCK_SIZE_M"] - 1)
@@ -800,11 +808,19 @@ def _fused_moe_kernel_sequence(
         )
         K = w2.shape[1]
         w1_view = w1.view(dtype=torch.quint4x2)
-        hidden_states_int8 = torch.empty_strided(
-            hidden_states.shape,
-            hidden_states.stride(),
-            dtype=torch.int8,
-            device=hidden_states.device,
+        hidden_states_int8 = (
+            a1_q
+            if (
+                a1_q is not None
+                and a1_q.dtype == torch.int8
+                and a1_q.shape == hidden_states.shape
+            )
+            else torch.empty_strided(
+                hidden_states.shape,
+                hidden_states.stride(),
+                dtype=torch.int8,
+                device=hidden_states.device,
+            )
         )
         kernel_m = gemm.get_kernel_m(
             hidden_states_int8,

@@ -7,15 +7,23 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from sglang.srt.utils import is_cpu, is_cuda, is_hip
+from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_maca
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_cpu = is_cpu()
+_is_maca = is_maca()
 if _is_cuda:
     from sglang.kernels.ops.quantization.per_token_group_quant import (
         per_token_group_quant,
     )
+
+_sgl_scaled_int8_quant = None
+if _is_maca:
+    try:
+        from sgl_kernel import scaled_int8_quant as _sgl_scaled_int8_quant
+    except ImportError:
+        _sgl_scaled_int8_quant = None
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +134,22 @@ def per_token_quant_int8(x, scale_dtype=torch.float32, cal_sum=False):
             return x_q, scales, x_f.sum(dim=-1).to(x.dtype)
         return x_q, scales
 
+    assert x.is_contiguous()
+    if (
+        _sgl_scaled_int8_quant is not None
+        and not cal_sum
+        and scale_dtype == torch.float32
+        and x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.numel() > 0
+    ):
+        x_2d = x if x.ndim == 2 else x.view(-1, x.shape[-1])
+        x_q, scales, _ = _sgl_scaled_int8_quant(x_2d)
+        if x.ndim != 2:
+            x_q = x_q.view(x.shape)
+            scales = scales.view(x.shape[:-1] + (1,))
+        return x_q, scales
+
     M = x.numel() // x.shape[-1]
     N = x.shape[-1]
     x_q = torch.empty_like(x, device=x.device, dtype=torch.int8)
@@ -138,7 +162,6 @@ def per_token_quant_int8(x, scale_dtype=torch.float32, cal_sum=False):
     rows_per_program = _get_per_token_quant_rows_per_program(M, N)
     num_warps = min(max(BLOCK * rows_per_program // 256, 1), 8)
 
-    assert x.is_contiguous()
     if rows_per_program > 1:
         _per_token_quant_int8_multirow[(triton.cdiv(M, rows_per_program),)](
             x,

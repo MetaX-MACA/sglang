@@ -1141,6 +1141,8 @@ class DeepseekV2MoE(nn.Module):
         skip_shared_experts: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        precomputed_router_logits: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         """``return_moe_output`` asks for the pieces unmerged, as `MoEOutput`; only
         the TP paths honor it. Distinct from `get_forward().defer_moe_finalize`,
@@ -1223,6 +1225,8 @@ class DeepseekV2MoE(nn.Module):
                     use_vision_topk=use_vision_topk,
                     return_moe_output=return_moe_output,
                     leave_output_sum=leave_output_sum,
+                    pre_quant_input=pre_quant_input,
+                    precomputed_router_logits=precomputed_router_logits,
                 )
             else:
                 return self.forward_normal(
@@ -1234,6 +1238,8 @@ class DeepseekV2MoE(nn.Module):
                     use_vision_topk=use_vision_topk,
                     return_moe_output=return_moe_output,
                     leave_output_sum=leave_output_sum,
+                    pre_quant_input=pre_quant_input,
+                    precomputed_router_logits=precomputed_router_logits,
                 )
         else:
             return self.forward_deepep(
@@ -1249,6 +1255,8 @@ class DeepseekV2MoE(nn.Module):
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        precomputed_router_logits: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         # Note(kpham-sgl): issue order satisfies 3 constraints:
         # - no stream explosion: main (routed) issued before alt block -> capture reuses 1 alt stream;
@@ -1259,11 +1267,14 @@ class DeepseekV2MoE(nn.Module):
         current_stream = torch.cuda.current_stream()
         # Quantize-once (SGLANG_OPT_MOE_QUANT_ONCE) must happen on the main
         # stream BEFORE the alt-stream fork so both consumers see it.
-        pre_quant_input = (
-            None
-            if use_flashinfer_trtllm_bypass
-            else self._maybe_quant_moe_input_once(hidden_states)
-        )
+        if pre_quant_input is None:
+            pre_quant_input = (
+                None
+                if use_flashinfer_trtllm_bypass
+                else self._maybe_quant_moe_input_once(hidden_states)
+            )
+        elif use_flashinfer_trtllm_bypass:
+            pre_quant_input = None
         self.alt_stream.wait_stream(current_stream)
         should_quant_routed_input_mxfp8 = (
             not use_flashinfer_trtllm_bypass
@@ -1277,7 +1288,10 @@ class DeepseekV2MoE(nn.Module):
         )
 
         # router_logits: (num_tokens, n_experts)
-        if _is_hip:
+        if precomputed_router_logits is not None:
+            router_logits = precomputed_router_logits
+            router_logits_partials = None
+        elif _is_hip:
             router_logits, router_logits_partials = _hip_moe.forward_gate(
                 self,
                 hidden_states,
@@ -1440,6 +1454,8 @@ class DeepseekV2MoE(nn.Module):
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        precomputed_router_logits: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         if self.shared_experts is not None and use_intel_amx_backend(
             self.shared_experts.gate_up_proj
@@ -1453,11 +1469,12 @@ class DeepseekV2MoE(nn.Module):
         if hidden_states.shape[0] > 0:
             # Quantize-once (SGLANG_OPT_MOE_QUANT_ONCE): only worthwhile when
             # the shared expert also runs here on the same tensor.
-            pre_quant_input = (
-                None
-                if skip_shared_experts
-                else self._maybe_quant_moe_input_once(hidden_states)
-            )
+            if pre_quant_input is None:
+                pre_quant_input = (
+                    None
+                    if skip_shared_experts
+                    else self._maybe_quant_moe_input_once(hidden_states)
+                )
             if (
                 not defer_shared
                 and not self._fuse_shared_experts_inside_sbo
@@ -1469,7 +1486,10 @@ class DeepseekV2MoE(nn.Module):
                     pre_quant_input=pre_quant_input,
                 )
             # router_logits: (num_tokens, n_experts)
-            if _is_hip:
+            if precomputed_router_logits is not None:
+                router_logits = precomputed_router_logits
+                router_logits_partials = None
+            elif _is_hip:
                 router_logits, router_logits_partials = _hip_moe.forward_gate(
                     self,
                     hidden_states,

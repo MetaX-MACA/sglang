@@ -3349,11 +3349,24 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             eps=config.rms_norm_eps,
             fused_quant=fuse_attention_input_quant,
         )
+        fuse_moe_prefill_quant = (
+            not self.fused_quant
+            and envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+            and is_maca()
+            and config.hc_pre_from_prev_sublayer
+            and not is_nextn
+            and self._mlp_accepts_maca_int8_input()
+        )
+        if fuse_moe_prefill_quant:
+            logger.info_once(
+                "DSV4.1 MACA prefill: enabling fused mhc_pre INT8 quant + "
+                "INT8 CP gather + shared/routed pre-quant reuse for MoE."
+            )
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
-            fused_quant=self.fused_quant,
-            packed_quant=True,
+            fused_quant=self.fused_quant or fuse_moe_prefill_quant,
+            packed_quant=self.fused_quant,
             packed_size=align_packed_tensor_size(
                 config.hidden_size, envs.MX_DEEPEP_DISPATCH_PACK_ALIGN_SIZE.get()
             ),
@@ -3413,6 +3426,49 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             )
         self._input_layernorm_weight_bf16 = None
         self._post_attention_layernorm_weight_bf16 = None
+
+    def _mlp_accepts_maca_int8_input(self) -> bool:
+        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a8_int8_moe import (
+            CompressedTensorsW4A8Int8MoEMethod,
+        )
+        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+            CompressedTensorsW8A8Int8,
+        )
+        from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8LinearMethod
+
+        if (
+            not get_moe_a2a_backend().is_none()
+            or self.mlp._enable_a2a_moe
+            or self.mlp._fuse_shared_experts_inside_sbo
+        ):
+            return False
+        experts_scheme = getattr(self.mlp.experts, "scheme", None)
+        runner_backend = getattr(
+            getattr(experts_scheme, "runner", None), "runner_backend", None
+        ) or getattr(self.mlp.experts, "runner_backend", None)
+        if not (
+            isinstance(experts_scheme, CompressedTensorsW4A8Int8MoEMethod)
+            and not getattr(experts_scheme, "static_input_scales", True)
+            and runner_backend is not None
+            and runner_backend.is_triton()
+        ):
+            return False
+        if (
+            self.mlp.shared_experts is not None
+            and self.mlp.num_fused_shared_experts == 0
+        ):
+            gate_up_proj = self.mlp.shared_experts.gate_up_proj
+            shared_scheme = getattr(gate_up_proj, "scheme", None)
+            if not (
+                isinstance(gate_up_proj.quant_method, W8A8Int8LinearMethod)
+                or (
+                    isinstance(shared_scheme, CompressedTensorsW8A8Int8)
+                    and shared_scheme.input_symmetric
+                    and not shared_scheme.is_static_input_scheme
+                )
+            ):
+                return False
+        return True
 
     def _build_self_attn(
         self,
@@ -3861,6 +3917,8 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 skip_shared_experts=transport.do_shared_local,
                 return_moe_output=transport.return_moe_output,
                 leave_output_sum=True,
+                pre_quant_input=transport.pre_quant_input,
+                precomputed_router_logits=transport.precomputed_router_logits,
             )
             return output.finish(hidden_states)
 

@@ -238,7 +238,14 @@ class HcReadCall(HcRead):
             )
             hc = layer.attn_hc if self.attention else layer.ffn_hc
             x = mhc.combine(hc, residual, quantized)
-            if self.attention and isinstance(x, tuple):
+            if isinstance(x, tuple) and (
+                self.attention
+                or (
+                    len(x) == 3
+                    and isinstance(x[0], torch.Tensor)
+                    and x[0].dtype == torch.int8
+                )
+            ):
                 if quantized is None:
                     quantized = []
                 quantized.append((x[0], x[1]))
@@ -522,6 +529,17 @@ class MoeTransport(MoeRowTransport):
         if (rows.group is None) != (not get_moe_a2a_backend().is_none()):
             raise ValueError("MoE backend does not match its transport output contract")
         cp = TokenAxis.ATTN_CP in rows.source.sharded
+        written = residual_batch.written_residual(forward_batch)
+        pre_quant = written.quantized if written is not None else None
+        if not (
+            isinstance(pre_quant, tuple)
+            and len(pre_quant) == 2
+            and isinstance(pre_quant[0], torch.Tensor)
+            and pre_quant[0].dtype == torch.int8
+            and not isinstance(hidden_states, tuple)
+            and pre_quant[0].shape == rows_tensor.shape
+        ):
+            pre_quant = None
         super().__init__(
             layer.mlp,
             hidden_states,
@@ -534,6 +552,7 @@ class MoeTransport(MoeRowTransport):
             and TokenAxis.ATTN_DP in rows.source.sharded - rows.compute.sharded,
             attn_scatter=not cp
             and TokenAxis.ATTN_TP in rows.compute.sharded - rows.source.sharded,
+            pre_quant_input=pre_quant,
         )
         self.sum_in_return = self.mlp_reduce_scatter and rows.group is not None
         self.return_moe_output = self.defers_sum = (
@@ -548,6 +567,8 @@ class MoeTransport(MoeRowTransport):
 
     def prepare_output(self, hidden_states):
         self.input = None
+        self.pre_quant_input = None
+        self.precomputed_router_logits = None
         if isinstance(hidden_states, MoEOutput):
             completion = MoeFinalize(hidden_states)
             # Without a declared group, only an a2a combine that already summed
