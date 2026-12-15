@@ -3563,8 +3563,7 @@ class Scheduler(
             else:
                 error_msg = validate_dflash_request(
                     req,
-                    bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
-                    and self.draft_worker.has_bound_runtime,
+                    enable_overlap=self.enable_overlap,
                 )
                 if error_msg is not None:
                     req.set_finish_with_abort(error_msg)
