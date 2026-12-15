@@ -236,6 +236,48 @@ def _create_flashmla_metadata():
     return flash_mla.get_mla_metadata()[0]
 
 
+# The sparse decode scheduler uses shared memory proportional to the number
+# of query rows. This is the bounded replay chunk size exercised in #15.
+_MACA_WINDOW_PREFILL_ROWS = 1024
+
+
+def _maca_window_prefill(
+    q: torch.Tensor,
+    head_dim_v: int,
+    indices: torch.Tensor,
+    topk_length: torch.Tensor,
+    extra_indices: Optional[torch.Tensor],
+    extra_topk_length: Optional[torch.Tensor],
+    **shared,
+) -> torch.Tensor:
+    from flash_mla import flash_mla_with_kvcache
+
+    # Keep both cache address spaces intact. Only the query rows and their
+    # lookup tables are local to each independent FlashMLA schedule.
+    out = q.new_empty((*q.shape[:-1], head_dim_v))
+    for start in range(0, q.shape[0], _MACA_WINDOW_PREFILL_ROWS):
+        rows = slice(start, start + _MACA_WINDOW_PREFILL_ROWS)
+        out[rows].copy_(
+            flash_mla_with_kvcache(
+                q=q[rows],
+                head_dim_v=head_dim_v,
+                block_table=None,
+                cache_seqlens=None,
+                tile_scheduler_metadata=_create_flashmla_metadata(),
+                indices=indices[rows],
+                topk_length=topk_length[rows],
+                extra_indices_in_kvcache=(
+                    None if extra_indices is None else extra_indices[rows]
+                ),
+                extra_topk_length=(
+                    None if extra_topk_length is None else extra_topk_length[rows]
+                ),
+                **shared,
+            )[0]
+        )
+    return out.squeeze(1)
+
+
 # FlashMLA's head64 sm100 decode scheduling constants; not exported, so they hold
 # only for that shape and go stale silently if FlashMLA retunes it.
 _FLASHMLA_SCHED_BLOCK_SIZE_N = 64
@@ -3933,6 +3975,32 @@ class DeepseekV4AttnBackend(
                     extra_topk_length=extra_topk_lengths,
                 )[0]
             else:
+                is_fp8_kvcache = token_to_kv_pool.dtype in (
+                    torch.float8_e5m2,
+                    torch.float8_e4m3fn,
+                    torch.float8_e4m3fnuz,
+                    torch.int8,
+                )
+                if (
+                    _is_maca
+                    and token_to_kv_pool.request_window is not None
+                    and q.shape[0] > _MACA_WINDOW_PREFILL_ROWS
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                ):
+                    return _maca_window_prefill(
+                        q=q,
+                        head_dim_v=self.head_dim_v,
+                        indices=swa_page_indices,
+                        topk_length=swa_topk_lengths,
+                        extra_indices=extra_indices,
+                        extra_topk_length=extra_topk_lengths,
+                        k_cache=swa_k_cache,
+                        extra_k_cache=extra_k_cache,
+                        attn_sink=attn_sink,
+                        softmax_scale=self.softmax_scale,
+                        is_fp8_kvcache=is_fp8_kvcache,
+                    )
+
                 if _is_xpu:
                     from sgl_kernel import flash_mla_with_kvcache
                 elif _is_maca:
@@ -3960,13 +4028,7 @@ class DeepseekV4AttnBackend(
                     cache_seqlens=None,
                     tile_scheduler_metadata=flashmla_metadata,
                     softmax_scale=self.softmax_scale,
-                    is_fp8_kvcache=self.token_to_kv_pool.dtype
-                    in (
-                        torch.float8_e5m2,
-                        torch.float8_e4m3fn,
-                        torch.float8_e4m3fnuz,
-                        torch.int8,
-                    ),
+                    is_fp8_kvcache=is_fp8_kvcache,
                     indices=swa_page_indices,
                     topk_length=swa_topk_lengths,
                     attn_sink=attn_sink,
