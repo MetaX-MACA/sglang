@@ -2616,7 +2616,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 freqs_cis=freqs_cis,
                 positions=positions,
                 out_loc=swa_loc,
-                kvcache=self.get_swa_raw_buffer(layer_id),
+                kvcache=self.get_swa_raw_buffer(layer_id).view(torch.int8),
                 page_size=self.swa_page_size,
             )
             return
