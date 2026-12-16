@@ -73,3 +73,93 @@ class TestQSA(TestCase):
             backend._external_qsa.call_args.args[3],
             backend._expand_block_indices.return_value,
         )
+
+    @patch.dict("os.environ", SGLANG_QSA_USE_EXTERNAL_KERNEL="1")
+    @patch.object(qsa, "is_maca", return_value=True)
+    def test_missing_wheel_rejects_int8(self, _):
+        backend = SimpleNamespace(
+            token_to_kv_pool=SimpleNamespace(dtype=torch.int8), _kv_shard_pool=None
+        )
+        with (
+            patch(
+                "sglang.srt.plugins.Qwen.feature.qwen_sparse_attn_adapter.QSAPagedAttention",
+                side_effect=ModuleNotFoundError(name="qwen_sparse_attn"),
+            ),
+            self.assertRaisesRegex(ValueError, "requires the qwen_sparse_attn"),
+        ):
+            qsa.init_backend(None, backend)
+
+    @patch.object(qsa, "is_maca", return_value=True)
+    @patch.dict("os.environ", SGLANG_QSA_USE_EXTERNAL_KERNEL="0")
+    def test_int8_requires_paged_kernel(self, _):
+        backend = SimpleNamespace(
+            token_to_kv_pool=SimpleNamespace(dtype=torch.int8), _kv_shard_pool=None
+        )
+        with self.assertRaisesRegex(ValueError, "requires the qwen_sparse_attn"):
+            qsa.init_backend(None, backend)
+
+    def test_int8_pool_selection(self):
+        from sglang.srt.plugins.Qwen.feature.qsa_int8_pool import QSAInt8KVPool
+
+        with patch.object(qsa, "is_maca", return_value=False):
+            callbacks = {callback for _, callback, _ in qsa.hooks()}
+            self.assertNotIn(qsa.select_int8_pool, callbacks)
+            self.assertNotIn(qsa.add_int8_scale_bytes, callbacks)
+        with patch.object(qsa, "is_maca", return_value=True):
+            callbacks = {callback for _, callback, _ in qsa.hooks()}
+            self.assertIn(qsa.select_int8_pool, callbacks)
+            self.assertIn(qsa.add_int8_scale_bytes, callbacks)
+
+        self.assertIsNone(qsa.select_int8_pool(dtype=torch.bfloat16))
+        _, kwargs = qsa.select_int8_pool(dtype=torch.int8, head_dim=256)
+        self.assertIs(kwargs["full_kv_pool_class"], QSAInt8KVPool)
+        self.assertEqual(kwargs["head_dim"], 256)
+
+    def test_int8_scale_bytes_only_for_qsa(self):
+        config = SimpleNamespace(
+            hf_config=object(), head_dim=256, get_num_kv_heads=Mock(return_value=2)
+        )
+        kvc = SimpleNamespace(
+            model_config=config,
+            kv_cache_dtype=torch.int8,
+            kv_shard_size=1,
+            server_args=SimpleNamespace(enable_hisparse=False),
+        )
+        base = 4096
+        configurator = SimpleNamespace(_compute_qsa_cell_size=Mock(return_value=0))
+        self.assertEqual(qsa.add_int8_scale_bytes(base, configurator, kvc, 4), base)
+        configurator._compute_qsa_cell_size.return_value = 256
+        topology = SimpleNamespace(attn_tp_size=8, attn_dcp_size=1)
+        with (
+            patch("sglang.srt.runtime_context.get_parallel", return_value=topology),
+            patch(
+                "sglang.srt.layers.cp.utils.get_glm_dsa_layer_split_effective_num_layers",
+                return_value=3,
+            ),
+        ):
+            # Two KV heads, three local layers, four FP32 scales per K and V.
+            self.assertEqual(
+                qsa.add_int8_scale_bytes(base, configurator, kvc, 4),
+                base + 2 * 3 * 2 * 16,
+            )
+            config.get_num_kv_heads.assert_called_once_with(8, 1)
+            configurator._compute_qsa_cell_size.assert_called_with(
+                hf_config=config.hf_config, num_layers=4, kv_shard_size=1
+            )
+            topology.attn_dcp_size = 4
+            qsa.add_int8_scale_bytes(base, configurator, kvc, 4, dcp_size=1)
+            config.get_num_kv_heads.assert_called_with(8, 1)
+            kvc.kv_cache_dtype = torch.bfloat16
+            self.assertEqual(qsa.add_int8_scale_bytes(base, configurator, kvc, 4), base)
+
+    def test_int8_rejects_nonstandard_pool(self):
+        with self.assertRaisesRegex(ValueError, "unsharded"):
+            qsa.select_int8_pool(dtype=torch.int8, full_kv_pool_class=object)
+
+    @patch.object(qsa, "is_maca", return_value=True)
+    def test_int8_rejects_shard_scratch(self, _):
+        backend = SimpleNamespace(
+            token_to_kv_pool=SimpleNamespace(dtype=torch.int8), _kv_shard_pool=object()
+        )
+        with self.assertRaisesRegex(ValueError, "unsharded"):
+            qsa.init_backend(None, backend)

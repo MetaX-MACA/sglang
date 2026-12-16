@@ -5,6 +5,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .int8_kv import gather_int8_kv, packed_head_dim
+
 
 @triton.jit
 def _pack_indices(
@@ -16,6 +18,7 @@ def _pack_indices(
     output_stride: tl.constexpr,
     topk: tl.constexpr,
     BLOCK: tl.constexpr,
+    RENUMBER: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, BLOCK)
@@ -26,12 +29,65 @@ def _pack_indices(
     # SGLang's QSA expansion emits valid selections first, then -1 padding.
     tl.store(
         packed + row * output_stride + columns,
-        tl.where(valid, positions, -1),
+        tl.where(valid, columns if RENUMBER else positions, -1),
         columns < topk,
     )
     count = tl.sum(valid.to(tl.int32), 0)
     # The wheel expects the valid count in the last column.
     tl.store(packed + row * output_stride + topk, count)
+
+
+def _stage_int8_pages(
+    k,
+    v,
+    dim,
+    block_table,
+    token_to_req,
+    indices,
+    metadata,
+    page_size,
+    use_prefill_config,
+    seq_lens_cpu,
+):
+    device = k.device
+    if use_prefill_config:
+        # Queries of a prefill chunk share context. Decode each live page once.
+        lengths = (
+            metadata.sequence_lengths.tolist() if seq_lens_cpu is None else seq_lens_cpu
+        )
+        counts = [triton.cdiv(int(n), page_size) for n in lengths]
+        pages = torch.cat([block_table[i, :count] for i, count in enumerate(counts)])
+        offsets = [0]
+        for count in counts[:-1]:
+            offsets.append(offsets[-1] + count)
+        slots = pages.to(torch.int64)[:, None] * page_size + torch.arange(
+            page_size, device=device
+        )
+        table = torch.tensor(offsets, device=device, dtype=torch.int32)[
+            :, None
+        ] + torch.arange(max(counts), device=device, dtype=torch.int32)
+    else:
+        # Only selected K/V is needed for decode and verification. A fixed
+        # page-aligned stride per query makes this layout safe for graph replay.
+        rows, topk = indices.shape
+        pages_per_row = triton.cdiv(topk, page_size)
+        positions = torch.nn.functional.pad(
+            indices, (0, pages_per_row * page_size - topk), value=-1
+        )
+        row_to_sequence = metadata.token_to_batch_idx[:rows].long()
+        lengths = metadata.sequence_lengths.index_select(0, row_to_sequence)
+        valid = (positions >= 0) & (positions < lengths[:, None])
+        safe = torch.where(valid, positions, 0)
+        pages = block_table[token_to_req.long()[:, None], (safe // page_size).long()]
+        slots = torch.where(
+            valid, pages.to(torch.int64) * page_size + safe % page_size, -1
+        )
+        table = torch.arange(
+            rows * pages_per_row, device=device, dtype=torch.int32
+        ).view(rows, -1)
+        token_to_req = torch.arange(rows, device=device, dtype=torch.int32)
+    k, v = gather_int8_kv(k, v, slots, dim)
+    return k, v, table, token_to_req
 
 
 class QSAPagedAttention:
@@ -55,9 +111,17 @@ class QSAPagedAttention:
         scaling,
         compress_ratio,
         use_prefill_config,
+        seq_lens_cpu=None,
     ):
-        if q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype:
-            raise ValueError("External QSA requires BF16 Q/K/V cache")
+        int8_kv = k.dtype == torch.int8
+        if (
+            q.dtype != torch.bfloat16
+            or v.dtype != k.dtype
+            or k.dtype not in (torch.int8, q.dtype)
+        ):
+            raise ValueError("QSA requires BF16 queries and BF16 or scaled INT8 KV")
+        if int8_kv and k.shape[-1] != packed_head_dim(q.shape[-1]):
+            raise ValueError("QSA INT8 KV rows must include their group scales")
         if abs(scaling - q.shape[-1] ** -0.5) > 1e-8:
             raise ValueError("External QSA only supports the default attention scale")
         if k.shape[0] % page_size:
@@ -80,6 +144,7 @@ class QSAPagedAttention:
             packed.stride(0),
             topk,
             BLOCK=triton.next_power_of_2(topk),
+            RENUMBER=int8_kv and not use_prefill_config,
             num_warps=8,
         )
         if metadata.is_cuda_graph:
@@ -101,6 +166,19 @@ class QSAPagedAttention:
             .to(torch.int32)
             .contiguous()
         )
+        if int8_kv:
+            k, v, block_table, token_to_req = _stage_int8_pages(
+                k,
+                v,
+                q.shape[-1],
+                block_table,
+                token_to_req,
+                indices,
+                metadata,
+                page_size,
+                use_prefill_config,
+                seq_lens_cpu,
+            )
         # A singleton dimension can be contiguous with a non-unit stride.
         # The wheel explicitly requires stride(1)==1 even for one-page tables.
         if block_table.stride(1) != 1:

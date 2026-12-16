@@ -18,7 +18,12 @@ def init_backend(result, self, *args, **kwargs):
     # Sharded pools address a rank-local scratch table. Keep native routing
     # for those and for FP8 caches supported by the 1.0 backend.
     dtype = getattr(self.token_to_kv_pool, "dtype", None)
-    if self._kv_shard_pool is not None or dtype not in (None, torch.bfloat16):
+    int8_kv = dtype == torch.int8 and is_maca()
+    if int8_kv and self._kv_shard_pool is not None:
+        raise ValueError("QSA INT8 KV requires an unsharded NHD pool")
+    if not int8_kv and (
+        self._kv_shard_pool is not None or dtype not in (None, torch.bfloat16)
+    ):
         return
     if (
         os.environ.get("SGLANG_QSA_USE_EXTERNAL_KERNEL", "1" if is_maca() else "0")
@@ -37,9 +42,59 @@ def init_backend(result, self, *args, **kwargs):
         except ModuleNotFoundError as e:
             if e.name != "qwen_sparse_attn":
                 raise
-            logger.warning("qwen_sparse_attn is not installed; using built-in QSA")
+            if not int8_kv:
+                logger.warning("qwen_sparse_attn is not installed; using built-in QSA")
         else:
             logger.info("External qwen_sparse_attn paged QSA kernel enabled")
+    if int8_kv and self._external_qsa is None:
+        raise ValueError("QSA INT8 KV requires the qwen_sparse_attn paged backend")
+
+
+def select_int8_pool(*args, **kwargs):
+    if kwargs["dtype"] != torch.int8:
+        return
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    from .qsa_int8_pool import QSAInt8KVPool
+
+    if (
+        kwargs.get("full_kv_pool_class") not in (None, MHATokenToKVPool)
+        or kwargs.get("quant_method") is not None
+    ):
+        raise ValueError("QSA INT8 KV requires the standard unsharded MHA pool")
+
+    kwargs["full_kv_pool_class"] = QSAInt8KVPool
+    return args, kwargs
+
+
+def add_int8_scale_bytes(result, self, kvc, num_layers, dcp_size=None):
+    """The base cell size already includes the payload and the QSA index cache."""
+    if kvc.kv_cache_dtype != torch.int8:
+        return result
+    model_config = kvc.model_config
+    if not self._compute_qsa_cell_size(
+        hf_config=model_config.hf_config,
+        num_layers=num_layers,
+        kv_shard_size=kvc.kv_shard_size,
+    ):
+        return result
+
+    from sglang.srt.layers.cp.utils import get_glm_dsa_layer_split_effective_num_layers
+    from sglang.srt.runtime_context import get_parallel
+
+    from .int8_kv import packed_head_dim
+
+    parallel = get_parallel()
+    if dcp_size is None:
+        dcp_size = parallel.attn_dcp_size
+    heads = model_config.get_num_kv_heads(parallel.attn_tp_size, dcp_size)
+    layers = (
+        num_layers
+        if kvc.server_args.enable_hisparse
+        else get_glm_dsa_layer_split_effective_num_layers(kvc, num_layers)
+    )
+    scale_bytes = packed_head_dim(model_config.head_dim) - model_config.head_dim
+    return result + 2 * heads * layers * scale_bytes
 
 
 def lookup(
@@ -91,6 +146,7 @@ def forward_paged(original, self, q, layer, forward_batch, topk_indices):
         page_size=self.token_to_kv_pool.page_size,
         scaling=layer.scaling,
         compress_ratio=self.compress_ratio,
+        seq_lens_cpu=forward_batch.seq_lens_cpu,
         # Verify and draft extend use decode-style paged attention.
         use_prefill_config=(
             forward_batch.forward_mode.is_extend()
@@ -114,10 +170,16 @@ def forward_extend(
 ) -> torch.Tensor:
     from sglang.srt.layers.cp.utils import is_cp_active
 
-    if self._external_qsa is None or (
-        getattr(forward_batch, "attn_cp_metadata", None) is not None
-        and is_cp_active(forward_batch)
+    cp = getattr(forward_batch, "attn_cp_metadata", None) is not None and is_cp_active(
+        forward_batch
+    )
+    if (
+        cp
+        and self._external_qsa is not None
+        and self.token_to_kv_pool.dtype == torch.int8
     ):
+        raise ValueError("QSA INT8 KV does not support CP prefill")
+    if self._external_qsa is None or cp:
         return original(
             self, q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
         )
@@ -143,9 +205,23 @@ def forward_extend(
 
 
 def hooks():
-    return (
+    targets = (
         (f"{_MODULE}.QSAMTPSharedSparseIndices.lookup", lookup, HookType.REPLACE),
         (f"{_BACKEND}.__init__", init_backend, HookType.AFTER),
         (f"{_BACKEND}.forward_extend", forward_extend, HookType.AROUND),
         (f"{_BACKEND}._forward_paged_attention", forward_paged, HookType.AROUND),
     )
+    if is_maca():
+        targets += (
+            (
+                "sglang.srt.mem_cache.qsa_kv_pool.QSATokenToKVPool.__init__",
+                select_int8_pool,
+                HookType.BEFORE,
+            ),
+            (
+                "sglang.srt.model_executor.pool_configurator.DefaultPoolConfigurator._compute_cell_size",
+                add_int8_scale_bytes,
+                HookType.AFTER,
+            ),
+        )
+    return targets
