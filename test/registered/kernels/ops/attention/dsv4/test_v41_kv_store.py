@@ -1,6 +1,6 @@
-"""Byte-exactness of the V4.1 (fp8 / fp4) FlashMLA KV cache store kernels.
+"""Byte-exactness of the V4.1 FlashMLA KV cache store kernels.
 
-Every store kernel is compared byte for byte with the pure-torch quantizers of
+FP8 and FP4 stores are compared with the pure-torch quantizers of
 the two formats (dsv41_kv_quant_reference.quantize_k_cache_v41 and
 dsv41_kv_quant_reference.quantize_k_cache_v41_fp4), which follow the decode
 kernel's own reference quantizer.
@@ -28,6 +28,7 @@ from sglang.kernels.ops.attention.dsv4.norm_rope import (
 from sglang.kernels.ops.attention.dsv4.rope import set_batched_rope
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
 from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils.device import is_maca
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.deepseek_v4 import dsv41_kv_quant_reference as tq
 from sglang.test.test_utils import CustomTestCase
@@ -698,6 +699,108 @@ class TestFusedKNormRopeFlashMLA(CustomTestCase):
                 )
                 self.assertTrue(torch.equal(got, expected))
                 self.assertTrue(torch.equal(cache_q, cache))
+
+
+@unittest.skipUnless(is_maca() and torch.cuda.is_available(), "requires MACA")
+class TestV41Int8KVStore(CustomTestCase):
+    def test_swa_request_window_position_bounds(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+        pool = object.__new__(DeepSeekV4TokenToKVPool)
+        pool._stage_start = 0
+        pool.uniform_fp8 = False
+        pool.kv_layout = KVLayout.V41_INT8
+        pool.swa_page_size = 64
+        raw = torch.zeros(
+            (1, pool.kv_layout.page_bytes(64)), device="cuda", dtype=torch.uint8
+        )
+        pool.request_window = SimpleNamespace(
+            state=SimpleNamespace(dtype=torch.int8), buffer=lambda _: raw
+        )
+        kv = torch.ones((5, 512), device="cuda", dtype=torch.bfloat16)
+        weight = torch.ones_like(kv[0])
+        slots = torch.tensor([0, 1, 2, 3, -1], device="cuda", dtype=torch.int32)
+        freqs = torch.tensor(
+            [[1.0] * 32, [1j] * 32], device="cuda", dtype=torch.complex64
+        )
+        # Clamped positions [0, 0, 1, 1] rotate only the last two valid rows.
+        rotated = kv.clone()
+        rotated[2:4, 448::2].neg_()
+        pool.set_swa_key_buffer_radix_fused(0, slots, rotated)
+        expected = raw.clone()
+        self.assertFalse(torch.equal(expected[0, :512], expected[0, 1024:1536]))
+
+        for dtype in (torch.int32, torch.int64):
+            with self.subTest(dtype=dtype):
+                high = 2 if dtype == torch.int32 else 2**32
+                positions = torch.tensor(
+                    [-1, 0, 1, high, 2], device="cuda", dtype=dtype
+                )
+                raw.zero_()
+                pool.set_swa_key_buffer_radix_fused_norm_rope(
+                    0, slots, kv, weight, 0.0, freqs, positions
+                )
+                self.assertTrue(torch.equal(raw, expected))
+
+    def test_swa_and_compressed_pages(self):
+        # Exact half-integers distinguish roundf from round-to-even. Each group
+        # has a different scale, including both groups in the rotated tail.
+        layout = KVLayout.V41_INT8
+        scales = 2.0 ** torch.arange(-8, 8, dtype=torch.float32)
+        pattern = torch.tensor([127.0, -127.0, 0.5, -0.5] * 8)
+        weight = (scales[:, None] * pattern).flatten().to("cuda", torch.bfloat16)
+        codes = torch.tensor([127, -127, 1, -1] * 128, dtype=torch.int8)
+        codes[449::2].neg_()  # a quarter turn maps (x, -x) to (x, x)
+        rotated = weight.clone()
+        rotated[449::2].neg_()
+        freqs = torch.tensor([[1j] * 32], device="cuda", dtype=torch.complex64)
+
+        # Cross the large-batch SWA threshold. A two-slot page also exercises
+        # the padding between the scale region and the next page.
+        for n, page, dtype in ((3, 2, torch.int32), (2048, 64, torch.int64)):
+            with self.subTest(n=n, page=page):
+                slots = torch.arange(n, dtype=dtype) + page - 1
+                slots[-1] = -1
+                valid = slots[:-1].long()
+                pages = (n + page - 2) // page + 1
+                expected = torch.full(
+                    (pages, layout.page_bytes(page)), 37, dtype=torch.int8
+                )
+                data = expected[:, : page * 512].view(pages, page, 512)
+                scale = expected[:, page * 512 : page * 576].view(torch.float32)
+                scale = scale.view(pages, page, 16)
+                data[valid // page, valid % page] = codes
+                scale[valid // page, valid % page] = scales
+
+                cache = torch.full_like(expected, 37, device="cuda")
+                slots = slots.cuda()
+                fused_store_cache(
+                    rotated.expand(n, -1).contiguous(),
+                    cache,
+                    slots,
+                    page_size=page,
+                    type="flashmla",
+                    layout=layout,
+                )
+                self.assertTrue(torch.equal(cache.cpu(), expected))
+
+                cache.fill_(37)
+                # Fused QKV projection slices need not have a 512-element row stride.
+                kv = torch.ones((n, 640), device="cuda", dtype=torch.bfloat16)
+                fused_k_norm_rope_flashmla(
+                    kv[:, 128:],
+                    weight,
+                    0.0,
+                    freqs,
+                    torch.zeros_like(slots),
+                    slots.int(),
+                    cache,
+                    page,
+                    layout=layout,
+                )
+                self.assertTrue(torch.equal(cache.cpu(), expected))
 
 
 if __name__ == "__main__":

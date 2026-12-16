@@ -20,10 +20,8 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4 import (
     fused_k_norm_rope_flashmla,
-    fused_k_norm_rope_int8_flashmla,
     fused_norm_rope_inplace,
     fused_store_cache,
-    fused_store_cache_int8_v41,
 )
 from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind, DSV4IndexCacheKind
 from sglang.kernels.ops.attention.dsv4.kv_layout import (
@@ -486,13 +484,6 @@ class DeepSeekV4SingleKVPool(KVCache):
                 buf=self.kv_buffer[layer_id],
                 loc=loc,
                 k_cache=cache_k.to(torch.bfloat16),
-            )
-        elif self.kv_layout is KVLayout.V41_INT8:
-            return fused_store_cache_int8_v41(
-                input=cache_k,
-                cache=self.kv_buffer[layer_id],
-                indices=loc,
-                page_size=self.page_size,
             )
         return fused_store_cache(
             input=cache_k,
@@ -2556,6 +2547,13 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             )
         return self.swa_kv_pool.get_key_buffer(self._swa_local_layer_id(layer_id))
 
+    def _get_swa_write_buffer(self, layer_id: int) -> torch.Tensor:
+        buf = self.get_swa_raw_buffer(layer_id)
+        # The request window exposes raw bytes. Both V4.1 INT8 writers need a signed view.
+        if self.kv_layout is KVLayout.V41_INT8 and buf.dtype is torch.uint8:
+            return buf.view(torch.int8)
+        return buf
+
     def set_swa_key_buffer_radix_fused(
         self,
         layer_id: int,
@@ -2564,7 +2562,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     ) -> None:
         return fused_store_cache(
             input=cache_k,
-            cache=self.get_swa_raw_buffer(layer_id),
+            cache=self._get_swa_write_buffer(layer_id),
             indices=swa_loc,
             page_size=self.swa_page_size,
             type="flashmla",
@@ -2608,18 +2606,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             )
             self.set_swa_key_buffer_radix_fused(layer_id, swa_loc, kv)
             return
-        elif self.kv_layout is KVLayout.V41_INT8:
-            fused_k_norm_rope_int8_flashmla(
-                kv=kv,
-                kv_weight=kv_weight,
-                eps=eps,
-                freqs_cis=freqs_cis,
-                positions=positions,
-                out_loc=swa_loc,
-                kvcache=self.get_swa_raw_buffer(layer_id).view(torch.int8),
-                page_size=self.swa_page_size,
-            )
-            return
         fused_k_norm_rope_flashmla(
             kv=kv,
             kv_weight=kv_weight,
@@ -2627,7 +2613,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             freqs_cis=freqs_cis,
             positions=positions,
             out_loc=swa_loc,
-            kvcache=self.get_swa_raw_buffer(layer_id),
+            kvcache=self._get_swa_write_buffer(layer_id),
             page_size=self.swa_page_size,
             layout=self.kv_layout,
             q=q,

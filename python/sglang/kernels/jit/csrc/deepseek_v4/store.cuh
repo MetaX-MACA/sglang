@@ -1,3 +1,4 @@
+/* 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved. */
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -19,6 +20,7 @@
 #include <cuda_fp8.h>
 #endif
 #include <optional>
+#include <type_traits>
 
 namespace sglang {
 
@@ -33,7 +35,7 @@ struct FusedStoreCacheParam {
   uint32_t num_tokens;
 };
 
-/// Parameters of the V4.1 (fp8 / fp4) FlashMLA store; `freqs_cis` is the per-token
+/// Parameters of the V4.1 FlashMLA store; `freqs_cis` is the per-token
 /// (real, imag) pairs of the 64 RoPE dims, or nullptr when the input is already rotated.
 struct FusedStoreCacheV41Param {
   const void* __restrict__ input;
@@ -81,8 +83,7 @@ __global__ void fused_store_flashmla_cache(const __grid_constant__ FusedStoreCac
   PDLTriggerSecondary<kUsePDL>();
 }
 
-/// Elements per thread of the V4.1 store (`512 / vec` threads per token): 4 for fp8 rows, 2 for
-/// fp4, whose per-element IEEE divisions spread better over more threads (measured on B200, bs 1..512).
+/// Elements per thread of the V4.1 store: 4 for fp8, 2 for int8 and fp4.
 constexpr uint32_t v41_store_vec_size(deepseek_v4::KVLayout layout) {
   return deepseek_v4::kv_encoding(layout) == deepseek_v4::KVLayout::V41 ? 4 : 2;
 }
@@ -111,6 +112,13 @@ __global__ void fused_store_flashmla_cache_v41(const __grid_constant__ FusedStor
   PDLWaitPrimary<kUsePDL>();
 
   const auto index = static_cast<const IndicesT*>(indices)[bid];
+  if constexpr (kLayout == deepseek_v4::KVLayout::V41_INT8) {
+    // The INT8 writer also receives negative slots for out-of-window rows.
+    if (index < 0) {
+      PDLTriggerSecondary<kUsePDL>();
+      return;
+    }
+  }
   Vec elems;
   elems.load(static_cast<const Float*>(input) + bid * 512, tid);
   float v[kVecSize];
@@ -192,6 +200,7 @@ template <typename Float, typename IndicesT, uint32_t kPageSize, deepseek_v4::KV
 struct FusedStoreCacheFlashMLAKernel {
   static constexpr int32_t kLogSize = std::countr_zero(kPageSize);
   static constexpr bool kIsV4 = kLayout == deepseek_v4::KVLayout::V4;
+  using CacheDType = std::conditional_t<kLayout == deepseek_v4::KVLayout::V41_INT8, int8_t, uint8_t>;
   static constexpr int64_t kPageBytes = deepseek_v4::kv_page_bytes<kLayout>(kPageSize);
   static_assert(!kIsV4 || kPageBytes == host::div_ceil(584 * kPageSize, 576) * 576);
 
@@ -234,7 +243,7 @@ struct FusedStoreCacheFlashMLAKernel {
         .verify(input);
     TensorMatcher({-1, -1})  // cache
         .with_strides({kPageBytes, 1})
-        .with_dtype<uint8_t>()
+        .with_dtype<CacheDType>()
         .with_device(device_)
         .verify(cache);
     TensorMatcher({N})  // indices

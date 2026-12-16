@@ -53,9 +53,11 @@ def _jit_fused_store_module(
         args = make_cpp_args(
             input_dtype, index_dtype, page_size, layout.cpp_name, is_arch_support_pdl()
         )
-        # The V4 layout keeps its RoPE dims in bf16 and has no in-kernel RoPE.
         cname = "FlashMLA"
-        wrappers = ["run"] if layout is KVLayout.V4 else ["run", "run_rope"]
+        # V4 and V41_INT8 always receive an already-rotated latent.
+        wrappers = ["run"]
+        if layout not in (KVLayout.V4, KVLayout.V41_INT8):
+            wrappers.append("run_rope")
     else:
         assert layout is KVLayout.V4, "only the FlashMLA cache has V4.1 layouts"
         args = make_cpp_args(input_dtype, index_dtype, page_size, is_arch_support_pdl())
@@ -105,13 +107,20 @@ def fused_store_cache(
     :param layout: the cache's :class:`KVLayout`. ``V4`` is the 584-byte layout
         (fp8 nope, bf16 rope); ``V41`` (528 B) and ``V41_FP4`` (288 B) are the
         V4.1 formats, fp8 with per-32 ue8m0 scales and e2m1 with per-16 e4m3
-        scales over all 512 dims.
-    :param freqs_cis: V4.1 layouts only. ``[num_tokens, 32]`` complex or
+        scales over all 512 dims. V41_INT8 uses 512 int8 values and 16 fp32 scales.
+    :param freqs_cis: Floating-point V4.1 layouts only. ``[num_tokens, 32]`` complex or
         ``[num_tokens, 64]`` fp32 (real / imag interleaved); rotates the 64-dim
         RoPE tail in-kernel, so ``input`` must then be the un-rotated latent.
     """
     layout = KVLayout.parse(layout)
-    if type == "flashmla" and cache.dtype is torch.int8:
+    if layout is KVLayout.V41_INT8:
+        assert type == "flashmla" and cache.dtype is torch.int8
+        assert input.dtype is torch.bfloat16
+        assert indices.dtype in (torch.int32, torch.int64)
+        assert freqs_cis is None, "V41 INT8 takes an already-rotated latent"
+        if is_hip_runtime():
+            raise NotImplementedError("V4.1 INT8 fused store not supported on HIP")
+    elif type == "flashmla" and cache.dtype is torch.int8:
         assert layout is KVLayout.V4, "INT8 main KV requires the V4 layout"
         assert freqs_cis is None, "the V4 store receives already-rotated inputs"
         from sglang.kernels.ops.kvcache.triton_store_cache import (
@@ -152,58 +161,6 @@ def fused_store_cache(
             if freqs_cis.is_complex():
                 freqs_cis = torch.view_as_real(freqs_cis).flatten(-2)
             module.run_rope(input, cache, indices, freqs_cis.contiguous())
-
-
-@cache_once
-def _jit_fused_store_module_int8_v41(
-    input_dtype: torch.dtype,
-    index_dtype: torch.dtype,
-    store_dtype: torch.dtype,
-    page_size: int,
-):
-    """Load JIT module for V4.1 INT8 fused store cache kernel."""
-    args = make_cpp_args(
-        input_dtype, index_dtype, store_dtype, page_size, is_arch_support_pdl()
-    )
-    assert store_dtype is torch.int8, "V4.1 store must be int8"
-    kernel_class = f"FusedStoreCacheFlashMLAInt8V41Kernel<{args}>"
-    return load_jit(
-        make_name("store_flashmla_int8_v41_maca"),
-        *args,
-        cuda_files=["deepseek_v4/store_int8_v41_maca.cuh"],
-        cuda_wrappers=[("run", f"{kernel_class}::run")],
-    )
-
-
-def fused_store_cache_int8_v41(
-    input: torch.Tensor,
-    cache: torch.Tensor,
-    indices: torch.Tensor,
-    *,
-    page_size: int,
-) -> None:
-    """Store BF16 input into V4.1 INT8 KV cache.
-
-    Args:
-        input: (N, 512) BF16 tensor.
-        cache: (num_pages, bytes_per_page) INT8 paged cache.
-        indices: (N,) int32/int64 token slot IDs.
-        page_size: tokens per page (must be power of 2).
-    """
-    assert input.dtype == torch.bfloat16, f"input must be bf16, got {input.dtype}"
-    assert cache.dtype == torch.int8, f"cache must be int8, got {cache.dtype}"
-    assert indices.dtype in (torch.int32, torch.int64)
-
-    if is_hip_runtime():
-        raise NotImplementedError("V4.1 INT8 fused store not supported on HIP")
-
-    module = _jit_fused_store_module_int8_v41(
-        input_dtype=input.dtype,
-        index_dtype=indices.dtype,
-        store_dtype=cache.dtype,
-        page_size=page_size,
-    )
-    module.run(input, cache, indices)
 
 
 @triton.jit

@@ -1,6 +1,7 @@
 /* 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved. */
 #pragma once
 
+#include <sgl_kernel/math.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -15,7 +16,7 @@
 #include <cuda_fp8.h>
 #endif
 
-// Paged fp8 / fp4 KV cache layouts read by the d_qk = 512 sparse MLA decode
+// Paged KV cache layouts read by the d_qk = 512 sparse MLA decode
 // kernels. A block-split page is `page_size` data rows followed by `page_size`
 // scale rows, so the scale region starts at byte `page_size * kDataBytes`:
 //
@@ -23,6 +24,7 @@
 //            one scale per 64 e4m3 values.
 //   V41      528 B/token: 512 e4m3 data (the RoPE dims are quantized too),
 //            16 ue8m0 scales, one per 32 values.
+//   V41_INT8 576 B/token: 512 int8 data, 16 fp32 scales, one per 32 values.
 //   V41_FP4  288 B/token: 512 e2m1 data packed two per byte (even index in the
 //            low nibble), 32 e4m3 scales, one per 16 values.
 //
@@ -39,7 +41,15 @@ namespace sglang {
 
 namespace deepseek_v4 {
 
-enum class KVLayout : int32_t { V4 = 0, V41 = 1, V41_FP4 = 2, UNIFORM_FP8 = 3, V41_NEW = 4, V41_FP4_NEW = 5 };
+enum class KVLayout : int32_t {
+  V4 = 0,
+  V41 = 1,
+  V41_FP4 = 2,
+  UNIFORM_FP8 = 3,
+  V41_NEW = 4,
+  V41_FP4_NEW = 5,
+  V41_INT8 = 6,
+};
 
 /// The token encoding of a layout: V41_NEW / V41_FP4_NEW store the V41 / V41_FP4 bytes.
 constexpr KVLayout kv_encoding(KVLayout layout) {
@@ -68,6 +78,12 @@ struct KVLayoutTraits<KVLayout::V41> {
   static constexpr int64_t kTileSize = 32;
   static constexpr int64_t kPageAlign = 512;
   static constexpr bool kInterleaved = false;
+  static constexpr int64_t kBytesPerToken = kDataBytes + kScaleBytes;
+};
+
+template <>
+struct KVLayoutTraits<KVLayout::V41_INT8> : KVLayoutTraits<KVLayout::V41> {
+  static constexpr int64_t kScaleBytes = (kDataBytes / kTileSize) * sizeof(float);
   static constexpr int64_t kBytesPerToken = kDataBytes + kScaleBytes;
 };
 
@@ -201,6 +217,31 @@ SGL_DEVICE void store_row_fp8(uint8_t* data_row, uint8_t* scale_row, uint32_t tx
   scale_row[tx / kTileLanes] = static_cast<uint8_t>(exponent);
 }
 
+/// V4.1 int8 row: one fp32 scale per 32 values, with ties rounded away from zero.
+template <uint32_t kVecSize>
+SGL_DEVICE void store_row_int8(uint8_t* data_row, uint8_t* scale_row, uint32_t tx, const float (&v)[kVecSize]) {
+  using namespace device;
+  constexpr uint32_t kTileSize = KVLayoutTraits<KVLayout::V41_INT8>::kTileSize;
+  static_assert(kVecSize >= 2 && kTileSize % kVecSize == 0 && kVecSize <= kMaxVecBytes);
+  constexpr uint32_t kTileLanes = kTileSize / kVecSize;
+
+  // Preserve the original XOR order (1, 2, 4, 8 for two values per lane).
+  const float absmax = fmaxf(warp::reduce_max<1, kTileLanes>(vec_amax(v)), 1e-4f);
+  const float scale = absmax / 127.0f;
+  // Computing 1 / scale instead can change the rounded INT8 code at a tie.
+  const float inv_scale = 127.0f / absmax;
+  AlignedVector<int8_t, kVecSize> out;
+#pragma unroll
+  for (uint32_t i = 0; i < kVecSize; ++i) {
+    const float code = roundf(v[i] * inv_scale);
+    out[i] = static_cast<int8_t>(math::max(math::min(code, 127.0f), -128.0f));
+  }
+  out.store(data_row, tx);
+  if (tx % kTileLanes == 0) {
+    reinterpret_cast<float*>(scale_row)[tx / kTileLanes] = scale;
+  }
+}
+
 /// V4.1 fp4 row: one e4m3 scale per 16-element tile. `data_row` is the token's 256 B,
 /// `scale_row` its 32 scale bytes. Scale `e4m3(clamp(amax / 6, 2^-9, 448))` rounded to
 /// nearest even; codes `cvt.rn.satfinite.e2m1x2` of `x / scale` (ties to even, saturating
@@ -244,6 +285,8 @@ SGL_DEVICE void store_row(uint8_t* data_row, uint8_t* scale_row, uint32_t tx, co
   static_assert(kLayout != KVLayout::V4, "V4 rows are written by the caller");
   if constexpr (kv_encoding(kLayout) == KVLayout::V41) {
     store_row_fp8(data_row, scale_row, tx, v);
+  } else if constexpr (kLayout == KVLayout::V41_INT8) {
+    store_row_int8(data_row, scale_row, tx, v);
   } else if constexpr (kLayout == KVLayout::UNIFORM_FP8) {
     device::AlignedVector<fp8x2_e4m3_t, kVecSize / 2> out;
 #pragma unroll

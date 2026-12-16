@@ -38,9 +38,9 @@ The following files may have been modified by MetaX Integrated Circuits (Shangha
  31. python/sglang/kernels/jit/csrc/deepseek_v4/fp4_indexer_rope.cuh
  32. python/sglang/kernels/jit/csrc/deepseek_v4/fused_norm_rope_v2_maca.cuh
  33. python/sglang/kernels/jit/csrc/deepseek_v4/main_norm_rope.cuh
- 34. python/sglang/kernels/jit/csrc/deepseek_v4/main_norm_rope_int8_v41_maca.cuh
- 35. python/sglang/kernels/jit/csrc/deepseek_v4/online_c128_mtp.cuh
- 36. python/sglang/kernels/jit/csrc/deepseek_v4/store_int8_v41_maca.cuh
+ 34. python/sglang/kernels/jit/csrc/deepseek_v4/online_c128_mtp.cuh
+ 35. python/sglang/kernels/jit/csrc/deepseek_v4/store.cuh
+ 36. test/registered/kernels/ops/attention/dsv4/test_v41_kv_store.py
  37. python/sglang/kernels/jit/csrc/deepseek_v4/store_maca.cuh
  38. python/sglang/kernels/jit/csrc/deepseek_v4/topk.cuh
  39. python/sglang/kernels/jit/csrc/deepseek_v4/topk_bf16_small.cuh
@@ -56,7 +56,6 @@ The following files may have been modified by MetaX Integrated Circuits (Shangha
  49. python/sglang/kernels/jit/csrc/speculative/sampling.cuh
  50. python/sglang/kernels/jit/include/sgl_kernel/activation.cuh
  51. python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/fp4_utils.cuh
- 52. python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/int8_v41.cuh
  53. python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/kv_layout.cuh
  54. python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/kvcacheio.cuh
  55. python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/topk_impl.cuh
