@@ -206,6 +206,45 @@ def load_library_fn(lib_path: str, fn_name: str, argtypes=None, restype=None):
         fn.restype = restype
     return fn
 
+
+@lru_cache(maxsize=None)
+def _maca_vram_counter(device_index: int) -> tuple[Path, int] | None:
+    """Find the physical die selected by the runtime, including visibility remapping."""
+    props = torch.cuda.get_device_properties(device_index)
+    try:
+        slot = (
+            f"{props.pci_domain_id:04x}:"
+            f"{props.pci_bus_id:02x}:"
+            f"{props.pci_device_id:02x}"
+        )
+        # Use the driver counter only if this PCI slot resolves unambiguously.
+        (used,) = Path("/sys/bus/pci/devices").glob(f"{slot}.*/mem_vram_used")
+        total, unit = used.with_name("mem_vram_total").read_text().split()
+        if unit == "kB":
+            return used, int(total)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def maca_available_vram(device_index: int) -> int:
+    """Free bytes on the selected MACA die, capped by the runtime reading."""
+    runtime_free, _ = torch.cuda.mem_get_info(device_index)
+    counter = _maca_vram_counter(device_index)
+    if counter is not None:
+        path, total_kib = counter
+        try:
+            used, unit = path.read_text().split()
+            if unit == "kB":
+                return min(
+                    runtime_free,
+                    max(0, total_kib - int(used)) * 1024,
+                )
+        except (OSError, ValueError):
+            pass
+    return runtime_free
+
+
 def is_maca() -> bool:
     return "metax" in torch.__version__
 

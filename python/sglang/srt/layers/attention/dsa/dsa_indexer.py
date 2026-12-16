@@ -88,7 +88,7 @@ from sglang.srt.utils import (
     is_npu,
     is_xpu,
 )
-from sglang.srt.utils.common import is_maca
+from sglang.srt.utils.common import is_maca, maca_available_vram
 from sglang.srt.utils.custom_op import register_custom_op
 
 logger = logging.getLogger(__name__)
@@ -1643,6 +1643,23 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         return topk_result
 
     def _get_mqa_logits_budget_bytes(self, device_index: int) -> int:
+        # MACA INT8 eager allocations must follow pressure between batches.
+        if is_maca() and self.int8_cache:
+            static_budget = mqa_logits_static_budget_bytes(device_index=device_index)
+            if get_is_capture_mode() or torch.cuda.is_current_stream_capturing():
+                return static_budget
+            budget = int(
+                maca_available_vram(device_index) * mqa_logits_free_mem_fraction()
+            )
+            small_buffer = MQA_LOGITS_STATIC_SKIP_ELEMS * MQA_LOGITS_BYTES_PER_ELEM
+            if budget < small_buffer:
+                # Fragmented cached blocks cannot satisfy one large allocation.
+                reusable = torch.cuda.memory_reserved(
+                    device_index
+                ) - torch.cuda.memory_allocated(device_index)
+                budget = max(budget, min(reusable, small_buffer))
+            return max(1, min(budget, static_budget))
+
         cached_budget = self._mqa_logits_budget_bytes.get(device_index)
         if cached_budget is not None:
             return cached_budget
@@ -1962,6 +1979,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 topk_indices_offset_override=topk_offset_chunk,
             )
             topk_result[start:end] = raw_topk_chunk
+            del logits_chunk, raw_topk_chunk
             start = end
 
         return topk_result
