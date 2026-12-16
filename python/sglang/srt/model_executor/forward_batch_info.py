@@ -859,6 +859,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         device: Union[str, torch.device],
         *,
         is_draft_worker: bool = False,
+        skip_gpu_tensors: bool = False,
     ) -> None:
         """Populate per-rank token counts for DP-attention MLP synchronization."""
         self.dp_spec_prefill_coordination_applied = (
@@ -901,32 +902,47 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
+        self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
+        self.can_run_dp_draft_cuda_graph = batch.can_run_dp_draft_cuda_graph
+        if not skip_gpu_tensors:
+            self._materialize_mlp_sync_gpu_tensors(device)
+
+    def _materialize_mlp_sync_gpu_tensors(
+        self, device: Union[str, torch.device]
+    ) -> None:
+        if self.global_num_tokens_cpu is None:
+            return
         if _kernel_writes_metadata(device):
             # One kernel writes both: a pinned host-to-device copy would queue on
             # the copy engine behind bulk transfers (such as host KV restores)
             # and hold up this forward.
             self.global_num_tokens_gpu = torch.empty(
-                len(global_num_tokens), dtype=torch.int64, device=device
+                len(self.global_num_tokens_cpu), dtype=torch.int64, device=device
             )
             self.global_num_tokens_for_logprob_gpu = torch.empty(
-                len(global_num_tokens_for_logprob), dtype=torch.int64, device=device
+                len(self.global_num_tokens_for_logprob_cpu),
+                dtype=torch.int64,
+                device=device,
             )
             write_host_ints(
                 (self.global_num_tokens_gpu, self.global_num_tokens_for_logprob_gpu),
-                (global_num_tokens, global_num_tokens_for_logprob),
+                (self.global_num_tokens_cpu, self.global_num_tokens_for_logprob_cpu),
             )
         else:
             pin_memory = is_pin_memory_available(device)
-            self.global_num_tokens_gpu = torch.tensor(
-                global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
+            gnt_gpu = torch.tensor(
+                self.global_num_tokens_cpu, dtype=torch.int64, pin_memory=pin_memory
             ).to(device, non_blocking=True)
-            self.global_num_tokens_for_logprob_gpu = torch.tensor(
-                global_num_tokens_for_logprob,
-                dtype=torch.int64,
-                pin_memory=pin_memory,
-            ).to(device, non_blocking=True)
-        self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
-        self.can_run_dp_draft_cuda_graph = batch.can_run_dp_draft_cuda_graph
+            self.global_num_tokens_gpu = gnt_gpu
+            self.global_num_tokens_for_logprob_gpu = (
+                gnt_gpu
+                if self.global_num_tokens_for_logprob_cpu == self.global_num_tokens_cpu
+                else torch.tensor(
+                    self.global_num_tokens_for_logprob_cpu,
+                    dtype=torch.int64,
+                    pin_memory=pin_memory,
+                ).to(device, non_blocking=True)
+            )
 
     @classmethod
     def init_new(
@@ -998,7 +1014,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # lengths, so this init_new-time backfill onto the ScheduleBatch is
         # tolerated for now despite the init_new-must-not-mutate-SB rule.
         if batch.seq_lens_sum is None and seq_lens_cpu is not None:
-            batch.seq_lens_sum = int(seq_lens_cpu.sum())
+            batch.seq_lens_sum = sum(seq_lens_cpu.tolist())
 
         contains_last_prefill_chunk = False
         extend_is_final_cpu = None
@@ -1162,12 +1178,30 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             )
 
         ret._init_num_token_non_padded(
-            device=device, is_draft_worker=model_runner.is_draft_worker
+            device=device,
+            is_draft_worker=model_runner.is_draft_worker,
+            skip_gpu_tensor=True,
         )
 
         ret.init_mlp_sync_metadata(
-            batch, device, is_draft_worker=model_runner.is_draft_worker
+            batch,
+            device,
+            is_draft_worker=model_runner.is_draft_worker,
+            skip_gpu_tensors=True,
         )
+
+        graph_runner = getattr(model_runner, "decode_cuda_graph_runner", None)
+        will_run_decode_graph = bool(
+            not _is_npu
+            and str(device) != "cpu"
+            and ret.forward_mode.is_cuda_graph()
+            and graph_runner is not None
+            and not getattr(graph_runner, "enable_two_batch_overlap", False)
+            and graph_runner.can_run_graph(ret)
+        )
+        if not will_run_decode_graph:
+            ret._materialize_num_token_non_padded(device)
+            ret._materialize_mlp_sync_gpu_tensors(device)
 
         # Identify compressed-attention families before the idle-rank fast return.
         from sglang.srt.configs.model_config import (
@@ -1384,7 +1418,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 pin_memory=is_pin_memory_available(batch.device),
             ).to(batch.device, non_blocking=True)
 
-    def _init_num_token_non_padded(self, *, device, is_draft_worker: bool) -> None:
+    def _init_num_token_non_padded(
+        self, *, device, is_draft_worker: bool, skip_gpu_tensor: bool = False
+    ) -> None:
         if self.input_ids is not None:
             num_tokens = len(self.input_ids)
         elif (
@@ -1396,19 +1432,25 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             num_tokens = self.batch_size * self.spec_info.num_tokens_per_req
         else:
             num_tokens = 0
-        if enable_num_token_non_padded():
-            if _kernel_writes_metadata(device):
-                # A kernel writes the 0-dim count; see _host_ints_to_device.
-                self.global_num_token_non_padded = _host_ints_to_device(
-                    [num_tokens], torch.int32, device
-                ).squeeze(0)
-            else:
-                self.global_num_token_non_padded = torch.tensor(
-                    num_tokens,
-                    dtype=torch.int32,
-                    pin_memory=is_pin_memory_available(device),
-                ).to(device, non_blocking=True)
         self.global_num_token_non_padded_cpu = num_tokens
+        if not skip_gpu_tensor:
+            self._materialize_num_token_non_padded(device)
+
+    def _materialize_num_token_non_padded(self, device) -> None:
+        if not enable_num_token_non_padded():
+            return
+        num_tokens = self.global_num_token_non_padded_cpu
+        if _kernel_writes_metadata(device):
+            # A kernel writes the 0-dim count; see _host_ints_to_device.
+            self.global_num_token_non_padded = _host_ints_to_device(
+                [num_tokens], torch.int32, device
+            ).squeeze(0)
+        else:
+            self.global_num_token_non_padded = torch.tensor(
+                num_tokens,
+                dtype=torch.int32,
+                pin_memory=is_pin_memory_available(device),
+            ).to(device, non_blocking=True)
 
     def set_local_num_token_non_padded(self, *, sharded: bool) -> None:
         """Derive the LOCAL num_token_non_padded from the invariant GLOBAL scalar.

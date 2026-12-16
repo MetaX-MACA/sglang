@@ -435,7 +435,7 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import is_confidential_compute, is_npu
+from sglang.srt.utils.device import async_d2h, is_confidential_compute, is_npu
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import record_weight_version_events
@@ -461,6 +461,8 @@ def _prewarm_hccl_group(device, group, device_module):
     torch.distributed.all_reduce(warmup_tensor, group=group)
     device_module.synchronize()
 
+
+_SCHEDULE_BATCH_FIELD_NAMES = tuple(f.name for f in dataclasses.fields(ScheduleBatch))
 
 # Test retract decode for debugging purposes
 TEST_RETRACT = envs.SGLANG_TEST_RETRACT.get()
@@ -5318,11 +5320,15 @@ class Scheduler(
         """
         # 1. snapshot
         snapshot_v2_full = not batch.spec_algorithm.is_none()
-        sched_snapshot = (
-            {f.name: getattr(batch, f.name) for f in dataclasses.fields(batch)}
-            if snapshot_v2_full
-            else None
-        )
+        if snapshot_v2_full:
+            field_names = (
+                _SCHEDULE_BATCH_FIELD_NAMES
+                if type(batch) is ScheduleBatch
+                else tuple(f.name for f in dataclasses.fields(batch))
+            )
+            sched_snapshot = {name: getattr(batch, name) for name in field_names}
+        else:
+            sched_snapshot = None
         sched_sampling_info = batch.sampling_info
 
         # 2. sampling_info substitute
@@ -5589,26 +5595,44 @@ class Scheduler(
                         else batch_result.next_draft_input
                     )
                     new_seq_lens = batch_result.new_seq_lens
+                    pending_seq_lens_cpu = None
                     # Extend rounds return batch.seq_lens itself; copying it back
                     # would block the scheduler until the whole forward has run.
                     if new_seq_lens is not None and new_seq_lens is not batch.seq_lens:
                         batch.seq_lens = new_seq_lens
                         if batch.seq_lens_cpu is not None:
-                            batch.seq_lens_cpu = new_seq_lens.to("cpu")
-                            batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+                            if new_seq_lens.numel() == 0:
+                                batch.seq_lens_cpu = torch.empty(
+                                    (0,), dtype=new_seq_lens.dtype
+                                )
+                                batch.seq_lens_sum = 0
+                            else:
+                                # Enqueue pinned async D2H before copy_to_cpu so
+                                # new_seq_lens and result tensors transfer
+                                # back-to-back behind the in-flight forward with
+                                # a single host wait.
+                                pending_seq_lens_cpu = async_d2h(new_seq_lens)
                     batch.input_ids = None  # rebuilt next iter from draft_token
                     self.update_cache_from_scheduler(batch, batch_result)
                     # Only the last PP rank owns real results requiring D2H; other ranks
                     # consume device tensors rebuilt from the output ring.
                     batch_result.copy_done = self.device_module.Event()
-                    if (
+                    copied_to_cpu = (
                         batch_result.has_sampled_token_ids
                         and get_parallel().pp_size == 1
-                    ):
+                    )
+                    if copied_to_cpu:
                         batch_result.copy_to_cpu(
                             return_logprob=batch.return_logprob,
                             return_hidden_states=batch.return_hidden_states,
                         )
+                    if pending_seq_lens_cpu is not None:
+                        if not copied_to_cpu:
+                            batch_result.copy_done.record()
+                        batch_result.copy_done.synchronize()
+                        batch_result.copy_done = None
+                        batch.seq_lens_cpu = pending_seq_lens_cpu
+                        batch.seq_lens_sum = sum(pending_seq_lens_cpu.tolist())
             else:
                 kwargs = (
                     {"pp_proxy_tensors": pp_proxy_tensors}

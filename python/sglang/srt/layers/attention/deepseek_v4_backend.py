@@ -3417,8 +3417,9 @@ class DeepseekV4AttnBackend(
         chosen_max_seq_len = self.MAX_SEQ_LEN_FOR_CAPTURE
         if seq_lens_cpu is not None:
             seq_lens_cpu = seq_lens_cpu[:bs]
-            actual_max_seq_len = seq_lens_cpu.max().item()
-            assert actual_max_seq_len <= chosen_max_seq_len
+            if seq_lens_cpu.numel() > 0:
+                actual_max_seq_len = int(seq_lens_cpu.numpy().max())
+                assert actual_max_seq_len <= chosen_max_seq_len
 
         graph_key = bs
         if bucket == _GraphBucket.DECODE_OR_IDLE:
@@ -3429,11 +3430,15 @@ class DeepseekV4AttnBackend(
                 req_pool_indices,
                 seq_lens,
             )
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, bs - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            out_cache_loc_padded = (
+                out_cache_loc
+                if len(out_cache_loc) == bs
+                else torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, bs - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
             )
             temp_metadata = self.init_forward_metadata_decode(
                 max_seq_len=chosen_max_seq_len,
@@ -3445,11 +3450,35 @@ class DeepseekV4AttnBackend(
             block_size = self.speculative_num_draft_tokens - 1
             num_tokens_block = block_size * bs
             assert out_cache_loc is not None
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, num_tokens_block - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            captured_metadata = self.cuda_graph_metadata_of_bucket_and_bs[bucket].get(
+                bs
+            )
+            if (
+                not in_capture
+                and captured_metadata is not None
+                and actual_forward_mode != ForwardMode.IDLE
+                and self.token_to_kv_pool.request_window is None
+                and not self.trtllm_attn
+                and not self.online_c128_mtp.enabled()
+            ):
+                # During replay, the captured DSpark draft graph rebuilds
+                # swa_out_cache_loc, swa_page_indices, and swa_topk_lengths
+                # in-graph from live ForwardBatch graph buffers, and SWA-only
+                # draft attention never reads out-of-graph causal/page_table
+                # buffers.
+                self.forward_metadata = captured_metadata
+                return
+            if out_cache_loc.ndim != 1:
+                out_cache_loc = out_cache_loc.reshape(-1)
+            out_cache_loc_padded = (
+                out_cache_loc
+                if len(out_cache_loc) == num_tokens_block
+                else torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, num_tokens_block - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
             )
             self.online_c128_mtp.prepare_forward(
                 actual_forward_mode,
@@ -3457,9 +3486,6 @@ class DeepseekV4AttnBackend(
                 seq_lens,
             )
             dspark_swa_buffers = None
-            captured_metadata = self.cuda_graph_metadata_of_bucket_and_bs[bucket].get(
-                bs
-            )
             if not in_capture and captured_metadata is not None:
                 # Reuse only storage: the draft graph rebuilds both tensors from
                 # live inputs before attention. copy_ onto itself is a no-op.
@@ -3493,11 +3519,15 @@ class DeepseekV4AttnBackend(
                 f"({num_tokens_v}), got {len(out_cache_loc)}; the decode graph "
                 "runner does not yet route token-keyed ragged captures."
             )
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, num_tokens_v - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            out_cache_loc_padded = (
+                out_cache_loc
+                if len(out_cache_loc) == num_tokens_v
+                else torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, num_tokens_v - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
             )
             online_c128_state_slot_offset = self.online_c128_mtp.prepare_forward(
                 actual_forward_mode,
@@ -3532,7 +3562,10 @@ class DeepseekV4AttnBackend(
                 seq_lens,
             )
             num_tokens_per_req = self.draft_extend_num_tokens_per_req
-            if out_cache_loc is not None:
+            if (
+                out_cache_loc is not None
+                and len(out_cache_loc) != num_tokens_per_req * bs
+            ):
                 # Pad the real write locations to the captured token count so
                 # raw_out_loc reflects the actual replay out_cache_loc.
                 out_cache_loc = torch.nn.functional.pad(

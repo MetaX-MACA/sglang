@@ -43,6 +43,27 @@ if TYPE_CHECKING:
 
 
 _has_foreach_copy = hasattr(torch, "_foreach_copy_")
+_try_small_copy = None
+_CONST_INT32_TENSORS: Dict[Tuple[torch.device, Tuple[int, ...], int], torch.Tensor] = {}
+_CONST_INT32_CACHE_MAX = 4096
+
+
+def _get_const_int32_tensor(
+    device: torch.device, shape: Tuple[int, ...], value: int
+) -> Optional[torch.Tensor]:
+    if device.type != "cuda":
+        return None
+    key = (device, shape, int(value))
+    cached = _CONST_INT32_TENSORS.get(key)
+    if cached is not None:
+        return cached
+    if len(_CONST_INT32_TENSORS) >= _CONST_INT32_CACHE_MAX:
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    tensor = torch.full(shape, int(value), dtype=torch.int32, device=device)
+    _CONST_INT32_TENSORS[key] = tensor
+    return tensor
 
 
 def _grouped_foreach_copy_(
@@ -67,9 +88,13 @@ def _grouped_foreach_copy_(
             # pays off only across dtype pairs, and costs per-pair host checks.
             torch._foreach_copy_(dsts, srcs)
             return False
-        from sglang.kernels.ops.memory.small_copy import try_small_copy
+        global _try_small_copy
+        if _try_small_copy is None:
+            from sglang.kernels.ops.memory.small_copy import (
+                try_small_copy as _try_small_copy,
+            )
 
-        if try_small_copy(dsts, srcs):
+        if _try_small_copy(dsts, srcs):
             return True
 
     groups: Dict[Tuple[torch.dtype, torch.dtype], Tuple[List, List]] = {}
@@ -222,6 +247,9 @@ class GraphSlot:
     slice_fn: Optional[Callable[[torch.Tensor, int], torch.Tensor]] = None
     source_fn: Optional[
         Callable[[ForwardBatch, FillContext], Optional[torch.Tensor]]
+    ] = None
+    grouped_source_fn: Optional[
+        Callable[[torch.Tensor, ForwardBatch, FillContext], Optional[torch.Tensor]]
     ] = None
 
     # runtime
@@ -456,11 +484,7 @@ class CudaGraphBufferRegistry:
 
         # Phase 1: reset padded regions where it matters (none when neither
         # axis is padded: reset_padding is then a no-op for every slot).
-        if (
-            not envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()
-            or raw_bs < padded_bs
-            or raw_num_tokens < padded_num_tokens
-        ):
+        if raw_bs < padded_bs or raw_num_tokens < padded_num_tokens:
             for slot in self._slots.values():
                 if not slot.enabled or slot.buffer is None or slot.name in skip_slots:
                     continue
@@ -474,13 +498,24 @@ class CudaGraphBufferRegistry:
         gpu_names: List[str] = []
         cpu_dsts: List[torch.Tensor] = []
         cpu_srcs: List[torch.Tensor] = []
+        post_fill_slots: List[GraphSlot] = []
         for slot in self._slots.values():
-            if (
-                not slot.enabled
-                or slot.buffer is None
-                or not slot.copy_from_fb
-                or slot.name in skip_slots
-            ):
+            if not slot.enabled or slot.buffer is None or slot.name in skip_slots:
+                continue
+            if not slot.copy_from_fb:
+                if slot.grouped_source_fn is not None:
+                    src = slot.grouped_source_fn(slot.buffer, forward_batch, ctx)
+                    if src is not None:
+                        if slot.buffer.device.type == "cpu":
+                            cpu_dsts.append(slot.buffer)
+                            cpu_srcs.append(src)
+                        else:
+                            gpu_dsts.append(slot.buffer)
+                            gpu_srcs.append(src)
+                            gpu_names.append(slot.name)
+                        continue
+                if slot.post_fill is not None:
+                    post_fill_slots.append(slot)
                 continue
             if slot.source_fn is not None:
                 # Structured / side-sourced slot: source comes from a nested FB
@@ -488,21 +523,34 @@ class CudaGraphBufferRegistry:
                 # the source's own length rather than a bs/tokens axis.
                 src = slot.source_fn(forward_batch, ctx)
                 if src is None:
+                    if slot.post_fill is not None:
+                        post_fill_slots.append(slot)
                     continue
                 dst = slot.buffer[: src.shape[0]]
             else:
                 src = getattr(forward_batch, slot.name, None)
                 if src is None:
+                    if slot.post_fill is not None:
+                        post_fill_slots.append(slot)
                     continue
                 if not isinstance(src, torch.Tensor):
                     # Non-tensor FB fields (e.g. dicts, dataclasses) are not
                     # auto-copied — caller handles via source_fn or post_fill.
+                    if slot.post_fill is not None:
+                        post_fill_slots.append(slot)
                     continue
                 raw_n = slot._raw_n(raw_bs, raw_num_tokens)
                 if slot.slice_fn is not None:
                     dst = slot.slice_fn(slot.buffer, raw_n)
                 elif slot.axis == "none":
                     dst = slot.buffer
+                elif (
+                    slot.axis == "tokens"
+                    and src.ndim == 2
+                    and slot.buffer.ndim == 1
+                    and src.numel() == raw_n
+                ):
+                    dst = slot.buffer[:raw_n].view(src.shape)
                 else:
                     dst = slot.buffer[:raw_n]
             # foreach_copy_ requires same-device tensors per call — bucket
@@ -514,6 +562,8 @@ class CudaGraphBufferRegistry:
                 gpu_dsts.append(dst)
                 gpu_srcs.append(src)
                 gpu_names.append(slot.name)
+            if slot.post_fill is not None:
+                post_fill_slots.append(slot)
         small_copy_used = False
         if gpu_dsts:
             if warm_small_copy_alignments:
@@ -521,12 +571,57 @@ class CudaGraphBufferRegistry:
                     warmup_small_copy_alignments,
                 )
 
+                def _warm_runtime_token_views(dsts, srcs, names):
+                    # DSpark graph replay keeps positions / out_cache_loc as
+                    # [raw_bs, row_width] views while capture uses flattened
+                    # buffers. Warm both the packed and sliced-source 2D
+                    # stride signatures used by the replay path.
+                    if (
+                        raw_bs <= 0
+                        or raw_num_tokens <= 0
+                        or raw_num_tokens % raw_bs != 0
+                    ):
+                        return
+                    row_width = raw_num_tokens // raw_bs
+                    if row_width <= 1:
+                        return
+                    for source_row_width in (row_width, row_width + 1):
+                        runtime_dsts = list(dsts)
+                        runtime_srcs = list(srcs)
+                        changed = False
+                        for index, name in enumerate(names):
+                            dst = runtime_dsts[index]
+                            if (
+                                name not in ("positions", "out_cache_loc")
+                                or dst.ndim != 1
+                                or dst.numel() < raw_num_tokens
+                            ):
+                                continue
+                            runtime_dsts[index] = dst[:raw_num_tokens].view(
+                                raw_bs, row_width
+                            )
+                            source_storage = torch.empty(
+                                (raw_bs, source_row_width),
+                                dtype=runtime_srcs[index].dtype,
+                                device=runtime_srcs[index].device,
+                            )
+                            runtime_srcs[index] = source_storage[:, :row_width]
+                            changed = True
+                        if changed:
+                            warmup_small_copy_alignments(runtime_dsts, runtime_srcs)
+
+                _warm_runtime_token_views(gpu_dsts, gpu_srcs, gpu_names)
                 warmup_small_copy_alignments(gpu_dsts, gpu_srcs)
                 # DSpark draft batches do not carry the multimodal mrope field
                 # present in the capture ForwardBatch. Warm the actual 5-field
                 # runtime schema as well as the 6-field capture schema.
                 for index, name in enumerate(gpu_names):
                     if name == "mrope_positions":
+                        _warm_runtime_token_views(
+                            gpu_dsts[:index] + gpu_dsts[index + 1 :],
+                            gpu_srcs[:index] + gpu_srcs[index + 1 :],
+                            gpu_names[:index] + gpu_names[index + 1 :],
+                        )
                         warmup_small_copy_alignments(
                             gpu_dsts[:index] + gpu_dsts[index + 1 :],
                             gpu_srcs[:index] + gpu_srcs[index + 1 :],
@@ -537,14 +632,7 @@ class CudaGraphBufferRegistry:
             dst.copy_(src)
 
         # Phase 3: post-fill hooks (compute-then-write slots).
-        for slot in self._slots.values():
-            if (
-                not slot.enabled
-                or slot.buffer is None
-                or slot.post_fill is None
-                or slot.name in skip_slots
-            ):
-                continue
+        for slot in post_fill_slots:
             slot.post_fill(slot.buffer, forward_batch, ctx)
         return small_copy_used
 
@@ -737,7 +825,36 @@ def build_decode_registry(
     if enable_num_token_non_padded:
         from sglang.srt.model_executor.forward_batch_info import (
             compute_local_num_token_non_padded,
+            compute_local_num_token_non_padded_cpu,
         )
+
+        def _num_token_non_padded_grouped_src(buf, fb, ctx):
+            global_cpu = getattr(fb, "global_num_token_non_padded_cpu", None)
+            if global_cpu is not None:
+                sharded = not enable_prefill_cp and attn_tp_sharded_fn(
+                    ctx.padded_num_tokens
+                )
+                local_val = compute_local_num_token_non_padded_cpu(
+                    global_num_token_non_padded=int(global_cpu),
+                    num_tokens_per_dp=ctx.padded_num_tokens,
+                    sharded=sharded,
+                )
+                return _get_const_int32_tensor(buf.device, tuple(buf.shape), local_val)
+            if fb.global_num_token_non_padded is None:
+                if fb.num_token_non_padded is None:
+                    return None
+                local_cpu = getattr(fb, "num_token_non_padded_cpu", None)
+                if local_cpu is not None:
+                    return _get_const_int32_tensor(
+                        buf.device, tuple(buf.shape), int(local_cpu)
+                    )
+                if (
+                    fb.num_token_non_padded.device == buf.device
+                    and fb.num_token_non_padded.shape == buf.shape
+                ):
+                    return fb.num_token_non_padded
+                return None
+            return None
 
         def _num_token_non_padded_post_fill(buf, fb, ctx):
             # init_new batches localize from the invariant GLOBAL scalar (a
@@ -746,6 +863,19 @@ def build_decode_registry(
             # init_new -- they leave the GLOBAL None and set the replicated LOCAL
             # count directly, so carry that through.
             if fb.global_num_token_non_padded is None:
+                global_cpu = getattr(fb, "global_num_token_non_padded_cpu", None)
+                if global_cpu is not None:
+                    sharded = not enable_prefill_cp and attn_tp_sharded_fn(
+                        ctx.padded_num_tokens
+                    )
+                    buf.fill_(
+                        compute_local_num_token_non_padded_cpu(
+                            global_num_token_non_padded=int(global_cpu),
+                            num_tokens_per_dp=ctx.padded_num_tokens,
+                            sharded=sharded,
+                        )
+                    )
+                    return
                 # DFLASH's dense draft can omit both optional counts, even
                 # when EP on the target enables this slot. Preserve the
                 # registry's skip-missing-field behavior for that path.
@@ -771,12 +901,20 @@ def build_decode_registry(
                 axis="none",
                 copy_from_fb=False,
                 post_fill=_num_token_non_padded_post_fill,
+                grouped_source_fn=_num_token_non_padded_grouped_src,
             )
         )
 
     # Computed slots, always exposed by extract_buffer; callers that already set
     # global_num_tokens_* on the batch pass register_global_num_tokens=False.
     if register_global_num_tokens:
+
+        def _global_num_tokens_grouped_src(buf, fb, ctx):
+            if not require_gathered_buffer:
+                return None
+            return _get_const_int32_tensor(
+                buf.device, tuple(buf.shape), int(ctx.padded_num_tokens)
+            )
 
         def _global_num_tokens_post_fill(buf, fb, ctx):
             # Only the gathered (DP) path writes a value; otherwise left as init.
@@ -800,6 +938,7 @@ def build_decode_registry(
                     axis="none",
                     copy_from_fb=False,
                     post_fill=_global_num_tokens_post_fill,
+                    grouped_source_fn=_global_num_tokens_grouped_src,
                 )
             )
 
