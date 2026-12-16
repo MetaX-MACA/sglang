@@ -1503,6 +1503,7 @@ class DeepseekSparseAttnBackend(
                 topk_indices_offset = torch.repeat_interleave(
                     cu_seqlens_k[:-1],
                     extend_seq_lens,
+                    output_size=sum(extend_seq_lens_cpu),
                 )
         else:
             assert False, f"Unsupported {forward_batch.forward_mode = }"
@@ -2688,7 +2689,8 @@ class DeepseekSparseAttnBackend(
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
 
-            if q_rope is not None:
+            # MACA callers may already supply the concatenated query.
+            if q_rope is not None and (q_all is None or not is_maca()):
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if dsa_impl == "triton_sparse_mla":
                 return self._forward_triton_sparse_mla(
