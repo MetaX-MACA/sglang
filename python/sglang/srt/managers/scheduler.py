@@ -6115,8 +6115,12 @@ def run_scheduler_process(
     )
     parent_process = psutil.Process().parent()
 
-    # Set up tracing
-    if get_observability().enable_trace:
+    # One tracing scheduler per DP replica and PP stage.
+    if (
+        get_observability().enable_trace
+        and get_parallel().attn_tp_rank == 0
+        and get_parallel().attn_cp_rank == 0
+    ):
         process_tracing_init(
             get_observability().otlp_traces_endpoint,
             get_observability().otlp_service_name,
