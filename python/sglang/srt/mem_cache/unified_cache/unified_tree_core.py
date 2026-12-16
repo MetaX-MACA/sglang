@@ -86,6 +86,7 @@ from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
     split_node_hash_value,
 )
+from sglang.srt.utils.common import is_maca
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -97,6 +98,24 @@ logger = logging.getLogger(__name__)
 # overflows int64 with plain (non-wrapping) arithmetic in the Rust port, and
 # the TP consistency check can still all_reduce [digest, -digest] in int64.
 _RECLAIM_DIGEST_MASK = (1 << 42) - 1
+
+
+def _concat_device_indices(chunks: list[torch.Tensor]) -> torch.Tensor:
+    first = chunks[0]
+    if not (first.is_cuda and is_maca()):
+        return torch.cat(chunks)
+
+    # The MACA batched cat kernel can fault on long radix paths. Copy each
+    # span on the consumer stream, retaining its storage until the copy ends.
+    result = first.new_empty(sum(chunk.numel() for chunk in chunks))
+    stream = torch.cuda.current_stream(first.device)
+    offset = 0
+    for chunk in chunks:
+        end = offset + chunk.numel()
+        chunk.record_stream(stream)
+        result[offset:end].copy_(chunk)
+        offset = end
+    return result
 
 
 class StorageBackupSpec(NamedTuple):
@@ -1086,7 +1105,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if not prefix_chunks:
             return self._empty_device_indices
         prefix_chunks.reverse()
-        return torch.cat(prefix_chunks)
+        return _concat_device_indices(prefix_chunks)
 
     def _touch_node(self, node: UnifiedTreeNode):
         node.last_access_time = get_and_increase_time_counter()

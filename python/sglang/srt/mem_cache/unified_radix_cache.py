@@ -2999,6 +2999,8 @@ class UnifiedRadixCache(BasePrefixCache):
             operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
             operation.host_indices = host_indices
             self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
+            if operation.prefetch_phases is not None:
+                operation.prefetch_phases["read_queued"] = time.monotonic()
             cc.prefetch_buffer.put(operation)
             return True
 
@@ -3082,7 +3084,18 @@ class UnifiedRadixCache(BasePrefixCache):
                     if is_current:
                         # check_prefetch_progress() is not called for this rid yet.
                         # Let us insert the prefetch result into the radix tree.
+                        phases = operation.prefetch_phases
+                        if phases is not None:
+                            phases["ack_drained"] = time.monotonic()
                         self._handle_prefetch_result(operation)
+                        if phases is not None:
+                            phases["commit_end"] = time.monotonic()
+                            logger.info(
+                                "HiCache prefetch phases req=%s tokens=%d times=%s",
+                                operation.request_id,
+                                operation.completed_tokens,
+                                phases,
+                            )
                     if operation.ack_releases_incomplete_host_indices:
                         cc.append_host_mem_release(
                             operation.host_indices[operation.completed_tokens :],

@@ -892,6 +892,9 @@ class Envs:
     # ===================================================================
     SGLANG_HICACHE_MOONCAKE_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_MOONCAKE_REUSE_TE = EnvBool(True)
+    SGLANG_HICACHE_MOONCAKE_COMBINE_READ = EnvBool(False)
+    SGLANG_HICACHE_MOONCAKE_SHARED_READ_DIR = EnvStr(None)
+    SGLANG_HICACHE_MOONCAKE_PIPELINE_READ = EnvBool(False)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")

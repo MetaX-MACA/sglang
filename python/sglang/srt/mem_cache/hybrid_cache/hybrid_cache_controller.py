@@ -49,6 +49,7 @@ from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.utils import broadcast_pyobj
 
 logger = logging.getLogger(__name__)
+_LOG_PREFETCH_PHASES = os.getenv("SGLANG_HICACHE_LOG_PREFETCH_PHASES") == "1"
 
 # Pool boundaries are nonnegative; an omitted rank must dominate MIN so
 # a peer cannot establish presence of that rank's storage shard.
@@ -161,6 +162,7 @@ class PrefetchOperation(StorageOperation):
         self.prefetch_kv_page_offset = 0
         self.group_skip_pages = 0
         self.start_time = time.monotonic()
+        self.prefetch_phases = {"queued": self.start_time} if _LOG_PREFETCH_PHASES else None
         # Take the whole span as present instead of querying for it; the read
         # itself is fail-soft, so a wrong guess shortens the fetch.
         self.assume_stored = assume_stored
@@ -1822,6 +1824,9 @@ class HybridCacheController(BaseHiCacheController):
                     continue
                 self._reduce_prefetch_ack(ack)
                 if not getattr(ack.operation, "is_pp_broadcast", False):
+                    phases = ack.operation.prefetch_phases
+                    if phases is not None and ack.completed_req:
+                        phases["ack_ready"] = time.monotonic()
                     self.ack_prefetch_queue.put(ack)
                     continue
 
