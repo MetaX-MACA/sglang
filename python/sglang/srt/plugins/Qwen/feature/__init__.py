@@ -1,5 +1,5 @@
 """Qwen runtime features."""
 
-from . import hicache, multimem_all_gather, qsa
+from . import gdn_flashinfer, hicache, multimem_all_gather, qsa
 
-PATCH_MODULES = (multimem_all_gather, qsa, hicache)
+PATCH_MODULES = (multimem_all_gather, qsa, hicache, gdn_flashinfer)
