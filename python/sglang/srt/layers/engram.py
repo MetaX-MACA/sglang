@@ -785,7 +785,10 @@ class _HostTable:
             if not per_node:
                 # Cached checkpoint pages, left by a previous server or by the loader,
                 # make the 512 MiB huge-page faults fall back, so empty them first.
-                _drop_page_cache_once("before pre-faulting the per-rank shard")
+                # Page cache is node-wide: only the node leader drops it, others wait.
+                if self.group.local_rank == 0:
+                    _drop_page_cache_once("before pre-faulting the per-rank shard")
+                self.group.barrier()
                 np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
             err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
             if int(err) != 0:
