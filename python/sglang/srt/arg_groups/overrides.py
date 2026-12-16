@@ -507,6 +507,9 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
         )
 
     kv_cache_dtype = view.kv_cache_dtype
+    if envs.MX_ENABLE_NSA_FP8_KV_STORE.get():
+        kv_cache_dtype = "fp8_e4m3"
+        logger.warning("MX_ENABLE_NSA_FP8_KV_STORE forces FP8 KV cache storage.")
     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
     if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
         raise ValueError(

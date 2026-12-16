@@ -31,14 +31,14 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
-from sglang.srt.utils.common import get_bool_env_var, is_maca
+from sglang.srt.utils.common import get_bool_env_var, is_maca, maca_available_vram
 
 logger = logging.getLogger(__name__)
 import logging
 
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     concat_cast_kv_fp8_pad,
-    dequantize_k_cache_paged,
+    dequantize_k_cache_paged as dequantize_k_cache_paged_base,
     gather_cast_kv_fp8_pad_paged,
     gather_dequant_requant_fp8_paged,
 )
@@ -60,6 +60,23 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
 )
 from sglang.srt.environ import envs
+from sglang.kernels.ops.attention.dsa.dequant_k_cache_unique import (
+    build_request_shared_dequant_tables,
+    mark_selected_kv_rows,
+)
+
+_USE_OPTIMIZED_FP8_QDQ = (
+    envs.MX_ENABLE_NSA_FP8_KV_OPTIMIZED_QDQ.get()
+    or envs.MX_ENABLE_NSA_FP8_KV_UNIQUE_SLOTS.get()
+    or envs.MX_ENABLE_NSA_FP8_DEQUANT_TILELANG.get()
+)
+if _USE_OPTIMIZED_FP8_QDQ:
+    from sglang.kernels.ops.attention.dsa.quant_k_cache_optimized import (
+        dequantize_k_cache_paged_optimized as dequantize_k_cache_paged,
+    )
+else:
+    dequantize_k_cache_paged = dequantize_k_cache_paged_base
+
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
     DeepseekSparseAttnBackendKPoolMixin,
@@ -161,7 +178,12 @@ def _dequantize_selected_kv_cache(
     capacity = kv_cache.numel() // kv_cache.shape[-1]
     valid = (indices >= 0) & (indices < capacity)
     safe_indices = torch.where(valid, indices, torch.zeros_like(indices))
-    selected = dequantize_k_cache_paged(kv_cache, safe_indices)
+    if _USE_OPTIMIZED_FP8_QDQ:
+        selected = dequantize_k_cache_paged(
+            kv_cache, safe_indices, row_mask=valid.to(torch.int8)
+        )
+    else:
+        selected = dequantize_k_cache_paged(kv_cache, safe_indices)
     local_indices = torch.arange(
         indices.numel(), dtype=indices.dtype, device=indices.device
     )
@@ -169,6 +191,41 @@ def _dequantize_selected_kv_cache(
         valid, local_indices, torch.full_like(local_indices, -1)
     )
     return selected, local_indices.view_as(page_table_1)
+
+
+def _dequantize_request_shared_kv_cache(
+    kv_cache: torch.Tensor,
+    page_table_1: torch.Tensor,
+    queries_per_request: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Dequantize a query-expanded decode table once per request."""
+    safe_req, row_mask, local = build_request_shared_dequant_tables(
+        page_table_1, queries_per_request
+    )
+    selected_kv_cache = dequantize_k_cache_paged(
+        kv_cache, safe_req, row_mask=row_mask
+    )
+    return selected_kv_cache, local
+
+
+def _dequantize_selected_ragged_kv_cache(
+    kv_cache: torch.Tensor,
+    page_table_1_flattened: torch.Tensor,
+    topk_indices: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Dequantize only the logical KV rows selected by ragged top-k."""
+    kv_token_capacity = kv_cache.numel() // kv_cache.shape[-1]
+    row_mask, page_table_1 = mark_selected_kv_rows(
+        topk_indices, page_table_1_flattened, kv_token_capacity
+    )
+    selected_kv_cache = dequantize_k_cache_paged(
+        kv_cache, page_table_1_flattened, row_mask=row_mask
+    )
+    if selected_kv_cache.shape[0] == 0:
+        selected_kv_cache = selected_kv_cache.new_zeros(
+            (1, *selected_kv_cache.shape[1:])
+        )
+    return selected_kv_cache, page_table_1
 
 
 def _dequantize_selected_kv_cache_for_flashmla_kv(
@@ -2495,6 +2552,11 @@ class DeepseekSparseAttnBackend(
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
+                queries_per_request=(
+                    q_all.shape[0] // forward_batch.batch_size
+                    if forward_batch.forward_mode.is_draft_extend_v2()
+                    else 1
+                ),
             )
         elif dsa_impl == "triton":
             from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
@@ -2582,9 +2644,47 @@ class DeepseekSparseAttnBackend(
                         self.forward_metadata.page_table_1_flattened
                     )
                     assert page_table_1_flattened is not None
-                    kv_cache = dequantize_k_cache_paged(
-                        kv_cache, page_table_1_flattened
-                    )
+                    # Masking unselected rows saves compute, but the BF16
+                    # output still spans the entire logical prefix.
+                    row_bytes = layer.head_dim * torch.bfloat16.itemsize
+                    dense_bytes = page_table_1_flattened.numel() * row_bytes
+                    if (
+                        dsa_impl == "flashmla_sparse"
+                        and is_maca()
+                        and self.dsa_kv_cache_is_quantized
+                        and dense_bytes > 32 * 1024**2
+                        and page_table_1.numel()
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        budget = maca_available_vram(kv_cache.device.index) // 2
+                        if dense_bytes > budget:
+                            if q_all is None:
+                                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+                            return self._forward_flashmla_bounded_ragged_kv(
+                                q_all=q_all,
+                                kv_cache=kv_cache,
+                                logical_slots=page_table_1_flattened,
+                                indices=page_table_1,
+                                lengths=metadata.dsa_cache_seqlens_int32,
+                                sm_scale=layer.scaling,
+                                v_head_dim=layer.v_head_dim,
+                                queries_per_chunk=max(
+                                    1,
+                                    budget // (row_bytes * page_table_1.shape[-1]),
+                                ),
+                                attn_sink=attn_sink,
+                            )
+                    if (
+                        self.dsa_kv_cache_is_quantized
+                        and envs.MX_ENABLE_NSA_FP8_KV_UNIQUE_SLOTS.get()
+                    ):
+                        kv_cache, page_table_1 = _dequantize_selected_ragged_kv_cache(
+                            kv_cache, page_table_1_flattened, page_table_1
+                        )
+                    else:
+                        kv_cache = dequantize_k_cache_paged(
+                            kv_cache, page_table_1_flattened
+                        )
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
 
@@ -2824,6 +2924,9 @@ class DeepseekSparseAttnBackend(
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
+                queries_per_request=max(
+                    q_nope.shape[0] // forward_batch.batch_size, 1
+                ),
             )
         elif dsa_impl == "triton":
             return self._forward_triton_decode(
@@ -2940,6 +3043,44 @@ class DeepseekSparseAttnBackend(
             num_splits=self.num_splits,
         )
         return o  # type: ignore
+
+    def _forward_flashmla_bounded_ragged_kv(
+        self,
+        q_all: torch.Tensor,
+        kv_cache: torch.Tensor,
+        logical_slots: torch.Tensor,
+        indices: torch.Tensor,
+        lengths: Optional[torch.Tensor],
+        sm_scale: float,
+        v_head_dim: int,
+        queries_per_chunk: int,
+        attn_sink: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Dequantize at most one query tile's top-k slots at a time."""
+        num_q, num_heads, _ = q_all.shape
+        result = q_all.new_empty((num_q, num_heads, v_head_dim))
+        if lengths is not None and lengths.shape[0] != num_q:
+            lengths = None  # Match _forward_flashmla_sparse's CP padding fallback.
+        for start in range(0, num_q, queries_per_chunk):
+            end = min(start + queries_per_chunk, num_q)
+            idx = indices[start:end]
+            valid = (idx >= 0) & (idx < logical_slots.numel())
+            physical = logical_slots[idx.clamp(0, logical_slots.numel() - 1).long()]
+            physical.masked_fill_(~valid, -1)
+            # Also mask invalid physical slots, preserving -1 in the attention
+            # table. Each occurrence is kept so duplicates and order survive.
+            kv, local = _dequantize_selected_kv_cache(kv_cache, physical)
+            result[start:end] = self._forward_flashmla_sparse(
+                q_all=q_all[start:end],
+                kv_cache=kv,
+                page_table_1=local.to(idx.dtype),
+                sm_scale=sm_scale,
+                v_head_dim=v_head_dim,
+                topk_length=lengths[start:end] if lengths is not None else None,
+                attn_sink=attn_sink,
+            )
+            del kv, local
+        return result
 
     def _forward_flashmla_sparse(
         self,
@@ -3761,8 +3902,24 @@ class DeepseekSparseAttnBackend(
         v_head_dim: int,
         page_table_1: torch.Tensor,
         sm_scale: float,
+        queries_per_request: int = 1,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
+
+        needs_dequant = (
+            kv_cache.dtype is torch.float8_e4m3fn
+            and self.dsa_kv_cache_store_fp8
+            and envs.MX_ENABLE_NSA_FP8_DEQUANT_TILELANG.get()
+        )
+        if needs_dequant:
+            if envs.MX_ENABLE_NSA_FP8_KV_UNIQUE_SLOTS.get():
+                kv_cache, page_table_1 = _dequantize_request_shared_kv_cache(
+                    kv_cache, page_table_1, queries_per_request
+                )
+            else:
+                kv_cache, page_table_1 = _dequantize_selected_kv_cache(
+                    kv_cache, page_table_1
+                )
 
         # KPool appends up to index_kpool - 1 live tail tokens to the fixed
         # index_topk columns. TileLang processes indices in 64-column blocks,

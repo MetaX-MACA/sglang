@@ -65,6 +65,10 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 from sglang.srt.configs.mamba_utils import BaseLinearStateParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
+if envs.MX_ENABLE_NSA_FP8_KV_OPTIMIZED_QDQ.get():
+    from sglang.kernels.ops.attention.dsa.quant_k_cache_optimized import (
+        quantize_k_cache_separate_optimized as quantize_k_cache_separate,
+    )
 from sglang.srt.layers.attention.dsa.utils import (
     aiter_can_use_preshuffle_paged_mqa,
     get_nsa_index_cache_dtype,

@@ -798,6 +798,10 @@ class Envs:
     MX_ENABLE_PREFILL_COMPRESSED_KV_REUSE = EnvBool(False)
     MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL = EnvBool(False)
     MX_ENABLE_FUSE_CANDIDATE_BLOCKS = EnvBool(False)
+    MX_ENABLE_NSA_FP8_DEQUANT_TILELANG = EnvBool(False)
+    MX_ENABLE_NSA_FP8_KV_OPTIMIZED_QDQ = EnvBool(False)
+    MX_ENABLE_NSA_FP8_KV_STORE = EnvBool(False)
+    MX_ENABLE_NSA_FP8_KV_UNIQUE_SLOTS = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
