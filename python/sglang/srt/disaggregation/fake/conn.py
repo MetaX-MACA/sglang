@@ -131,9 +131,10 @@ class FakeKVSender(BaseKVSender):
         num_kv_tokens: Optional[int] = None,
     ):
         self.has_sent = True
-        logger.debug(
-            f"FakeKVSender send with kv_indices: {kv_indices}, state_indices: {state_indices}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                f"FakeKVSender send with kv_indices: {kv_indices}, state_indices: {state_indices}"
+            )
 
     def failure_exception(self):
         raise Exception("Fake KVSender Exception")
@@ -184,9 +185,10 @@ class FakeKVReceiver(BaseKVReceiver):
         decode_prefix_len: Optional[int] = None,
     ):
         self.has_sent_metadata = True
-        logger.debug(
-            f"FakeKVReceiver send_metadata with kv_indices: {kv_indices}, aux_index: {aux_index}, state_indices: {state_indices}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                f"FakeKVReceiver send_metadata with kv_indices: {kv_indices}, aux_index: {aux_index}, state_indices: {state_indices}"
+            )
 
     def failure_exception(self):
         raise Exception("Fake KVReceiver Exception")

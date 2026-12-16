@@ -131,12 +131,14 @@ from sglang.srt.mem_cache.common import (
     RetractionBackup,
     finish_restore_kv_cache,
     kv_to_page_indices,
+    kv_to_page_indices_async,
     match_kv_cache,
     page_align_floor,
     restore_kv_cache,
     retraction_needs_rebootstrap,
     start_restore_kv_cache,
     suffix_page_indices,
+    suffix_page_indices_async,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
@@ -201,6 +203,14 @@ class _HostStagedAdmissionStats:
     max_window_req_tokens: Optional[Dict[str, int]] = None
     num_device_transfer_reqs: Optional[int] = None
     retracted_tokens: Optional[Tuple[int, Dict[str, int]]] = None
+
+
+def _host_tensor_to_numpy(value):
+    if isinstance(value, torch.Tensor):
+        return value.numpy()
+    if isinstance(value, list):
+        return [_host_tensor_to_numpy(x) for x in value]
+    return value
 
 
 def _bootstrap_addr(req: Req) -> str:
@@ -1981,7 +1991,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
             decode_req.req.kv.protect_prefix(total_prefix_len)
 
-            if self._defer_publish:
+            if self._defer_publish and not self._is_fake_receiver(decode_req):
                 decode_req.metadata_buffer_index = (
                     self.req_to_metadata_buffer_idx_allocator.alloc()
                 )
@@ -2038,6 +2048,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         return preallocated_reqs, failed_reqs
 
+    def _is_fake_receiver(self, decode_req: DecodeRequest) -> bool:
+        return (
+            self.transfer_backend == TransferBackend.FAKE
+            or _is_fake_transfer(decode_req.req)
+        )
+
     def publish_pending_destinations(self) -> None:
         """Send the destinations allocated by an earlier `move_preallocated`,
         one iteration later. A forward still running is kept off the peer's
@@ -2061,6 +2077,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             op=dist.ReduceOp.MIN,
         )
         storage = self._storage()
+        batch_async_dtoh = not _is_npu and torch.cuda.is_available()
+        staged_sends: Optional[List] = [] if batch_async_dtoh else None
         for entry, poll in zip(pending, polls):
             if poll == KVPoll.Failed:
                 # Aborted before its destination was published: nothing to send,
@@ -2084,11 +2102,47 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     total_prefix_len=entry.total_prefix_len,
                     fill_len=entry.fill_len,
                     metadata_buffer_preassigned=True,
+                    _staged_sends=staged_sends,
                 )
-            # The publish recorded the rows' transfer: the hold has done its part.
-            storage.end_receive_hold(entry.decode_req.req)
-            # The publish counted it again; the transfer queue has held it since.
-            self.note_destinations_queued(1)
+            if staged_sends is None:
+                # The publish recorded the rows' transfer: the hold has done its part.
+                storage.end_receive_hold(entry.decode_req.req)
+                # The publish counted it again; the transfer queue has held it since.
+                self.note_destinations_queued(1)
+        if staged_sends:
+            # Synchronize once for all pinned async DtoH copies across all pending
+            # requests instead of blocking per tensor and per request.
+            copy_done = torch.cuda.Event()
+            copy_done.record(self._publish_stream)
+            copy_done.synchronize()
+            for (
+                decode_req,
+                page_indices_host,
+                page_size,
+                state_indices_host,
+                metadata_kwargs,
+            ) in staged_sends:
+                page_indices = _host_tensor_to_numpy(page_indices_host)
+                state_indices = (
+                    _host_tensor_to_numpy(state_indices_host)
+                    if state_indices_host is not None
+                    else None
+                )
+                if "device_kv_indices" in metadata_kwargs:
+                    metadata_kwargs["device_kv_indices"] = _host_tensor_to_numpy(
+                        metadata_kwargs["device_kv_indices"]
+                    )
+                self._send_kv_metadata(
+                    decode_req,
+                    None,
+                    page_size,
+                    state_indices,
+                    metadata_buffer_preassigned=True,
+                    _precomputed_page_indices=page_indices,
+                    **metadata_kwargs,
+                )
+                storage.end_receive_hold(decode_req.req)
+                self.note_destinations_queued(1)
         # Order the publish stream's writes (e.g. request-state clears) before
         # later schedule-stream work, which the forwards wait on.
         torch.cuda.current_stream().wait_stream(self._publish_stream)
@@ -2102,9 +2156,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         total_prefix_len: int,
         fill_len: int,
         metadata_buffer_preassigned: bool = False,
+        _staged_sends: Optional[List] = None,
     ) -> None:
         page_size = self.token_to_kv_pool_allocator.page_size
         kv_transfer_page_size = page_size
+        state_types = self.kv_manager.kv_args.state_types
+        if StateType.DSV4_REQUEST_STATE in state_types and isinstance(
+            self.token_to_kv_pool, DeepSeekV4TokenToKVPool
+        ):
+            # TODO(ch-wan): this C128 ring and pending-pair reset races the row's
+            # previous forward; order it after that forward, before the transfer.
+            self.token_to_kv_pool.clear_request_scoped_state(
+                int(decode_req.req.kv.req_pool_idx)
+            )
+        if self._is_fake_receiver(decode_req):
+            # FakeKVReceiver.send_metadata() never consumes page/state indices;
+            # skip GPU->CPU DtoH syncs that would stall overlap behind forward_stream.
+            self._send_kv_metadata(
+                decode_req,
+                None,
+                kv_transfer_page_size,
+                None,
+                metadata_buffer_preassigned=metadata_buffer_preassigned,
+                _is_fake_receiver=True,
+                decode_prefix_len=total_prefix_len,
+            )
+            if _staged_sends is not None:
+                self._storage().end_receive_hold(decode_req.req)
+                self.note_destinations_queued(1)
+            return
+
         raw_kv_indices = self.req_to_token_pool.req_to_token[
             decode_req.req.kv.req_pool_idx
         ][total_prefix_len:fill_len]
@@ -2129,7 +2210,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         seq_len = fill_len
 
-        state_types = self.kv_manager.kv_args.state_types
         non_blocking_metadata = (
             self.transfer_queue.enable_staging
             and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
@@ -2138,6 +2218,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and set(state_types) <= {StateType.MAMBA}
             and not _is_fake_transfer(decode_req.req)
         )
+        # Use pinned async DtoH copies when either batching inside
+        # publish_pending_destinations() or holding metadata until overlap
+        # forward completion on non-deferred publish.
+        async_host_dtoh = (
+            not non_blocking_metadata
+            and not _is_npu
+            and torch.cuda.is_available()
+            and (
+                _staged_sends is not None
+                or (self.scheduler.enable_overlap and not self._defer_publish)
+            )
+        )
+        _force_sync = [False]
+        _swa_cache: Dict[Any, Any] = {}
+        _full_cache: List[Any] = []
+
+        def _use_async_dtoh() -> bool:
+            return async_host_dtoh and not _force_sync[0]
 
         def _mamba_payload():
             state_ids = self.token_to_kv_pool_allocator.state_ids(
@@ -2148,29 +2246,57 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     decode_req.req.kv.req_pool_idx
                 ]
             )
-            return [indices if non_blocking_metadata else indices.cpu().numpy()]
+            if non_blocking_metadata:
+                return [indices]
+            if _use_async_dtoh() and indices.is_cuda:
+                host_buf = torch.empty(
+                    indices.shape, dtype=indices.dtype, pin_memory=True
+                )
+                host_buf.copy_(indices, non_blocking=True)
+                return [host_buf]
+            return [indices.cpu().numpy()]
 
         def _swa_payload(sub_pool=None):
+            if sub_pool is None:
+                sub_pool = window_sub_pool_of(self.token_to_kv_pool_allocator)
+            if sub_pool in _swa_cache:
+                return _swa_cache[sub_pool]
             storage = kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             )
-            if sub_pool is None:
-                sub_pool = window_sub_pool_of(self.token_to_kv_pool_allocator)
             resume = storage.resume_units(
                 sub_pool,
                 decode_req.req,
                 token_start=total_prefix_len,
                 token_boundary=seq_len,
             )
-            return resume.unit_ids.cpu().numpy()
+            unit_ids = resume.unit_ids
+            if _use_async_dtoh() and unit_ids.is_cuda:
+                host_buf = torch.empty(
+                    unit_ids.shape, dtype=unit_ids.dtype, pin_memory=True
+                )
+                host_buf.copy_(unit_ids, non_blocking=True)
+                res = host_buf
+            else:
+                res = unit_ids.cpu().numpy()
+            _swa_cache[sub_pool] = res
+            return res
 
         def _full_kv_pages_payload():
+            if _full_cache:
+                return _full_cache[0]
             kv_indices_full = self.req_to_token_pool.req_to_token[
                 decode_req.req.kv.req_pool_idx, :seq_len
             ]
             # Indexer lives on device pool; always use device page_size
             device_page_size = self.token_to_kv_pool.page_size
-            return kv_to_page_indices(kv_indices_full, device_page_size)
+            res = (
+                kv_to_page_indices_async(kv_indices_full, device_page_size)
+                if _use_async_dtoh()
+                else kv_to_page_indices(kv_indices_full, device_page_size)
+            )
+            _full_cache.append(res)
+            return res
 
         def _minimax_payload():
             return minimax_index_transfer_pages(
@@ -2185,12 +2311,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # Mirror of prefill _dsa_pages_payload: the cached prefix keeps
             # its own indexer rows, and rows still being restored by
             # HiCache are not written until the restore commits.
+            dsa_page_tokens = dsa_index_k_page_tokens(self.token_to_kv_pool.page_size)
+            if _use_async_dtoh():
+                return suffix_page_indices_async(
+                    self.req_to_token_pool.req_to_token,
+                    decode_req.req.kv.req_pool_idx,
+                    total_prefix_len,
+                    seq_len,
+                    dsa_page_tokens,
+                )
             return suffix_page_indices(
                 self.req_to_token_pool.req_to_token,
                 decode_req.req.kv.req_pool_idx,
                 total_prefix_len,
                 seq_len,
-                dsa_index_k_page_tokens(self.token_to_kv_pool.page_size),
+                dsa_page_tokens,
             )
 
         def _dsa_tail_payload():
@@ -2229,14 +2364,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         def _request_row_payload():
             return np.array([decode_req.req.kv.req_pool_idx], dtype=np.int32)
 
-        if StateType.DSV4_REQUEST_STATE in state_types and isinstance(
-            self.token_to_kv_pool, DeepSeekV4TokenToKVPool
-        ):
-            # TODO(ch-wan): this C128 ring and pending-pair reset races the row's
-            # previous forward; order it after that forward, before the transfer.
-            self.token_to_kv_pool.clear_request_scoped_state(
-                int(decode_req.req.kv.req_pool_idx)
-            )
         payloads = {
             StateType.MAMBA: _mamba_payload,
             StateType.QSA_PENDING: _qsa_pending_payload,
@@ -2288,10 +2415,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.req.kv.req_pool_idx,
                 prefix_len:fill_len,
             ]
-            device_page_indices = kv_to_page_indices(
-                full_kv_indices,
-                page_size,
-            ).astype(np.int32)
+            device_page_indices = (
+                kv_to_page_indices_async(
+                    full_kv_indices,
+                    page_size,
+                    dtype=torch.int32,
+                )
+                if _use_async_dtoh()
+                else kv_to_page_indices(
+                    full_kv_indices,
+                    page_size,
+                ).astype(np.int32)
+            )
             if self.transfer_backend != TransferBackend.MOONCAKE:
                 raise NotImplementedError(
                     "HiSparse device-only PD transfer currently requires the "
@@ -2301,9 +2436,27 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if device_page_indices is not None:
             metadata_kwargs["device_kv_indices"] = device_page_indices
 
+        if _staged_sends is not None and _use_async_dtoh():
+            page_indices_host = kv_to_page_indices_async(
+                kv_indices, kv_transfer_page_size, dtype=torch.int32
+            )
+            _staged_sends.append(
+                (
+                    decode_req,
+                    page_indices_host,
+                    kv_transfer_page_size,
+                    state_indices,
+                    metadata_kwargs,
+                )
+            )
+            return
+
         def refresh():
             # The same rows' physical ids and state payloads, read again
-            # after a page move.
+            # after a page move (must be synchronous for immediate send).
+            _force_sync[0] = True
+            _swa_cache.clear()
+            _full_cache.clear()
             fresh_kv_indices = (
                 kv_indices
                 if self.scheduler.enable_hisparse
@@ -2322,6 +2475,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             state_indices,
             metadata_buffer_preassigned=metadata_buffer_preassigned,
             non_blocking=non_blocking_metadata,
+            _async_host_dtoh=_use_async_dtoh(),
             receive_rows=(total_prefix_len, fill_len),
             refresh=refresh,
             **metadata_kwargs,
@@ -2371,6 +2525,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         non_blocking: bool = False,
         receive_rows: Optional[Tuple[int, int]] = None,
         refresh: Optional[Callable[[], Tuple[Any, Optional[List]]]] = None,
+        *,
+        _is_fake_receiver: bool = False,
+        _async_host_dtoh: bool = False,
+        _precomputed_page_indices=None,
         **metadata_kwargs,
     ) -> None:
         """Send ``decode_req``'s destination, or hold it until the forward in
@@ -2381,6 +2539,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.req_to_metadata_buffer_idx_allocator.alloc()
             )
         assert decode_req.metadata_buffer_index is not None
+        if _is_fake_receiver:
+            decode_req.kv_receiver.send_metadata(
+                np.empty(0, dtype=np.int32),
+                decode_req.metadata_buffer_index,
+                None,
+                **metadata_kwargs,
+            )
+            if (
+                decode_req.is_rebootstrap
+                and get_disagg().disaggregation_decode_allocation_policy == "early"
+            ):
+                self._submit_prefill_recompute(decode_req)
+            self._num_published_destinations += 1
+            if not metadata_buffer_preassigned:
+                decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
+            return
         readback_ready = None
         if non_blocking:
 
@@ -2404,6 +2578,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 torch.cuda.current_stream().wait_event(forward_done)
             readback_ready = torch.cuda.Event()
             readback_ready.record()
+        elif _precomputed_page_indices is not None:
+            page_indices = _precomputed_page_indices
+            device_pages, device_state_indices = page_indices, state_indices
+        elif _async_host_dtoh:
+            page_indices = kv_to_page_indices_async(
+                kv_indices, page_size, dtype=torch.int32
+            )
+            device_pages, device_state_indices = page_indices, state_indices
         else:
             page_indices = self._transfer_page_indices(
                 decode_req, kv_indices, page_size
@@ -2418,10 +2600,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         ready = readback_ready
         if held:
-            # A forward still in flight may write pages this request was just
-            # given, and prefill's RDMA follows no stream: send once it is done.
-            ready = self.scheduler.device_module.Event()
-            ready.record(stream=self.scheduler.forward_stream)
+            if _async_host_dtoh:
+                # Fence both the pinned DtoH copies on current_stream and the
+                # prior forward before exposing reused pages to prefill RDMA.
+                forward_done = self.scheduler.device_module.Event()
+                forward_done.record(stream=self.scheduler.forward_stream)
+                torch.cuda.current_stream().wait_event(forward_done)
+                ready = torch.cuda.Event()
+                ready.record()
+            else:
+                # A forward still in flight may write pages this request was just
+                # given, and prefill's RDMA follows no stream: send once it is done.
+                ready = self.scheduler.device_module.Event()
+                ready.record(stream=self.scheduler.forward_stream)
         if held and receive_rows is not None and refresh is not None:
             storage = self._storage()
             storage.hold_receive_rows(
@@ -3188,7 +3379,7 @@ def alloc_for_decode_prealloc(
         )
     device = allocator.device
     last_loc = (
-        prefix_indices[-1:].to(dtype=torch.int64, device=device)
+        prefix_indices[-1:].to(dtype=torch.int64, device=device, non_blocking=True)
         if prefix_len > 0
         else async_h2d([-1], dtype=torch.int64, device=device)
     )
@@ -3634,6 +3825,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             if publish:
                 _, args, kwargs = decode_req.pending_metadata
                 decode_req.pending_metadata = None
+                page_indices, metadata_index, state_indices = args
+                args = (
+                    _host_tensor_to_numpy(page_indices),
+                    metadata_index,
+                    (
+                        _host_tensor_to_numpy(state_indices)
+                        if state_indices is not None
+                        else None
+                    ),
+                )
+                if "device_kv_indices" in kwargs:
+                    kwargs["device_kv_indices"] = _host_tensor_to_numpy(
+                        kwargs["device_kv_indices"]
+                    )
                 if decode_req.pending_receive is not None:
                     args = (
                         self.scheduler.disagg_decode_prealloc_queue.held_receive_args(
