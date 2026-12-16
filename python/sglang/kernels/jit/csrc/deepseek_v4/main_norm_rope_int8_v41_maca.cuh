@@ -36,6 +36,7 @@ struct FusedKNormRopeInt8Params {
   void* __restrict__ kvcache;           // int8 cache
   int64_t kv_stride_batch;
   uint32_t batch_size;
+  int32_t max_pos;
   float eps;
 };
 
@@ -64,9 +65,11 @@ INT8_K_KERNEL void fused_k_norm_rope_int8_flashmla(const FusedKNormRopeInt8Param
   if (work_id >= params.batch_size) return;
 
   const auto input_ptr = static_cast<const DType*>(params.kv) + work_id * params.kv_stride_batch;
-  const auto position = static_cast<int32_t>(static_cast<const PosT*>(params.positions)[work_id]);
+  auto position = static_cast<int32_t>(static_cast<const PosT*>(params.positions)[work_id]);
+  if (position < 0) position = 0;
+  if (position >= params.max_pos) position = params.max_pos - 1;
   const auto out_loc = params.out_loc[work_id];
-  const auto freqs_cis = params.freqs_cis + position * kRopeDim;
+  const auto freqs_cis = params.freqs_cis + static_cast<int64_t>(position) * kRopeDim;
 
   PDLWaitPrimary<kUsePDL>();
   Float2 data, freq;
@@ -198,6 +201,7 @@ struct FusedKNormRopeInt8FlashMLAKernel {
         .kvcache = kvcache.data_ptr(),
         .kv_stride_batch = kv.stride(0),
         .batch_size = batch_size,
+        .max_pos = static_cast<int32_t>(freqs_cis.size(0)),
         .eps = eps,
     };
 
