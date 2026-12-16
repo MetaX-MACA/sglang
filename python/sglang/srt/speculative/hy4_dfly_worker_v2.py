@@ -1045,8 +1045,20 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
                     f"target {geometry[1]}"
                 )
             key_buffer = pool.get_key_buffer(target_id)
-            if key_buffer.dtype != torch.bfloat16:
+            if key_buffer.dtype == torch.int8:
+                from sglang.kernels.ops.attention.dsa.kv_cache_layout import (
+                    PACKED_BYTES_PER_TOKEN,
+                )
+
+                if (
+                    self.draft_model_runner.kv_cache_dtype != torch.int8
+                    or key_buffer.shape[-1] != PACKED_BYTES_PER_TOKEN
+                ):
+                    raise ValueError(
+                        f"DFLY requires a matching packed INT8 KV layout at layer {target_id}"
+                    )
+            elif key_buffer.dtype != torch.bfloat16:
                 raise ValueError(
-                    f"DFLY writes BF16 MLA KV into target layer {target_id}, "
+                    f"DFLY requires BF16 or packed INT8 MLA KV at target layer {target_id}, "
                     f"whose cache is {key_buffer.dtype}"
                 )

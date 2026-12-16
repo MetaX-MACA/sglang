@@ -851,6 +851,16 @@ class DeepseekSparseAttnBackend(
         self.dsa_kv_cache_store_int8 = getattr(
             model_runner.token_to_kv_pool, "dsa_kv_cache_store_int8", False
         )
+        self.hyv4_dfly_int8 = (
+            self.dsa_kv_cache_store_int8
+            and get_spec().speculative_algorithm == "DFLY"
+            and hf_config.architectures[0]
+            in (
+                "HYV4ForCausalLM",
+                "HYV4VLForConditionalGeneration",
+                "HYV4ForCausalLMDFly",
+            )
+        )
         self.glm53_flash_int8 = (
             self.dsa_kv_cache_store_int8
             and hf_config.architectures[0]
@@ -5487,6 +5497,9 @@ class DeepseekSparseAttnBackend(
         SGLANG_DSA_FUSE_TOPK controls whether to fuse the topk transform into the topk kernel.
         This method is used to select the topk transform method which can be fused or unfused.
         """
+        # DFly reuses target top-k slots during verification and drafting.
+        if self.hyv4_dfly_int8:
+            return TopkTransformMethod.PAGED
         if (
             self.glm53_flash_int8
             and self.dsa_prefill_impl == "tilelang"

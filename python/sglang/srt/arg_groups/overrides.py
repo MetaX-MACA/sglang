@@ -544,7 +544,20 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
 
     kv_cache_dtype = view.kv_cache_dtype
     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
-    if has_attention_sinks and kv_cache_dtype not in (
+    if has_attention_sinks and kv_cache_dtype == "int8" and (
+        get_platform().is_maca
+        and hf_config.architectures[0] in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration")
+    ):
+        # Only flashmla_sparse dequantizes selected INT8 rows before applying the sink.
+        if (getattr(view, "dcp_size", 1) or 1) > 1 or any(
+            backend not in (None, "flashmla_sparse")
+            for backend in (view.dsa_prefill_backend, view.dsa_decode_backend)
+        ):
+            raise ValueError(
+                "Hy4 INT8 KV with attention sinks requires flashmla_sparse "
+                "for prefill and decode and dcp_size=1."
+            )
+    elif has_attention_sinks and kv_cache_dtype not in (
         "auto",
         "bf16",
         "bfloat16",

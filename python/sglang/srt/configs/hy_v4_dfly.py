@@ -38,8 +38,8 @@ _FIXED_DFLY_FIELDS = {
 _MAX_NUM_SPECULATIVE_TOKENS = 16
 # The sparse MLA kernels take top-k widths in 128-index blocks.
 _TOPK_ALIGNMENT = 128
-# Draft layers write BF16 MLA KV into target layers; FP8 KV has no draft path yet.
-_SUPPORTED_KV_CACHE_DTYPES = ("auto", "bf16", "bfloat16")
+# Draft layers and their target layers must share the same KV layout.
+_SUPPORTED_KV_CACHE_DTYPES = ("auto", "bf16", "bfloat16", "int8")
 # The only DSA kernel whose external-row metadata the draft overrides.
 _SUPPORTED_DSA_DECODE_BACKEND = "flashmla_sparse"
 _FP8_FORMAT = "float-quantized"
@@ -353,7 +353,7 @@ def check_hyv4_dfly_serving(
     if unsupported:
         raise ValueError(
             "HYV4 DFly serves BF16 or compressed-tensors FP8/MXFP4 checkpoints "
-            "with TP only, breakable or eager prefill, a BF16 KV cache and a "
+            "with TP only, breakable or eager prefill, a BF16 or INT8 KV cache and a "
             "draft that inherits the target's KV dtype and quantization. "
             "Unsupported: " + ", ".join(unsupported) + "."
         )
@@ -383,7 +383,7 @@ def _matches(args: Any, expected: dict) -> bool:
 
 
 def _kv_dtype(name: str) -> str:
-    return "bfloat16" if name in _SUPPORTED_KV_CACHE_DTYPES else name
+    return "bfloat16" if name in ("auto", "bf16") else name
 
 
 def _dfly_key(config: Any, name: str, default: Any = None) -> Any:
