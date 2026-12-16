@@ -1,5 +1,5 @@
-"""Optional Qwen performance optimizations."""
+"""MetaX performance optimizations registered by the runtime patch package."""
 
-from . import masked_int8
+from . import fa3_fp8_cast, masked_int8, qsa_mqa_decode
 
-PATCH_MODULES = (masked_int8,)
+PATCH_MODULES = (fa3_fp8_cast, qsa_mqa_decode, masked_int8)
