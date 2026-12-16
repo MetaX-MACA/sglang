@@ -53,7 +53,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
-from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
+from sglang.srt.utils import get_available_gpu_memory, is_maca, log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -716,6 +716,17 @@ def capture_decode_graph(*, model_runner: ModelRunner) -> GraphCapture:
         num_tokens_per_req = 1
     capture_bs, _ = get_batch_sizes_to_capture(model_runner, num_tokens_per_req)
     decode_backend = get_exec().graph.cuda_graph_config.decode.backend
+    track_deepep = False
+    if model_runner.device == "cuda" and is_maca():
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+        track_deepep = get_moe_a2a_backend().is_deepep()
+    if track_deepep:
+        from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPBuffer
+
+        DeepEPBuffer.prepare_capture()
+        init_before = DeepEPBuffer.initialization_memory()
+        reserved_before = torch.cuda.memory_reserved(model_runner.gpu_id)
     logger.info(
         f"Capture {capture_name} {graph_backend[model_runner.device]} begin. "
         f"backend={decode_backend}, num_tokens_per_req={num_tokens_per_req}, "
@@ -739,6 +750,23 @@ def capture_decode_graph(*, model_runner: ModelRunner) -> GraphCapture:
     after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     memory_usage_gb = before_mem - after_mem
     capture_time = time.perf_counter() - tic
+    if track_deepep:
+        init_after = DeepEPBuffer.initialization_memory()
+        if init_after is not None:
+            # Exclude the nested allocation from both deltas, including any
+            # PyTorch reservation already counted in DeepEP initialization.
+            init_device, init_reserved = init_after if init_before is None else (0, 0)
+            reserved = torch.cuda.memory_reserved(model_runner.gpu_id) - reserved_before
+            init_gb = init_device / (1 << 30)
+            pool_gb = (reserved - init_reserved) / (1 << 30)
+            logger.info(
+                "Capture %s net changes: DeepEP init=%.2f GiB, "
+                "other torch reserved=%.2f GiB, residual=%.2f GiB",
+                capture_name,
+                init_gb,
+                pool_gb,
+                memory_usage_gb - init_gb - pool_gb,
+            )
     logger.info(
         f"Capture {capture_name} {graph_backend[model_runner.device]} end. "
         f"elapsed={capture_time:.2f} s, "

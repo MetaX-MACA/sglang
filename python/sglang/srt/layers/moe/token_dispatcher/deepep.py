@@ -33,10 +33,9 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
     get_bool_env_var,
-    get_cuda_version,
     is_blackwell,
-    is_flashinfer_available,
     is_hip,
+    is_maca,
     is_npu,
     load_json_config,
 )
@@ -199,6 +198,42 @@ class DeepEPDispatchMode(IntEnum):
     LOW_LATENCY = auto()
 
 
+def _validate_maca_dispatch(
+    group: dist.ProcessGroup,
+    rows: int,
+    capacity: int,
+    rdma_bytes: int = 0,
+    qps_per_rank: int = 0,
+    heap_bytes: Optional[int] = None,
+) -> bool:
+    """Check startup limits and report whether any rank had input rows."""
+    # Use the same group as the constructor. Every rank must make the same
+    # decision, even if only one rank has a small heap or too many rows.
+    requests = [None] * group.size()
+    dist.all_gather_object(
+        requests, (rows, capacity, rdma_bytes, qps_per_rank, heap_bytes), group=group
+    )
+    for rank, (tokens, limit, required, qps, size) in enumerate(requests):
+        if tokens > limit:
+            raise ValueError(
+                f"DeepEP rank {rank} needs {tokens} dispatch rows but "
+                f"SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK={limit}. "
+                "Increase the limit or reduce the per-rank capture batch size."
+            )
+        if size is not None and size < required:
+            raise ValueError(
+                f"DeepEP rank {rank} has MXSHMEM_SYMMETRIC_SIZE={size} bytes "
+                f"but the RDMA buffer alone requires {required} bytes. "
+                "Increase the heap or reduce the dispatch capacity."
+            )
+        if (limit, required, qps) != requests[0][1:4]:
+            raise ValueError(
+                f"DeepEP ranks 0 and {rank} disagree on dispatch capacity, "
+                "RDMA size or queue pairs per rank."
+            )
+    return any(tokens for tokens, *_ in requests)
+
+
 class DeepEPBuffer:
     """Managing facade for the process-wide DeepEP comm buffer; the state
     itself lives on ``ctx.resources`` (one entry per process)."""
@@ -216,9 +251,25 @@ class DeepEPBuffer:
                 hidden_size=None,
                 num_max_dispatch_tokens_per_rank=None,
                 num_experts=None,
+                maca_rdma_bytes=None,
+                maca_qps_per_rank=None,
+                check_dispatch=False,
+                init_memory=None,
             )
             buffers["deepep_ep_state"] = state
         return state
+
+    @classmethod
+    def initialization_memory(cls) -> Optional[Tuple[int, int]]:
+        """Device and PyTorch reserved byte deltas during MACA buffer creation."""
+        return cls._state().init_memory
+
+    @classmethod
+    def prepare_capture(cls) -> None:
+        # A buffer created eagerly may have only seen a short draft batch.
+        # The decode runner warms up the largest bucket before graph recording.
+        state = cls._state()
+        state.check_dispatch = state.maca_rdma_bytes is not None
 
     @classmethod
     def get_deepep_buffer(
@@ -229,9 +280,51 @@ class DeepEPBuffer:
         deepep_mode: DeepEPMode,
         num_max_dispatch_tokens_per_rank: int = -1,
         num_experts: int = -1,
+        dispatch_rows: Optional[int] = None,
     ):
         state = cls._state()
         if state.buffer is not None:
+            if (
+                state.check_dispatch
+                and dispatch_rows is not None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                state.check_dispatch = not _validate_maca_dispatch(
+                    group, dispatch_rows, num_max_dispatch_tokens_per_rank
+                )
+            if (
+                state.maca_rdma_bytes is not None
+                and num_experts > 0
+                and num_max_dispatch_tokens_per_rank > 0
+                and deepep_mode.enable_low_latency()
+                and (
+                    num_experts > state.num_experts
+                    or hidden_size > state.hidden_size
+                    or num_max_dispatch_tokens_per_rank
+                    > state.num_max_dispatch_tokens_per_rank
+                )
+            ):
+                required = Buffer.get_low_latency_rdma_size_hint(
+                    num_max_dispatch_tokens_per_rank,
+                    hidden_size,
+                    group.size(),
+                    num_experts,
+                )
+                # MXSHMEM fixes the number of queue pairs at construction.
+                # Spare RDMA bytes cannot cover additional local experts.
+                needed_qps = num_experts // group.size()
+                if (
+                    required > state.maca_rdma_bytes
+                    or needed_qps > state.maca_qps_per_rank
+                ):
+                    raise ValueError(
+                        f"DeepEP requires {needed_qps} queue pairs per rank and "
+                        f"{required} RDMA bytes but the shared buffer has "
+                        f"{state.maca_qps_per_rank} and {state.maca_rdma_bytes}, "
+                        "respectively. Size the buffer for "
+                        "the largest target/draft layout before startup "
+                        f"(SGLANG_DEEPEP_MAX_NUM_EXPERTS={max(state.num_experts, num_experts)})."
+                    )
             return state.buffer
 
         configured_max_num_experts = envs.SGLANG_DEEPEP_MAX_NUM_EXPERTS.get()
@@ -317,7 +410,9 @@ class DeepEPBuffer:
             num_qps_per_rank=num_qps_per_rank,
             # allow_mnnvl=use_mnnvl_fabric,
         )
-        logger.error(f'## DeepEPBuffer {group.size()=} {num_nvl_bytes=} {num_rdma_bytes=} {num_qps_per_rank=} low_latency_mode={deepep_mode.enable_low_latency()}')
+        logger.error(
+            f"## DeepEPBuffer {group.size()=} {num_nvl_bytes=} {num_rdma_bytes=} {num_qps_per_rank=} low_latency_mode={deepep_mode.enable_low_latency()}"
+        )
         # Use CU_MEM_HANDLE_TYPE_FABRIC on hardware that advertises MNNVL fabric
         # support, so cross-pod GB200/GB300 EP groups use
         # cuMemImportFromShareableHandle instead of the intra-node-only
@@ -332,8 +427,52 @@ class DeepEPBuffer:
         # if not is_cu12 and use_mnnvl_fabric:
         #     buffer_kwargs["use_fabric"] = True
 
-        if state.buffer is None:
-            state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
+        maca_low_latency = (
+            is_maca()
+            and deepep_mode.enable_low_latency()
+            and check_deepep_package() == "deep_ep"
+        )
+        if maca_low_latency:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Warm up DeepEP before recording a CUDA graph.")
+            heap = os.getenv("MXSHMEM_SYMMETRIC_SIZE", "").strip()
+            # Leave defaults and non-byte spellings to the runtime.
+            heap_bytes = int(heap) if heap.isdecimal() else None
+            state.check_dispatch = not _validate_maca_dispatch(
+                group,
+                dispatch_rows or 0,
+                num_max_dispatch_tokens_per_rank,
+                rdma_bytes=num_rdma_bytes,
+                qps_per_rank=num_qps_per_rank,
+                heap_bytes=heap_bytes,
+            )
+            free, _ = torch.cuda.mem_get_info()
+            reserved = torch.cuda.memory_reserved()
+            # RDMA is allocated inside the heap. Free memory can change and
+            # the runtime may need other allocations, so this is advisory.
+            if free < max(heap_bytes or 0, num_rdma_bytes):
+                logger.warning(
+                    "DeepEP has %d free device bytes before initialization "
+                    "(RDMA=%d bytes, MXSHMEM_SYMMETRIC_SIZE=%s). "
+                    "Consider reducing --mem-fraction-static.",
+                    free,
+                    num_rdma_bytes,
+                    heap or "unset",
+                )
+        state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
+        if maca_low_latency:
+            remaining, _ = torch.cuda.mem_get_info()
+            state.maca_rdma_bytes = num_rdma_bytes
+            state.maca_qps_per_rank = num_qps_per_rank
+            state.init_memory = (
+                free - remaining,
+                torch.cuda.memory_reserved() - reserved,
+            )
+            logger.info(
+                "DeepEP initialization: device delta=%.2f GiB, free=%.2f GiB",
+                (free - remaining) / (1 << 30),
+                remaining / (1 << 30),
+            )
         return state.buffer
 
     @classmethod
@@ -888,7 +1027,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
     ):
-        buffer = self._get_buffer()
+        buffer = self._get_buffer(dispatch_rows=hidden_states.shape[0])
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
         topk_ids = topk_ids.to(torch.int64)
         expected_m = (
@@ -1112,7 +1251,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         self.packed_recv_count = self.handle = None
         return combined_hidden_states, event, hook
 
-    def _get_buffer(self):
+    def _get_buffer(self, dispatch_rows: Optional[int] = None):
         DeepEPBuffer.set_dispatch_mode_as_low_latency()
         return DeepEPBuffer.get_deepep_buffer(
             self.group,
@@ -1121,6 +1260,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             self.deepep_mode,
             self.num_max_dispatch_tokens_per_rank,
             self.num_experts,
+            dispatch_rows=dispatch_rows,
         )
 
 
