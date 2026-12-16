@@ -390,13 +390,17 @@ class VLDFlyExecution:
                 f"(staged {self._staged_bs})"
             )
         query_width = self._spec.query_width
+        num_tokens = bs * query_width
+        input_ids = input_ids[:num_tokens]
         bonus_tokens = input_ids.view(bs, query_width)[:, 0].clone()
         inputs = self.plan(
             req_pool_indices=forward_batch.req_pool_indices,
             anchors=forward_batch.seq_lens,
             bonus_tokens=bonus_tokens,
             live=self._live[:bs],
-            verify_slots=forward_batch.out_cache_loc.view(bs, query_width),
+            verify_slots=forward_batch.out_cache_loc[:num_tokens].view(
+                bs, query_width
+            ),
         )
         hidden_states = self._forward_block(forward_batch, inputs)
         drafts = self._draft_model.propose(
@@ -798,7 +802,12 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
             batch, verify_ids=verify_ids, verify_slots=verify_slots
         )
         self._execution.stage(live=live)
-        self._capture.begin(num_rows=bs * block_size)
+        # Eager attention TP may append alignment rows to target verify.
+        num_rows = bs * block_size
+        keep_rows = None
+        if num_rows % get_parallel().attn_tp_size:
+            keep_rows = torch.arange(num_rows, device=self.device)
+        self._capture.begin(num_rows=num_rows, keep_rows=keep_rows)
         try:
             # Replays the composite decode graph when the batch fits a bucket,
             # else runs the same forward eagerly.

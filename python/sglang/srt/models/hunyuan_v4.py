@@ -1296,6 +1296,40 @@ class HYV4ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                 return True
             return False
 
+        def load_fused_expert_weight(name, loaded_weight):
+            for suffix, target, shards in (
+                (".experts.gate_up_proj", ".experts.w13_weight_packed", ("w1", "w3")),
+                (".experts.down_proj", ".experts.w2_weight_packed", ("w2",)),
+            ):
+                if not name.endswith(suffix):
+                    continue
+                param_name = name.removesuffix(suffix) + target
+                param = params.get(param_name)
+                if param is None:
+                    return False
+                if (
+                    loaded_weight.ndim < 3
+                    or loaded_weight.shape[0] != self.config.n_routed_experts
+                    or (len(shards) == 2 and loaded_weight.shape[1] % 2)
+                ):
+                    raise ValueError(f"Invalid HYV4 packed expert weight shape: {name}")
+                for expert_id, expert_weight in enumerate(loaded_weight):
+                    parts = (
+                        expert_weight.chunk(2, dim=0)
+                        if len(shards) == 2
+                        else (expert_weight,)
+                    )
+                    for shard_id, part in zip(shards, parts):
+                        param.weight_loader(
+                            param,
+                            part,
+                            param_name,
+                            shard_id=shard_id,
+                            expert_id=expert_id,
+                        )
+                return True
+            return False
+
         def mapped_weights():
             for name, loaded_weight in weights:
                 if name.startswith(HYV4_DRAFT_CHECKPOINT_PREFIXES):
@@ -1332,8 +1366,11 @@ class HYV4ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                     name = "model.hc_head." + name[len("model.hc_head.hc_pre.") :]
                 if name.endswith((".hc_fn", ".hc_head_fn")):
                     name += ".weight"
-                if not load_fused_expert_scale(name, loaded_weight):
-                    yield name, loaded_weight
+                if load_fused_expert_scale(name, loaded_weight):
+                    continue
+                if load_fused_expert_weight(name, loaded_weight):
+                    continue
+                yield name, loaded_weight
             if getattr(self.config, "attn_post_proj_norm", False):
                 missing = norm_names - seen_norms
                 if missing:

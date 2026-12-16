@@ -28,6 +28,7 @@ from sglang.srt.layers.layer_boundary import (
     declare_attn,
     declare_ffn,
     get_attn_tp_context,
+    is_dense_ffn_fully_dp,
     layer_stack,
 )
 from sglang.srt.layers.layer_boundary.output import OutputTransform
@@ -103,6 +104,19 @@ def _dfly_quant_config(quant_config, quantization_config: Optional[dict]):
             f"got quantization {quant_config.get_name()!r}"
         )
     quant_config = copy.deepcopy(quant_config)
+    linear_scheme = quant_config.target_scheme_map.get("Linear")
+    if linear_scheme is not None:
+        weights = linear_scheme.get("weights")
+        input_activations = linear_scheme.get("input_activations")
+        if (
+            weights is not None
+            and input_activations is not None
+            and quant_config._is_dynamic_token_int8_w8a8(weights, input_activations)
+            and input_activations.symmetric
+        ):
+            # The bundled DFly projections in this INT8-target checkpoint are
+            # BF16 and have no weight-scale tensors.
+            quant_config.ignore.append(r"re:model\.dfly_layers\..*")
     # Every draft linear must be targeted or ignored by the checkpoint, even
     # when the source config was adapted for the target's lenient lookup.
     quant_config.ignore_unmatched_layers = False
@@ -369,8 +383,14 @@ class HYV4DFlyDecoderLayer(nn.Module):
             prefix=f"{prefix}.mlp",
             reduce_results=False,
             allow_fused_down=False,
+            parallel_group="replicated" if is_dense_ffn_fully_dp() else "tp",
         )
         self.init_boundaries(config.attn_post_proj_norm is True)
+
+    def _prepare_qkv_latent(self, hidden_states, forward_batch):
+        # The boundary caches its own input before the draft attention slice.
+        num_rows = forward_batch.input_ids.shape[0]
+        return self.self_attn.prepare_qkv_latent(hidden_states[:num_rows], forward_batch)
 
     def init_boundaries(self, post_proj_norm: bool):
         self.attn_boundary, self.ffn_boundary = append_stages(
@@ -383,7 +403,7 @@ class HYV4DFlyDecoderLayer(nn.Module):
                     )
                 ),
                 self.input_layernorm,
-                {"qkv_latent_func": self.self_attn.prepare_qkv_latent},
+                {"qkv_latent_func": self._prepare_qkv_latent},
             ),
             (declare_ffn(sparse=False), self.post_attention_layernorm),
         )
@@ -403,6 +423,11 @@ class HYV4DFlyDecoderLayer(nn.Module):
 
     def forward(self, positions, hidden_states, forward_batch, zero_allocator, topk):
         hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
+        # Draft positions, sparse indices and KV slots cover only real rows.
+        num_rows = forward_batch.input_ids.shape[0]
+        padding = hidden_states.shape[0] - num_rows
+        if padding:
+            hidden_states = hidden_states[:num_rows]
         try:
             hidden_states = self.self_attn(
                 positions,
@@ -415,6 +440,8 @@ class HYV4DFlyDecoderLayer(nn.Module):
             get_attn_tp_context().clear_attn_inputs()
         if isinstance(hidden_states, tuple):
             hidden_states = hidden_states[0]
+        if padding:
+            hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, padding))
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         hidden_states = self.mlp(hidden_states)
@@ -453,11 +480,14 @@ class HYV4DFlyHiddenCorrection(nn.Module):
         hidden_size = config.hidden_size
         self.hidden_norm = RMSNorm(hidden_size, config.rms_norm_eps)
         self.embed_norm = RMSNorm(hidden_size, config.rms_norm_eps)
+        # Each attention DP group corrects a different set of draft tokens.
+        group = "attn_tp" if get_parallel().attn_dp_enabled else "tp"
         self.gate_up_proj = MergedColumnParallelLinear(
             2 * hidden_size,
             [intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
+            parallel_group=group,
             prefix=f"{prefix}.gate_up_proj",
         )
         self.act = SiluAndMul()
@@ -466,6 +496,8 @@ class HYV4DFlyHiddenCorrection(nn.Module):
             hidden_size,
             bias=False,
             quant_config=quant_config,
+            parallel_group=group,
+            use_dp_attention_reduce=group == "attn_tp",
             prefix=f"{prefix}.down_proj",
         )
 
@@ -514,6 +546,11 @@ class HYV4DFlyModel(nn.Module):
         hidden_states = self.embed_tokens(input_ids)
         anchors = slice(None, None, self.query_width)
         hidden_states[anchors] = self.mtp_fusion(hidden_states[anchors], target_hidden)
+        # Keep residual and FFN rows aligned for attention TP reduce-scatter.
+        num_rows = input_ids.shape[0]
+        padding = -num_rows % get_parallel().attn_tp_size
+        if padding:
+            hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, padding))
         zero_allocator = BumpAllocator(
             buffer_size=2 * len(self.layers),
             dtype=torch.float32,
@@ -525,7 +562,8 @@ class HYV4DFlyModel(nn.Module):
                 positions, hidden_states, forward_batch, zero_allocator, topk
             )
         hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
-        return residual_batch.final_norm(hidden_states, forward_batch, self.norm)
+        output = residual_batch.final_norm(hidden_states, forward_batch, self.norm)
+        return output[:num_rows] if padding else output
 
 
 class HYV4ForCausalLMDFly(nn.Module, DeepseekV2WeightLoaderMixin):
@@ -673,7 +711,10 @@ class HYV4ForCausalLMDFly(nn.Module, DeepseekV2WeightLoaderMixin):
             logits = hidden_states.float() @ weight.float().T
         shard = self.lm_head.shard_indices
         local_max, local_ids = logits[:, : shard.num_org_elements].max(dim=-1)
-        tp_group = get_parallel().tp_group
+        parallel = get_parallel()
+        tp_group = (
+            parallel.attn_tp_group if parallel.enable_dp_lm_head else parallel.tp_group
+        )
         if tp_group.world_size == 1:
             return local_ids
         global_ids = local_ids + shard.org_vocab_start_index
