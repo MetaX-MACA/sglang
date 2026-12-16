@@ -491,6 +491,11 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                         )
         return DeepGemmRunnerOutput(hidden_states=hidden_states)
 
+    def _quantize_masked_int8(self, hidden_states, masked_m):
+        from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+
+        return per_token_quant_int8(hidden_states)
+
     def _run_masked_int8_gemm(
         self,
         runner_input: DeepGemmRunnerInput,
@@ -498,7 +503,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         running_state: dict,
     ) -> torch.Tensor:
         from sglang.kernels.ops.moe.ep_moe_kernels import silu_and_mul_masked
-        from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 
         if not is_maca() or self.config.activation != "silu":
             raise NotImplementedError("INT8 masked GEMM requires MACA and SiLU")
@@ -534,7 +538,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             (
                 hidden_states
                 if self.use_fused_quant
-                else per_token_quant_int8(hidden_states)
+                else self._quantize_masked_int8(hidden_states, masked_m)
             ),
             (quant_info.w13_weight, quant_info.w13_scale),
             gateup_output,
@@ -1465,9 +1469,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         from sglang.kernels.ops.moe.ep_moe_kernels import (
             silu_and_mul_masked,
         )
-        from sglang.kernels.ops.quantization.int8_kernel import (
-            per_token_quant_int8,
-        )
 
         hidden_states = runner_input.hidden_states
         # hidden_states_scale = runner_input.hidden_states_scale
@@ -1489,7 +1490,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         deep_gemm_wrapper.grouped_gemm_nt_int8int8bf16_masked(
             hidden_states
             if self.use_fused_quant
-            else per_token_quant_int8(hidden_states),
+            else self._quantize_masked_int8(hidden_states, masked_m),
             (w13_weight, w13_scale),
             gateup_output,
             masked_m,
