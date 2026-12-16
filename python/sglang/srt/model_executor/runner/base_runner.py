@@ -58,9 +58,11 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_model,
     get_parallel,
+    get_spec,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.spec_info import create_dummy_verify_input
-from sglang.srt.utils import empty_context, log_info_on_rank0
+from sglang.srt.utils import empty_context, is_maca, log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -304,6 +306,62 @@ class BaseRunner(ABC):
             )
 
             pp_parallel_deep_gemm_warmup(self)
+
+        self._warmup_assign_extend_cache_locs()
+
+    def _warmup_assign_extend_cache_locs(self) -> None:
+        """Compile speculative cache-location Triton variants before serving."""
+        mr = self.model_runner
+        if not is_maca() or not mr.spec_algorithm.is_speculative():
+            return
+
+        if get_exec().graph.cuda_graph_config is None:
+            max_bs = int(getattr(mr, "max_running_requests", 1) or 1)
+            batch_sizes = [1 << bit for bit in range(max_bs.bit_length())]
+        else:
+            from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+                get_batch_sizes_to_capture,
+            )
+
+            batch_sizes, _ = get_batch_sizes_to_capture(
+                mr, mr.decode_num_tokens_per_req()
+            )
+
+        spec = get_spec()
+        draft_token_nums = {
+            1,
+            int(mr.decode_num_tokens_per_req()),
+        }
+        if spec.speculative_num_draft_tokens is not None:
+            draft_token_nums.add(int(spec.speculative_num_draft_tokens))
+        if getattr(spec, "speculative_adaptive", False):
+            max_draft_tokens = max_speculative_num_draft_tokens()
+            if max_draft_tokens is not None:
+                draft_token_nums.add(int(max_draft_tokens))
+
+        req_to_token_pool = getattr(mr, "req_to_token_pool", None)
+        launches = 0
+        if req_to_token_pool is not None:
+            from sglang.kernels.ops.speculative.cache_locs import (
+                warmup_assign_extend_cache_locs,
+            )
+
+            launches = warmup_assign_extend_cache_locs(
+                req_to_token=req_to_token_pool.req_to_token,
+                batch_sizes=batch_sizes,
+                draft_token_nums=draft_token_nums,
+            )
+
+        # A rank must not enter graph capture or the first online batch while a
+        # peer is still compiling a newly encountered Triton specialization.
+        get_parallel().tp_group.barrier()
+        if launches:
+            log_info_on_rank0(
+                logger,
+                "Warmed assign_extend_cache_locs Triton variants: "
+                f"launches={launches}, batch_sizes={sorted(set(batch_sizes))}, "
+                f"draft_token_nums={sorted(draft_token_nums)}",
+            )
 
     def _pre_initialize_flashinfer_allreduce_workspace(self):
         """Allocate flashinfer allreduce workspaces; must run before CG capture

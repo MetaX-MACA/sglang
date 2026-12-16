@@ -607,6 +607,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             num_dp_ranks=self.num_dp_ranks,
             source=self.buffers,
         )
+        self._small_copy_warmed_shapes = set()
         if self.dllm_input_preparation is not None:
             width = self.buffers.input_embeds.shape[-1]
             self.buffer_registry.register_slot(
@@ -1464,6 +1465,29 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         with forward_context(
             ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
         ):
+            small_copy_warmup_key = (bs, num_tokens)
+            if small_copy_warmup_key not in self._small_copy_warmed_shapes:
+                # try_small_copy specializes on the ordered buffer dtype tuple,
+                # pointer alignments, and sizes/cols. Warm every unique capture
+                # shape so online batches do not trigger a per-rank Triton compile.
+                small_copy_used = self.buffer_registry.fill_from(
+                    forward_batch,
+                    raw_bs=bs,
+                    padded_bs=bs,
+                    raw_num_tokens=num_tokens,
+                    padded_num_tokens=num_tokens,
+                    pp_proxy_tensors=pp_proxy_tensors,
+                    warm_small_copy_alignments=True,
+                )
+                self._small_copy_warmed_shapes.add(small_copy_warmup_key)
+                if small_copy_used:
+                    torch.get_device_module(self.device).synchronize(self.device)
+                    if get_parallel().tp_rank == 0:
+                        logger.info(
+                            "Warmed try_small_copy Triton variant: "
+                            f"bs={bs}, num_tokens={num_tokens}"
+                        )
+
             self.tbo_plugin.capture_one_batch_size(forward_batch, num_tokens=num_tokens)
 
             if forward_batch.lora_ids is not None:

@@ -45,7 +45,9 @@ if TYPE_CHECKING:
 _has_foreach_copy = hasattr(torch, "_foreach_copy_")
 
 
-def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> None:
+def _grouped_foreach_copy_(
+    dsts: List[torch.Tensor], srcs: List[torch.Tensor]
+) -> bool:
     """Call torch._foreach_copy_ grouped by (dst_dtype, src_dtype) pairs
     (a single foreach call requires a uniform dtype pair)."""
 
@@ -64,11 +66,11 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
             # One foreach launch already writes what the small copy would; that kernel
             # pays off only across dtype pairs, and costs per-pair host checks.
             torch._foreach_copy_(dsts, srcs)
-            return
+            return False
         from sglang.kernels.ops.memory.small_copy import try_small_copy
 
         if try_small_copy(dsts, srcs):
-            return
+            return True
 
     groups: Dict[Tuple[torch.dtype, torch.dtype], Tuple[List, List]] = {}
     for dst, src in zip(dsts, srcs):
@@ -79,6 +81,7 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
         groups[key][1].append(src)
     for group_dsts, group_srcs in groups.values():
         _foreach_copy(group_dsts, group_srcs)
+    return False
 
 
 def _one_dense_int_pair(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> bool:
@@ -424,7 +427,8 @@ class CudaGraphBufferRegistry:
         padded_num_tokens: int,
         pp_proxy_tensors: Optional[Any] = None,
         skip_slots: frozenset = frozenset(),
-    ) -> None:
+        warm_small_copy_alignments: bool = False,
+    ) -> bool:
         """Copy FB → registry buffers; ``skip_slots`` are left untouched (their
         content was staged by ``copy_slots``).
 
@@ -467,6 +471,7 @@ class CudaGraphBufferRegistry:
         # Phase 2: collect (dst, src) pairs and dispatch a grouped copy.
         gpu_dsts: List[torch.Tensor] = []
         gpu_srcs: List[torch.Tensor] = []
+        gpu_names: List[str] = []
         cpu_dsts: List[torch.Tensor] = []
         cpu_srcs: List[torch.Tensor] = []
         for slot in self._slots.values():
@@ -508,8 +513,26 @@ class CudaGraphBufferRegistry:
             else:
                 gpu_dsts.append(dst)
                 gpu_srcs.append(src)
+                gpu_names.append(slot.name)
+        small_copy_used = False
         if gpu_dsts:
-            _grouped_foreach_copy_(gpu_dsts, gpu_srcs)
+            if warm_small_copy_alignments:
+                from sglang.kernels.ops.memory.small_copy import (
+                    warmup_small_copy_alignments,
+                )
+
+                warmup_small_copy_alignments(gpu_dsts, gpu_srcs)
+                # DSpark draft batches do not carry the multimodal mrope field
+                # present in the capture ForwardBatch. Warm the actual 5-field
+                # runtime schema as well as the 6-field capture schema.
+                for index, name in enumerate(gpu_names):
+                    if name == "mrope_positions":
+                        warmup_small_copy_alignments(
+                            gpu_dsts[:index] + gpu_dsts[index + 1 :],
+                            gpu_srcs[:index] + gpu_srcs[index + 1 :],
+                        )
+                        break
+            small_copy_used = _grouped_foreach_copy_(gpu_dsts, gpu_srcs)
         for dst, src in zip(cpu_dsts, cpu_srcs):
             dst.copy_(src)
 
@@ -523,6 +546,7 @@ class CudaGraphBufferRegistry:
             ):
                 continue
             slot.post_fill(slot.buffer, forward_batch, ctx)
+        return small_copy_used
 
     def copy_slots(self, sources: Dict[str, torch.Tensor]) -> None:
         """``fill_from`` for an unpadded batch, by slot name: no padding reset or hooks,
