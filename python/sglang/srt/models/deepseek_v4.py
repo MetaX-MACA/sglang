@@ -193,6 +193,7 @@ from sglang.srt.models.deepseek_common.online_rotation import (
 )
 from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
+    _is_maca,
     _is_hip,
     _is_npu,
     _is_xpu,
@@ -4862,7 +4863,7 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
 
 def _v41_vision_a2a_supported() -> bool:
     backend = get_moe_a2a_backend()
-    return backend.is_none() or (_is_cuda and backend.is_megamoe())
+    return backend.is_none() or (_is_cuda and backend.is_megamoe()) or (_is_maca and backend.is_deepep())
 
 
 class DeepseekV4ForCausalLM(

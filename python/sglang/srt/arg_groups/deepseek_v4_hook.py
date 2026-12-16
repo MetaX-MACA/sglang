@@ -471,6 +471,10 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                         get_platform().is_cuda
                         and cfg.moe_a2a_backend in ("none", "megamoe")
                     )
+                    or (
+                        get_platform().is_maca
+                        and cfg.moe_a2a_backend in ("none", "deepep")
+                    )
                 )
             ),
         ),
