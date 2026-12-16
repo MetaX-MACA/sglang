@@ -72,6 +72,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import (
+    async_h2d,
     async_h2d_stack,
     is_pin_memory_available,
 )
@@ -1977,7 +1978,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if self.seq_lens.shape[0] == 0:
                     dev = self.seq_lens.device
                     self.extend_num_tokens = num_tokens
-                    self.extend_seq_lens = torch.tensor(
+                    self.extend_seq_lens = async_h2d(
                         [num_tokens], dtype=torch.int32, device=dev
                     )
                     self.extend_prefix_lens = torch.zeros(
@@ -1986,13 +1987,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.extend_start_loc = torch.zeros(
                         1, dtype=torch.int32, device=dev
                     )
-                    self.seq_lens = torch.tensor(
+                    self.seq_lens = async_h2d(
                         [num_tokens], dtype=self.seq_lens.dtype, device=dev
                     )
                     # orig_seq_lens is not padded by _pad_inputs_to_size, so
                     # fabricate it to match the dummy request (the breakable
                     # prefill CUDA graph runner reads it).
-                    self.orig_seq_lens = torch.tensor(
+                    self.orig_seq_lens = async_h2d(
                         [num_tokens], dtype=self.orig_seq_lens.dtype, device=dev
                     )
                     self.seq_lens_sum = int(num_tokens)
@@ -2536,14 +2537,14 @@ def compute_position_torch(
 
 def _hash_rids_to_tensor(*, rids: List[str], device: torch.device) -> torch.Tensor:
     values: List[int] = [_stable_hash_str_to_i64(rid) for rid in rids]
-    return torch.tensor(values, dtype=torch.int64, device=device)
+    return async_h2d(values, dtype=torch.int64, device=device)
 
 
 def _bootstrap_rooms_to_tensor(
     *, bootstrap_rooms: List[Optional[int]], device: torch.device
 ) -> torch.Tensor:
     values: List[int] = [room if room is not None else -1 for room in bootstrap_rooms]
-    return torch.tensor(values, dtype=torch.int64, device=device)
+    return async_h2d(values, dtype=torch.int64, device=device)
 
 
 def _stable_hash_str_to_i64(rid: str) -> int:

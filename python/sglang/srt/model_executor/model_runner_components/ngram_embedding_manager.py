@@ -224,12 +224,12 @@ class NgramEmbeddingManager:
             device = self.table.device
             _update_token_table(
                 ne_token_table=self.table,
-                tokens=torch.tensor(all_tokens, dtype=dtype, device=device),
+                tokens=async_h2d(all_tokens, dtype=dtype, device=device),
                 row_indices=batch.req_pool_indices,
-                column_starts=torch.tensor(
+                column_starts=async_h2d(
                     column_starts, dtype=torch.int32, device=device
                 ),
-                req_lens=torch.tensor(
+                req_lens=async_h2d(
                     request_lengths, dtype=torch.int32, device=device
                 ),
             )
@@ -240,7 +240,7 @@ class NgramEmbeddingManager:
             if chunked_req is not None:
                 skip_token_table_update = [req is chunked_req for req in batch.reqs]
                 batch.ne_skip_token_table_update = (
-                    torch.tensor(
+                    async_h2d(
                         skip_token_table_update, dtype=torch.bool, device=device
                     )
                     if any(skip_token_table_update)

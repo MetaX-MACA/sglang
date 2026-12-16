@@ -435,7 +435,7 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import async_d2h, is_confidential_compute, is_npu
+from sglang.srt.utils.device import async_d2h, async_h2d, is_confidential_compute, is_npu
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import record_weight_version_events
@@ -4288,17 +4288,17 @@ class Scheduler(
         )
 
         req_pool_indices = [r.kv.req_pool_idx for r in reqs]
-        batch.req_pool_indices = torch.tensor(
+        batch.req_pool_indices = async_h2d(
             req_pool_indices, dtype=torch.int64, device=device
         )
         batch.req_pool_indices_cpu = torch.tensor(req_pool_indices, dtype=torch.int64)
         seq_lens = [len(r.origin_input_ids) + len(r.output_ids) - 1 for r in reqs]
-        batch.seq_lens = torch.tensor(seq_lens, dtype=torch.int64, device=device)
+        batch.seq_lens = async_h2d(seq_lens, dtype=torch.int64, device=device)
         batch.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
-        batch.orig_seq_lens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+        batch.orig_seq_lens = async_h2d(seq_lens, dtype=torch.int32, device=device)
         batch.seq_lens_sum = sum(seq_lens)
         # Stash last token into relay; resolve_forward_inputs will gather.
-        last_tokens = torch.tensor(
+        last_tokens = async_h2d(
             [r.output_ids[-1] for r in reqs], dtype=torch.int64, device=device
         )
         self.future_map.stash(
@@ -5014,7 +5014,7 @@ class Scheduler(
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
                     # tails' pending tokens for the mixed input resolve.
-                    last_tokens = torch.tensor(
+                    last_tokens = async_h2d(
                         [r.output_ids[-1] for r in running_batch.reqs],
                         dtype=torch.int64,
                         device=self.device,
@@ -5409,9 +5409,13 @@ class Scheduler(
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # A load-back submitted in this build may still be writing pages that a
             # later request matched as device prefix; don't early-send them (#44070).
+            # Also skip early-send under overlap scheduling to avoid synchronous D2H
+            # colliding with prior step in-flight collectives; regular chunk/final send
+            # covers the full KV.
             load_pending = batch.hicache_consumer_index >= 0
+            allow_send = not load_pending and not self.enable_overlap
             for req in batch.reqs:
-                self.maybe_send_cached_prefix_chunk(req, allow_send=not load_pending)
+                self.maybe_send_cached_prefix_chunk(req, allow_send=allow_send)
 
         # Run forward
         if self.is_generation:
