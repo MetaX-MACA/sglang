@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
 import torch.nn.functional as F
+import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
@@ -180,6 +181,36 @@ def _activation_row_filter(
         num_tokens_post_padded=num_tokens_post_padded,
         num_valid_tokens=topk_ids.numel(),
     )
+
+
+_PENDING_SHARED_ADD = None
+
+
+@triton.jit
+def _moe_sum_reduce_add_k6_kernel(
+    in_ptr,
+    shared_ptr,
+    out_ptr,
+    M,
+    H: tl.constexpr,
+    SCALE,
+    BLOCK_H: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_h = H // BLOCK_H
+    pid_m = pid // num_h
+    pid_h = pid % num_h
+    offs_h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    base = pid_m.to(tl.int64) * (6 * H) + offs_h
+    acc = tl.load(in_ptr + base).to(tl.float32)
+    acc += tl.load(in_ptr + base + H).to(tl.float32)
+    acc += tl.load(in_ptr + base + 2 * H).to(tl.float32)
+    acc += tl.load(in_ptr + base + 3 * H).to(tl.float32)
+    acc += tl.load(in_ptr + base + 4 * H).to(tl.float32)
+    acc += tl.load(in_ptr + base + 5 * H).to(tl.float32)
+    out_off = pid_m.to(tl.int64) * H + offs_h
+    acc = acc * SCALE + tl.load(shared_ptr + out_off).to(tl.float32)
+    tl.store(out_ptr + out_off, acc.to(tl.bfloat16))
 
 
 def _use_moe_sum_reduce_torch_compile(num_tokens: int) -> bool:
@@ -1523,7 +1554,32 @@ def moe_combine_topk(
                 out=out_hidden_states,
             ).squeeze(dim=1)
         else:
-            if _is_maca and envs.MX_ENABLE_DEEP_GEMM_OPS.get():
+            _slot = _PENDING_SHARED_ADD
+            if (
+                _slot is not None
+                and not _slot[1]
+                and topk == 6
+                and num_tokens >= 256
+                and out_hidden_states.dtype == torch.bfloat16
+                and out_hidden_states.shape[-1] == 5120
+                and intermediate_cache3.is_contiguous()
+                and out_hidden_states.is_contiguous()
+                and _slot[0].shape == out_hidden_states.shape
+                and _slot[0].dtype == torch.bfloat16
+                and _slot[0].is_contiguous()
+            ):
+                _moe_sum_reduce_add_k6_kernel[(num_tokens * (5120 // 256),)](
+                    intermediate_cache3,
+                    _slot[0],
+                    out_hidden_states,
+                    num_tokens,
+                    5120,
+                    float(routed_scaling_factor),
+                    BLOCK_H=256,
+                    num_warps=2,
+                )
+                _slot[1] = True
+            elif _is_maca and envs.MX_ENABLE_DEEP_GEMM_OPS.get():
                 moe_sum_reduce(
                     intermediate_cache3.view(*intermediate_cache3.shape),
                     out_hidden_states,
@@ -1558,7 +1614,32 @@ def moe_combine_topk(
                 out_hidden_states,
             )
         else:
-            if _is_maca and envs.MX_ENABLE_DEEP_GEMM_OPS.get():
+            _slot = _PENDING_SHARED_ADD
+            if (
+                _slot is not None
+                and not _slot[1]
+                and topk == 6
+                and num_tokens >= 256
+                and out_hidden_states.dtype == torch.bfloat16
+                and out_hidden_states.shape[-1] == 5120
+                and intermediate_cache3.is_contiguous()
+                and out_hidden_states.is_contiguous()
+                and _slot[0].shape == out_hidden_states.shape
+                and _slot[0].dtype == torch.bfloat16
+                and _slot[0].is_contiguous()
+            ):
+                _moe_sum_reduce_add_k6_kernel[(num_tokens * (5120 // 256),)](
+                    intermediate_cache3,
+                    _slot[0],
+                    out_hidden_states,
+                    num_tokens,
+                    5120,
+                    float(routed_scaling_factor),
+                    BLOCK_H=256,
+                    num_warps=2,
+                )
+                _slot[1] = True
+            elif _is_maca and envs.MX_ENABLE_DEEP_GEMM_OPS.get():
                 moe_sum_reduce(
                     intermediate_cache3.view(*intermediate_cache3.shape),
                     out_hidden_states,

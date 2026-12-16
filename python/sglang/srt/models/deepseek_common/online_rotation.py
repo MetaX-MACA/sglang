@@ -89,6 +89,48 @@ def check_online_rotation_weights(model: nn.Module, loaded_params: set[str]) -> 
         )
 
 
+import math
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kron_hk40_sign_kernel(
+    x_ptr,
+    a_ptr,
+    sign_ptr,
+    out_ptr,
+    M,
+    BLOCK_P: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_p = tl.program_id(1)
+    offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
+    offs_k = tl.arange(0, 64)
+    mask_k = offs_k < 40
+    a = tl.load(
+        a_ptr + offs_k[:, None] * 40 + offs_k[None, :],
+        mask=mask_k[:, None] & mask_k[None, :],
+        other=0.0,
+    )
+    base = pid_m.to(tl.int64) * 5120 + offs_k[:, None] * 128 + offs_p[None, :]
+    x = tl.load(x_ptr + base, mask=mask_k[:, None], other=0.0)
+    y = tl.dot(a, x, out_dtype=tl.float32)
+    s = tl.load(
+        sign_ptr + offs_k[:, None] * 128 + offs_p[None, :],
+        mask=mask_k[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    tl.store(out_ptr + base, (y * s).to(tl.bfloat16), mask=mask_k[:, None])
+
+
+def _make_sylvester_128(device: torch.device) -> torch.Tensor:
+    h = torch.tensor([[1.0]], device=device, dtype=torch.float32)
+    while h.shape[0] < 128:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    return h.to(torch.bfloat16).contiguous()
+
+
 class CompositeHadamardRotation(nn.Module):
     r"""Normalized composite Hadamard rotation with checkpoint ``sign``/``hk``.
 
@@ -144,6 +186,21 @@ class CompositeHadamardRotation(nn.Module):
         self.num_threads = num_threads
         self.mma_rows = mma_rows
 
+    def _ensure_fast_cache(self, device: torch.device):
+        if getattr(self, "_fast_cache_device", None) == device:
+            return
+        scale = 1.0 / math.sqrt(self.hidden_size)
+        self._fast_h128 = _make_sylvester_128(device)
+        self._fast_a40_inv = (
+            (self.hk.to(device=device, dtype=torch.float32) * scale)
+            .to(torch.bfloat16)
+            .contiguous()
+        )
+        self._fast_sign_bf16 = self.sign.to(
+            device=device, dtype=torch.bfloat16
+        ).contiguous()
+        self._fast_cache_device = device
+
     def forward(
         self,
         x: torch.Tensor,
@@ -155,6 +212,32 @@ class CompositeHadamardRotation(nn.Module):
             )
         if inverse is None:
             inverse = self.inverse
+        if (
+            inverse
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and self.hidden_size == 5120
+            and self.k == 40
+            and self.p == 128
+        ):
+            x_2d = x.reshape(-1, 5120)
+            m = x_2d.shape[0]
+            if m >= 64:
+                self._ensure_fast_cache(x.device)
+                if not x_2d.is_contiguous():
+                    x_2d = x_2d.contiguous()
+                t1 = torch.matmul(x_2d.view(-1, 128), self._fast_h128)
+                out = torch.empty_like(x_2d)
+                _kron_hk40_sign_kernel[(m, 2)](
+                    t1,
+                    self._fast_a40_inv,
+                    self._fast_sign_bf16,
+                    out,
+                    m,
+                    BLOCK_P=64,
+                    num_warps=4,
+                )
+                return out.reshape(x.shape)
         sign = self.sign.to(device=x.device)
         hk = self.hk.to(device=x.device, dtype=torch.float32)
         h16 = self.h16.to(device=x.device, dtype=x.dtype)

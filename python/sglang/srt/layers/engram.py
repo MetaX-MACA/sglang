@@ -1523,15 +1523,24 @@ class EngramEmbedding(nn.Module):
             return out
         if cp_all_tokens and self.tp_size > 1:
             # Prefill CP: gather the hash ids over the CP group first so every
-            # TP rank looks up the same indices, then keep this rank's slice.
+            # TP rank looks up the same indices, then reduce_scatter directly
+            # into this rank's slice when tp_size == attn_cp_size.
             parallel = get_parallel()
             local_rows = indices.shape[0]
+            if local_rows == 0:
+                return self.new_rows(indices)
             all_indices = indices.new_empty(
                 (parallel.attn_cp_size * local_rows, *indices.shape[1:])
             )
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
+            values = self._owned_rows(all_indices)
+            if parallel.attn_cp_size == self.tp_size:
+                out = values.new_empty((local_rows, *indices.shape[1:], self.dim))
+                parallel.attn_cp_group.reduce_scatter_tensor(out, values)
+                return out
+            values = self._reduce_owned_rows(values)
             start = parallel.attn_cp_rank * local_rows
-            return self._lookup(all_indices)[start : start + local_rows]
+            return values[start : start + local_rows]
         if self.tp_size > 1 and get_parallel().attn_dp_size > 1:
             return self._dp_sharded_lookup(indices, forward_batch)
         return self._lookup(indices)

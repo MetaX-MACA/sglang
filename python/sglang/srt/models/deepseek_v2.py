@@ -1479,7 +1479,10 @@ class DeepseekV2MoE(nn.Module):
                         hidden_states
                     )
             if (
-                not defer_shared
+                (
+                    not defer_shared
+                    or (pre_quant_input is not None and not self._shared_expert_tp1)
+                )
                 and not self._fuse_shared_experts_inside_sbo
                 and not skip_shared_experts
             ):
@@ -1560,17 +1563,36 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
-        if pre_quant_input is not None:
-            final_hidden_states = self.experts(
-                hidden_states,
-                topk_output,
-                pre_quant_input=pre_quant_input,
+        _fused_shared_slot = None
+        _fm_mod = None
+        if (
+            shared_output is not None
+            and not self._shared_expert_tp1
+            and hidden_states.shape[0] >= 256
+        ):
+            from sglang.srt.layers.moe.moe_runner.triton_utils import (
+                fused_moe as _fm_mod,
             )
-        else:
-            final_hidden_states = self.experts(
-                hidden_states,
-                topk_output,
-            )
+
+            _fused_shared_slot = [shared_output, False]
+            _fm_mod._PENDING_SHARED_ADD = _fused_shared_slot
+        try:
+            if pre_quant_input is not None:
+                final_hidden_states = self.experts(
+                    hidden_states,
+                    topk_output,
+                    pre_quant_input=pre_quant_input,
+                )
+            else:
+                final_hidden_states = self.experts(
+                    hidden_states,
+                    topk_output,
+                )
+        finally:
+            if _fm_mod is not None:
+                _fm_mod._PENDING_SHARED_ADD = None
+        if _fused_shared_slot is not None and _fused_shared_slot[1]:
+            shared_output = None
         if (
             not _is_cuda
             and not _is_musa
@@ -1582,6 +1604,8 @@ class DeepseekV2MoE(nn.Module):
 
         if (
             defer_shared
+            and shared_output is None
+            and (_fused_shared_slot is None or not _fused_shared_slot[1])
             and hidden_states.shape[0] > 0
             and not self._fuse_shared_experts_inside_sbo
             and not skip_shared_experts
