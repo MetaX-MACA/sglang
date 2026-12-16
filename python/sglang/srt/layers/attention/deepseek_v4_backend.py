@@ -1133,11 +1133,26 @@ class DSV4AttnMetadata:
             "trtllm_c4_lens",
             "trtllm_c128_indices",
             "trtllm_c128_lens",
-        ]
-        reference_assign_fields = [
+            # DSV4.1 (c1/c2) sparse selection tables and plans: the captured
+            # kernels read them by address too, so a missed copy pins the graph to
+            # the sparse selection tables of the capture instant.
+            "c1_sparse_page_indices",
+            "c1_sparse_raw_indices",
+            "c2_sparse_page_indices",
+            "c2_sparse_raw_indices",
+            "c1_plan",
+            "c2_plan",
+            # The captured kernels take these three *by address*
+            # (straight into the flash_mla / SWA launch args), so rebinding them on replay
+            # leaves the graph reading the capture-time buffers, whose contents are never
+            # refreshed -> stale KV block mapping / SWA page+topk tables.
+            # Shapes are fixed per captured bucket, so copy in place.
             "page_table",
             "swa_page_indices",
             "swa_topk_lengths",
+        ]
+        reference_assign_fields = [
+            # V4 compress tables are still rebound; the DSV4.1 fix leaves them alone.
             "c128_page_indices",
             "c128_topk_lengths_clamp1",
             "c0_flashmla_metadata",
@@ -1164,12 +1179,25 @@ class DSV4AttnMetadata:
                 continue
             assert dst_val is not None, f"{field_name=} {src_val=} {dst_val=}"
             shape_mismatch = dst_val.shape != src_val.shape
-            assert not shape_mismatch or field_name in self._CP_GLOBAL_FIELDS, (
+            # See _BREAKABLE_PADDED_FIELDS
+            _pad_allowed = (
+                field_name in self._CP_GLOBAL_FIELDS
+                or field_name in self._BREAKABLE_PADDED_FIELDS
+            )
+            assert not shape_mismatch or _pad_allowed, (
                 f"Only CP-global replay metadata may use a shorter live prefix, "
                 f"got {field_name=} {src_val.shape=} {dst_val.shape=}"
             )
+            # Block / slot index tables always pad the column tail with -1
+            _tail = -1 if field_name in (
+                "page_table", "swa_page_indices",
+                "c1_sparse_page_indices", "c2_sparse_page_indices",
+                "c1_sparse_raw_indices", "c2_sparse_raw_indices",
+            ) else 0
             _copy_tensor_allowing_storage_alias(
-                dst_val, src_val, pad_value=0 if shape_mismatch else None
+                dst_val, src_val,
+                pad_value=0 if shape_mismatch else None,
+                tail_value=_tail if shape_mismatch else None,
             )
 
         # Safe to replace: captured kernels read only the per-replay objects, or
@@ -1333,6 +1361,15 @@ class DSV4AttnMetadata:
         "c128_out_loc",
         "c1_out_loc",
         "c2_out_loc",
+    ]
+
+    # These three follow the live token count (shorter than the captured bucket
+    # under chunked prefill), so a copy may be "short src -> long dst + tail fill";
+    # they share _copy_tensor_allowing_storage_alias with _CP_GLOBAL_FIELDS.
+    _BREAKABLE_PADDED_FIELDS = [
+        "page_table",
+        "swa_page_indices",
+        "swa_topk_lengths",
     ]
 
     def apply_cp_reindex(
@@ -1578,7 +1615,11 @@ def _prefill_graph_max_seq_len() -> Optional[int]:
 
 
 def _copy_tensor_allowing_storage_alias(
-    dst: torch.Tensor, src: torch.Tensor, *, pad_value: Optional[int] = None
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    *,
+    pad_value: Optional[int] = None,
+    tail_value: Optional[int] = None,
 ) -> None:
     """Copy replay metadata while preserving capture-stable destination addresses."""
     if dst is src:
@@ -1591,11 +1632,13 @@ def _copy_tensor_allowing_storage_alias(
     assert (
         pad_value is not None
         and dst.ndim == src.ndim
-        and dst.shape[0] >= src.shape[0]
-        and dst.shape[1:] == src.shape[1:]
+        and all(d >= s for d, s in zip(dst.shape, src.shape))
     ), f"Cannot copy replay metadata from {src.shape=} to {dst.shape=}"
     dst.fill_(pad_value)
-    dst[: src.shape[0]].copy_(src)
+    # Sentinel for the column tail: 0 is a valid block id, -1 means "no such block".
+    if tail_value is not None and dst.shape[-1] > src.shape[-1]:
+        dst[..., src.shape[-1]:].fill_(tail_value)
+    dst[tuple(slice(0, s) for s in src.shape)].copy_(src)
 
 
 @dataclass
@@ -2354,6 +2397,17 @@ class DeepseekV4AttnBackend(
             return True
         if max_seq_len is not None and int(seq_lens_cpu.max().item()) > max_seq_len:
             return False
+        # The captured page_table is as wide as the bucket's token count; when the
+        # context (prefix included) is longer than this batch's token count, the
+        # graph's table cannot hold it -> leave this batch to eager.
+        if not self.has_c4 and not self.has_c128:
+            _tokens = (
+                int(forward_batch.positions.shape[0])
+                if forward_batch.positions is not None
+                else None
+            )
+            if _tokens is not None and int(seq_lens_cpu.max().item()) > _tokens:
+                return False
         if self.enable_decoder_swa_bounded_replay:
             extend_lens_cpu = forward_batch.extend_seq_lens_cpu
             if extend_lens_cpu is not None and not self._prefill_graph_fits_late_tail(
