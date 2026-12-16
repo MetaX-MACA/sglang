@@ -73,6 +73,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 from sglang.srt.configs.mamba_utils import BaseLinearStateParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
+
 from sglang.srt.layers.attention.dsa.utils import (
     aiter_can_use_preshuffle_paged_mqa,
     get_nsa_index_cache_dtype,
@@ -5231,9 +5232,22 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes
-            cache_k_nope_fp8, cache_k_rope_fp8 = quantize_k_cache_separate(
-                cache_k_nope, cache_k_rope, scale_ue8m0=self.kv_scale_ue8m0
-            )
+            if (
+                envs.MX_ENABLE_NSA_FP8_KV_OPTIMIZED_QDQ.get()
+                and not self.kv_scale_ue8m0
+                and cache_k_nope.shape[-1] == 512
+                and (cache_k_rope is None or cache_k_rope.shape[-1] in (0, 64))
+            ):
+                from sglang.kernels.ops.attention.dsa.quant_k_cache_optimized import (
+                    quantize_k_cache_separate_optimized,
+                )
+                cache_k_nope_fp8, cache_k_rope_fp8 = quantize_k_cache_separate_optimized(
+                    cache_k_nope, cache_k_rope
+                )
+            else:
+                cache_k_nope_fp8, cache_k_rope_fp8 = quantize_k_cache_separate(
+                    cache_k_nope, cache_k_rope, scale_ue8m0=self.kv_scale_ue8m0
+                )
 
             # Reuse existing two-tensor write kernel (works with FP8 byte layout)
             # NoPE bytes are [FP8 values | one FP32 scale per 128 values].

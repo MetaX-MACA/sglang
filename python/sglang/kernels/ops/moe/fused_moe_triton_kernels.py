@@ -1001,6 +1001,8 @@ def invoke_fused_moe_kernel(
                 assert A_scale.shape == (A.shape[0], 1)
             elif A.dtype == torch.int8:
                 assert A_scale is not None
+                assert A.is_contiguous()
+                assert A_scale.shape == (A.shape[0], 1)
             else:
                 A, A_scale = per_token_quant_int8(A)
         else:

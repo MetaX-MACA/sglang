@@ -3,12 +3,14 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_maca, is_npu, is_xpu
 
 _is_hip = is_hip()
+_mcoplib_update = None
 if _is_hip:
     from sglang.kernels.ops.attention.linear import kda_gfx950_prefill
 
@@ -21,13 +23,13 @@ if not is_cpu():
         fused_recurrent_linear_replayssm_decode,
     )
 
-    if is_maca():
+    from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+        fused_sigmoid_gating_delta_rule_update,
+    )
+
+    if is_maca() and envs.MX_USE_MCOPLIB_KDA.get():
         from mcoplib.triton_fused_sigmoid_gating_delta_rule_update import (
-            fused_sigmoid_gating_delta_rule_update,
-        )
-    else:
-        from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
-            fused_sigmoid_gating_delta_rule_update,
+            fused_sigmoid_gating_delta_rule_update as _mcoplib_update,
         )
 
 
@@ -150,7 +152,8 @@ class TritonKDAKernel(LinearAttnKernelBase):
         lower_bound: Optional[float] = None,
         **kwargs,
     ) -> torch.Tensor:
-        return fused_sigmoid_gating_delta_rule_update(
+        update = _mcoplib_update or fused_sigmoid_gating_delta_rule_update
+        return update(
             A_log=A_log,
             dt_bias=dt_bias,
             q=q,
@@ -204,7 +207,10 @@ class TritonKDAKernel(LinearAttnKernelBase):
         # mcoplib 0.4.16 has no ring_indices keyword. Its default ring mapping is
         # already correct when no separate request-ring indices are supplied.
         ring_kwargs = {} if ring_indices is None else {"ring_indices": ring_indices}
-        return fused_sigmoid_gating_delta_rule_update(
+        update = fused_sigmoid_gating_delta_rule_update
+        if ring_indices is None and _mcoplib_update is not None:
+            update = _mcoplib_update
+        return update(
             A_log=A_log,
             dt_bias=dt_bias,
             q=q,

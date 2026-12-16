@@ -961,6 +961,38 @@ class Envs:
     MX_OPT_MHC_PRE = EnvBool(True)
     MX_OPT_MHC_POST = EnvBool(True)
     MX_ENABLE_FUSE_ACT_FP8_QUANT = EnvBool(False)
+    MX_ENABLE_FUSE_MHC_PRE = EnvBool(False)
+    MX_ENABLE_FUSE_CANDIDATE_BLOCKS = EnvBool(False)
+    MX_FP8_MM_FORCE_DEEPGEMM = EnvBool(False)
+    # Opt-in single-stream gate: disable the DSA indexer's alternate stream.
+    MX_DISABLE_INDEXER_ALT_STREAM = EnvBool(False)
+    # Dedup the query-expanded tilelang decode/verify FP8 KV dequant to
+    # one row per request (target-verify / draft-extend repeat each request's
+    # shared top-k slots once per draft token).
+    MX_ENABLE_NSA_FP8_KV_UNIQUE_SLOTS = EnvBool(False)
+    # Dequantize FP8 KV rows selected by top-k before the TileLang decode/verify
+    # kernel on platforms without a native-FP8 TileLang build (e.g. MACA C550).
+    MX_ENABLE_NSA_FP8_DEQUANT_TILELANG = EnvBool(False)
+    # Use the one-program-per-token optimized FP8 KV quant/dequant Triton
+    # kernels in place of the grid-per-block originals.
+    MX_ENABLE_NSA_FP8_KV_STORE = EnvBool(False)
+    MX_ENABLE_NSA_FP8_KV_OPTIMIZED_QDQ = EnvBool(False)
+    # Use the mcoplib AOT kpool_topk_transform kernel instead of the CUDA-JIT
+    # build. Requires an mcoplib version providing the op.
+    MX_KPOOL_TOPK_TRANSFORM = EnvBool(False)
+    # Before chunking DSA MQA logits, return unused PyTorch allocator blocks to
+    # the driver and re-measure the logits memory budget once.
+    MX_SGLANG_OPT_MQA_CHUNK = EnvBool(False)
+    # GLM5.3FLASH kill-switches for alternate-stream overlap.
+    MX_DISABLE_GLM_5_3_FLASHMULTI_STREAM = EnvBool(False)
+    MX_DISABLE_INDEXER_POLL_ALT_STREAM = EnvBool(False)
+    # Keep the draft CUDA graph on admission of a seedless request by
+    # zero-padding its missing DSA top-k seed rows (verification stays exact).
+    MX_DRAFT_SEED_GRAPH = EnvBool(True)
+    # GLM5.3 prefill MoE: fuse top-k reduction with the shared-expert add.
+    MX_FUSE_MOE_SUM_ADD = EnvBool(False)
+    # GLM5.3 prefill MoE W8A8-Int8: quantize the shared/routed expert input once.
+    MX_ENABLE_MOE_INT8_QUANT_ONCE = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

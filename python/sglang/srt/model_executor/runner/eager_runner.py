@@ -438,6 +438,8 @@ class EagerRunner(BaseRunner):
             input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
             model_kwargs["input_embeds"] = sharded_input_embeds
+            if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
+                model_kwargs.setdefault("pp_proxy_tensors", pp_proxy_tensors)
             body = getattr(model, "model", text_model.model)
             if hasattr(body, "logits_processor"):
                 # A multimodal wrapper exposes its causal LM as `.model`; run

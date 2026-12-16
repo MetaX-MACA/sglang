@@ -875,6 +875,17 @@ def sglang_per_token_group_quant_fp8(
         if x.dim() == 2:
             if _mcoplib_per_token_cast_to_fp8 is not None and x.shape[0] > 0:
                 x_q = torch.empty_like(x, dtype=fp8_dtype)
+                if column_major_scales or envs.MX_TRANS_FP8_SCALE_LAYOUT.get():
+                    # Column-major scale layout (opt-in): allocate the
+                    # transposed scale up front and let the op fill it
+                    # directly, so a later scale.T.contiguous() is a no-op.
+                    x_s = torch.empty(
+                        (x.shape[1] // group_size, x.shape[0]),
+                        device=x.device,
+                        dtype=torch.float32,
+                    ).transpose(-1, -2)
+                    _mcoplib_per_token_cast_to_fp8(x_q, x_s, x, True)
+                    return x_q, x_s
                 x_s = torch.empty(
                     (x.shape[0], x.shape[1] // group_size),
                     device=x.device,
@@ -907,7 +918,10 @@ def sglang_per_token_group_quant_fp8(
     can_use_mcoplib = (
         (
             _mcoplib_per_token_cast_to_fp8 is not None
-            or _mcoplib_per_token_group_quant_fp8 is not None
+            or (
+                _mcoplib_per_token_group_quant_fp8 is not None
+                and not column_major_scales
+            )
         )
         and x.dim() == 2
         and group_size == 128

@@ -543,6 +543,9 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
         )
 
     kv_cache_dtype = view.kv_cache_dtype
+    if envs.MX_ENABLE_NSA_FP8_KV_STORE.get():
+        kv_cache_dtype = "fp8_e4m3"
+        logger.warning("MX_ENABLE_NSA_FP8_KV_STORE forces FP8 KV cache storage.")
     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
     if has_attention_sinks and kv_cache_dtype == "int8" and (
         get_platform().is_maca
@@ -631,6 +634,7 @@ def _check_dsa_backend_constraints(
     hip: bool,
     dcp_size: int = 1,
     allow_tilelang_int8: bool = False,
+    allow_tilelang_fp8: bool = False,
 ) -> None:
     """Validate DSA backend / platform / kv-cache-dtype constraints."""
     chosen = {prefill_backend, decode_backend}
@@ -685,6 +689,9 @@ def _check_dsa_backend_constraints(
         )
     if dcp_size > 1:
         raise ValueError("CUDA TileLang FP8 KV does not support --dcp-size > 1.")
+
+    if allow_tilelang_fp8:
+        return
 
     import torch
 
@@ -939,6 +946,8 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         hip=get_platform().is_hip,
         dcp_size=getattr(view, "dcp_size", 1) or 1,
         allow_tilelang_int8=glm53_flash_int8,
+        # MetaX dequantizes selected FP8 rows before its BF16 TileLang kernel.
+        allow_tilelang_fp8=is_maca() and envs.MX_ENABLE_NSA_FP8_DEQUANT_TILELANG.get(),
     )
     logger.warning(
         f"Set DSA backends for {kv_cache_dtype} KV Cache: "

@@ -729,19 +729,21 @@ class RMSNorm(BaseFusedOp):
             if residual is not None and post_residual_addition is not None:
                 residual = residual + post_residual_addition
             if self.packed_quant:
-                packed_out, residual, out, quant_out, quant_scale = (
+                has_residual = residual is not None
+                kernel_residual = residual if has_residual else torch.zeros_like(x)
+                packed_out, kernel_residual, out, quant_out, quant_scale = (
                     fused_add_rms_norm_dynamic_per_token_quant_padding_output(
                         x,
-                        residual,
+                        kernel_residual,
                         self.weight.data,
                         self.packed_size,
                         self.variance_epsilon,
                     )
                 )
-                if residual is not None:
-                    return (packed_out, out, (quant_out, quant_scale)), residual
-                else:
-                    return (packed_out, out, (quant_out, quant_scale))
+                packed_result = (packed_out, out, (quant_out, quant_scale))
+                if has_residual:
+                    return packed_result, kernel_residual
+                return packed_result
             else:
                 quant_out, out, quant_scale = rms_norm_dynamic_per_token_quant_custom(
                     x.contiguous(),

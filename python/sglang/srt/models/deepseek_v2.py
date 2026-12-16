@@ -129,6 +129,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 )
 from sglang.srt.layers.moe.topk import (
     TopK,
+    TopKOutput,
     TopKOutputFormat,
     fused_shared_expert_weight,
     is_expert_remapping_enabled,
@@ -151,6 +152,7 @@ from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.fp8_utils import (
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale,
+    to_column_major_scale_layout,
     view_aiter_fused_rms_transposed_fp8_scale,
 )
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
@@ -354,6 +356,50 @@ class DeepseekV2MLP(nn.Module):
         self.use_fused_clamp_act_mul = _is_hip
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
+        self._use_mcoplib_silu_fp8 = False
+        if is_maca() and envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get():
+            import mcoplib.sgl_kernel  # noqa: F401: registers torch.ops.sgl_kernel
+
+            self._use_mcoplib_silu_fp8 = True
+
+    def _can_use_mcoplib_silu_fp8(self, gate_up: torch.Tensor) -> bool:
+        if not self._use_mcoplib_silu_fp8 or torch.compiler.is_compiling():
+            return False
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+        from sglang.srt.layers.quantization.fp8_utils import (
+            deepgemm_w8a8_block_fp8_linear_with_fallback,
+        )
+        from sglang.srt.runtime_context import get_lora
+        if is_batch_invariant_mode_enabled():
+            return False
+        qm = self.down_proj.quant_method
+        weight = getattr(self.down_proj, "weight", None)
+        scale = getattr(self.down_proj, "weight_scale_inv", None)
+        return (
+            not (get_lora().enable_lora or get_lora().lora_paths)
+            and gate_up.ndim == 2
+            and gate_up.is_cuda
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.is_contiguous()
+            and gate_up.shape[0] > 0
+            and gate_up.shape[1] % 256 == 0
+            and isinstance(qm, Fp8LinearMethod)
+            and qm.block_quant
+            and not qm.use_mxfp8
+            and not qm.use_marlin
+            and qm.weight_block_size == [128, 128]
+            and qm.w8a8_block_fp8_linear
+            is deepgemm_w8a8_block_fp8_linear_with_fallback
+            and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            and weight is not None
+            and weight.dtype == torch.float8_e4m3fn
+            and weight.ndim == 2
+            and weight.shape[0] % 64 == 0
+            and weight.shape[1] == gate_up.shape[1] // 2
+            and scale is not None
+            and scale.dtype == torch.float32
+        )
 
     def forward(
         self,
@@ -441,6 +487,12 @@ class DeepseekV2MLP(nn.Module):
                 transposed=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                 swiglu_limit=float(self.swiglu_limit),
             )
+            if (
+                envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
+                and down_input_scale.dtype == torch.float32
+            ):
+                # The target JIT writes row-major FP32; its transposed mode is UE8M0-only.
+                down_input_scale = to_column_major_scale_layout(down_input_scale)
             down_output = gate_up.new_empty(
                 (M, self.down_proj.output_size), dtype=torch.bfloat16
             )
@@ -454,7 +506,7 @@ class DeepseekV2MLP(nn.Module):
         if self.use_fused_clamp_act_mul and not self._fused_clamp_fp8_checked:
             _hip_act.resolve_fused_clamp_route(self, gate_up.shape[-1] // 2)
 
-        if _is_maca and envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get():
+        if self._can_use_mcoplib_silu_fp8(gate_up):
             M, N = gate_up.shape
             quant_group_size = 128
             x_quant = torch.empty(
@@ -1072,6 +1124,7 @@ class DeepseekV2MoE(nn.Module):
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
+        self._moe_int8_quant_once: Optional[bool] = None
 
         if get_moe_runner_backend().is_gluon():
             if getattr(config, "model_type", None) != "glm_moe_dsa":
@@ -1563,6 +1616,21 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        fuse_shared_add = (
+            not (return_moe_output or leave_output_sum)
+            and shared_output is not None
+            and self._can_fuse_moe_sum_add(hidden_states, shared_output, defer_shared)
+        )
+        if fuse_shared_add:
+            final_hidden_states = self.experts(
+                hidden_states,
+                topk_output,
+                pre_quant_input=pre_quant_input,
+                shared_output=shared_output,
+            )
+            # The reduction already scaled the routed result and added shared.
+            return self._finalize_normal_output(final_hidden_states, None)
+
         _fused_shared_slot = None
         _fm_mod = None
         if (
@@ -1988,6 +2056,83 @@ class DeepseekV2MoE(nn.Module):
                 )
         return self._moe_quant_once
 
+    def _can_fuse_moe_sum_add(
+        self,
+        hidden_states: torch.Tensor,
+        shared_output: torch.Tensor,
+        defer_shared: bool,
+    ) -> bool:
+        if not _is_maca or not envs.MX_FUSE_MOE_SUM_ADD.get() or defer_shared:
+            return False
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+
+        if not isinstance(self.experts, FusedMoE) or not isinstance(
+            self.experts.dispatcher, StandardDispatcher
+        ):
+            return False
+        if isinstance(self.experts.quant_method, KTEPWrapperMethod):
+            return False
+        if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
+            return False
+        if self.num_fused_shared_experts != 0 or self._shared_expert_tp1:
+            return False
+        runner_config = self.experts.moe_runner_config
+        if (
+            runner_config.no_combine
+            or self.experts.top_k <= 1
+            or runner_config.apply_router_weight_on_input
+        ):
+            return False
+        if self.experts.should_fuse_routed_scaling_factor_in_topk:
+            return False
+        if get_exec().moe.enable_fused_moe_sum_all_reduce:
+            return False
+        if is_in_tc_piecewise_cuda_graph():
+            return False
+        runner = getattr(self.experts, "runner", None)
+        if runner is None or not runner.runner_backend.is_triton():
+            return False
+        return (
+            hidden_states.dtype == torch.bfloat16
+            and shared_output.dtype == torch.bfloat16
+            and hidden_states.shape == shared_output.shape
+            and hidden_states.is_contiguous()
+            and shared_output.is_contiguous()
+        )
+
+    def _moe_int8_quant_once_enabled(self) -> bool:
+        """MX_ENABLE_MOE_INT8_QUANT_ONCE: quantize dynamic W8A8-Int8 input once."""
+        if self._moe_int8_quant_once is None:
+            from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+            from sglang.srt.layers.quantization.w8a8_int8 import (
+                W8A8Int8LinearMethod,
+                W8A8Int8MoEMethod,
+            )
+
+            experts = self.experts
+            runner = getattr(experts, "runner", None)
+            if self.shared_experts is None:
+                self._moe_int8_quant_once = False
+                return False
+            gate_up = self.shared_experts.gate_up_proj
+            self._moe_int8_quant_once = (
+                not self._enable_a2a_moe
+                and not self._fuse_shared_experts_inside_sbo
+                and self.num_fused_shared_experts == 0
+                and self.shared_experts_is_int8
+                and isinstance(gate_up.quant_method, W8A8Int8LinearMethod)
+                and isinstance(experts, FusedMoE)
+                and isinstance(experts.quant_method, W8A8Int8MoEMethod)
+                and runner is not None
+                and runner.runner_backend.is_triton()
+                and runner.fused_func is not None
+                and not runner.lora_enabled
+                and isinstance(experts.dispatcher, StandardDispatcher)
+                and not experts.moe_runner_config.apply_router_weight_on_input
+                and experts.w13_input_scale is None
+            )
+        return self._moe_int8_quant_once
+
     def _compute_moe_quant_once_enabled(self) -> Tuple[bool, str]:
         """Returns (eligible, reason); reason names the first failing check."""
         from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
@@ -2129,6 +2274,15 @@ class DeepseekV2MoE(nn.Module):
         and the routed dispatch, or return None when ineligible."""
         if hidden_states.shape[0] == 0 or hidden_states.dtype != torch.bfloat16:
             return None
+        if envs.MX_ENABLE_MOE_INT8_QUANT_ONCE.get():
+            if self._moe_int8_quant_once_enabled():
+                if is_in_tc_piecewise_cuda_graph():
+                    return None
+                from sglang.kernels.ops.quantization.int8_kernel import (
+                    per_token_quant_int8,
+                )
+
+                return per_token_quant_int8(hidden_states)
         if not self._moe_quant_once_enabled():
             return None
         if is_in_tc_piecewise_cuda_graph():
@@ -2905,6 +3059,8 @@ class DeepseekV2AttentionMLA(
         if self.q_b_proj_qrep is not None:
             q = self.q_b_proj_qrep.quant_method.apply(self.q_b_proj_qrep, x)
         else:
+            if isinstance(x, tuple) and len(x) == 3:
+                x = x[2]
             q = torch.nn.functional.linear(x, self.q_b_proj_qrep_weight)
         return q.view(-1, self.num_local_heads * self.dcp_size, self.qk_head_dim)
 

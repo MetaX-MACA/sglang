@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -20,6 +21,7 @@ class TestFlashMLASparseHeadPadding(CustomTestCase):
         topk=128,
         allow_small_heads=True,
         kv_dtype=torch.bfloat16,
+        maca=False,
     ):
         from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 
@@ -51,22 +53,26 @@ class TestFlashMLASparseHeadPadding(CustomTestCase):
 
         backend = SimpleNamespace(
             device_sm_major=10,
+            dsa_index_kpool=1,
+            dsa_index_topk=topk,
             sparse_prefill_small_heads=enabled,
             _sink_pad_cache={},
             _call_flash_mla_sparse_fwd_small_heads=small,
             _call_flash_mla_sparse_fwd=native,
         )
-        out = DeepseekSparseAttnBackend._forward_flashmla_sparse(
-            backend,
-            q,
-            torch.empty(1, dtype=kv_dtype),
-            512,
-            indices,
-            0.5,
-            lengths,
-            sink,
-            allow_small_heads=allow_small_heads,
-        )
+        # Keep the SM100 dispatch tests independent of the host running CPU CI.
+        with patch("sglang.srt.layers.attention.dsa_backend.is_maca", return_value=maca):
+            out = DeepseekSparseAttnBackend._forward_flashmla_sparse(
+                backend,
+                q,
+                torch.empty(1, dtype=kv_dtype),
+                512,
+                indices,
+                0.5,
+                lengths,
+                sink,
+                allow_small_heads=allow_small_heads,
+            )
         self.assertEqual(out.shape, (3, heads, 512))
         return calls
 
@@ -75,6 +81,9 @@ class TestFlashMLASparseHeadPadding(CustomTestCase):
             for dim in (512, 576):
                 with self.subTest(heads=heads, dim=dim):
                     self.assertEqual(self.run_case(heads, dim), ["small"])
+
+    def test_maca_uses_native_padding_even_when_small_heads_are_enabled(self):
+        self.assertEqual(self.run_case(8, maca=True), ["native"])
 
     def test_native_fallback_preserves_padding(self):
         for heads in (8, 16, 32, 64, 128):

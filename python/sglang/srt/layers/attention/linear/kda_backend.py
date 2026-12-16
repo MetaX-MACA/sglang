@@ -46,6 +46,7 @@ elif is_cpu():
 
 from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import (
@@ -1160,7 +1161,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
         physical_num_tokens = mixed_qkv.shape[0]
         logical_num_tokens = self.forward_metadata.logical_num_tokens
         if logical_num_tokens is None:
-            logical_num_tokens = int(query_start_loc[-1])
+            if (
+                envs.MX_ENABLE_KDA_CPU_TOKENS.get()
+                and not self.is_draft_worker
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and not self.forward_metadata.has_mamba_track_mask
+                and forward_batch.extend_seq_lens_cpu is not None
+            ):
+                logical_num_tokens = sum(forward_batch.extend_seq_lens_cpu)
+            else:
+                logical_num_tokens = int(query_start_loc[-1])
         if logical_num_tokens < physical_num_tokens:
             mixed_qkv = mixed_qkv[:logical_num_tokens]
             a = a[:, :logical_num_tokens]

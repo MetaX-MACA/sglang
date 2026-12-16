@@ -15,6 +15,11 @@ from sglang.srt.utils import (
     is_sm90_supported,
 )
 
+# C500/MetaX-C550 optimized fast path (self-contained; default off).
+from sglang.kernels.ops.attention.fla.kda_opt_config import (
+    _c500_kda_opt_enabled,
+)
+
 _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
 # The narrow-tile PTX add below has no AMDGCN form.
@@ -649,14 +654,33 @@ def fused_sigmoid_gating_delta_rule_update(
             "match_cutedsl_decode is defined for the KDA softplus gate only "
             "(is_kda=True, lower_bound=None)."
         )
+
     if match_cutedsl_decode and _is_hip:
-        # The parity branch emits PTX (ex2/lg2.approx) to reproduce FlashInfer's
-        # CuTe DSL decode kernel. AMDGCN rejects it at compile time but the launch
-        # still runs, so without this check ROCm silently returns wrong values.
         raise NotImplementedError(
             "match_cutedsl_decode reproduces an NVIDIA-only kernel and is not "
             "available on ROCm."
         )
+
+    if (
+        _c500_kda_opt_enabled()
+        and not match_cutedsl_decode
+        and ring_indices is None
+        and (cu_seqlens is not None or k.shape[0] == 1)
+    ):
+        from sglang.kernels.ops.attention.fla.kda_opt_c500 import (
+            fused_sigmoid_gating_delta_rule_update as _c500_impl,
+        )
+
+        return _c500_impl(
+            A_log, a, dt_bias, softplus_beta, softplus_threshold, q, k, v, b,
+            initial_state_source, initial_state_indices, scale,
+            use_qk_l2norm_in_kernel, cu_seqlens, is_kda, lower_bound,
+            disable_state_update, intermediate_states_buffer,
+            intermediate_state_indices, cache_steps, retrieve_parent_token,
+            cache_ring, replayssm_rawv, replayssm_rawk, replayssm_g,
+            replayssm_beta,
+        )
+
     B, T, H, K, V = *k.shape, v.shape[-1]
     stride_q = q.stride()[1]
     stride_k = k.stride()[1]

@@ -12,6 +12,7 @@ from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     _apply_q_row_plan,
     _plan_live_rows,
+    _queries_per_request,
     _restore_live_rows,
     _RowPlan,
 )
@@ -34,6 +35,10 @@ def _routed(pool):
 
 
 class TestDSABackendDPPadding(CustomTestCase):
+    def test_query_groups_with_idle_and_padded_dp_ranks(self):
+        for rows, requests, expected in ((0, 0, 1), (4, 0, 1), (5, 2, 1), (8, 2, 4)):
+            self.assertEqual(_queries_per_request(rows, requests), expected)
+
     def test_occupied_uneven_decode_with_idle_rank_selects_max_len(self):
         with (
             patch(
@@ -164,7 +169,11 @@ class TestDSABackendDPPadding(CustomTestCase):
             use_fused_topk=True,
             hisparse_coordinator=None,
             dsa_index_kpool=1,
-            forward_metadata=SimpleNamespace(max_seq_len_k=64),
+            glm53_flash_int8=False,
+            dsa_kv_cache_store_fp8=False,
+            forward_metadata=SimpleNamespace(
+                max_seq_len_k=64, page_table_1_flattened=None
+            ),
             token_to_kv_pool=_routed(
                 SimpleNamespace(
                     get_key_buffer=lambda _: torch.zeros(64, 1, 3),
@@ -423,6 +432,8 @@ class TestMACAFlashMLACacheLayout(CustomTestCase):
             kv_cache_dim=3,
             kv_lora_rank=2,
             dsa_kv_cache_is_quantized=False,
+            dsa_kv_cache_store_fp8=False,
+            dsa_kv_cache_store_int8=False,
             flashmla_kv_num_q_heads=4,
             dsa_index_topk=4,
         )
@@ -431,12 +442,22 @@ class TestMACAFlashMLACacheLayout(CustomTestCase):
         cache = torch.arange(128 * 3, dtype=torch.float32).view(128, 3) / 100
         indices = torch.tensor([[0, 64, -1, -1], [1, 65, 66, -1]], dtype=torch.int32)
         metadata = SimpleNamespace(
-            dsa_cache_seqlens_int32=torch.tensor([2, 3], dtype=torch.int32)
+            flashmla_sched_metadata=SimpleNamespace(tile_scheduler_metadata=None),
+            dsa_cache_seqlens_int32=torch.tensor([2, 3], dtype=torch.int32),
         )
         vendor = ModuleType("flash_mla")
-        vendor.get_mla_metadata = lambda: (None, None)
+        vendor.get_mla_metadata = lambda: (
+            SimpleNamespace(
+                tile_scheduler_metadata=None,
+                num_splits=None,
+                config=None,
+                have_initialized=False,
+            ),
+            None,
+        )
 
         def sparse_attention(*, q, k_cache, indices, **kwargs):
+            self.assertFalse(kwargs["is_fp8_kvcache"])
             # Emulate only the external FlashMLA boundary on CPU.
             keys = k_cache[indices.clamp_min(0) // 64, indices.clamp_min(0) % 64, 0]
             scores = torch.einsum("bshd,bskd->bshk", q, keys) * kwargs["softmax_scale"]

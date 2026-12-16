@@ -81,6 +81,24 @@ class TestTritonKDAVerifyCompatibility(CustomTestCase):
                     )
                     self.assertIs(out, inputs["v"])
 
+    def test_mcoplib_does_not_consume_explicit_ring_indices(self):
+        inputs = self._inputs()
+        ring = torch.tensor([1, 0])
+        with (
+            patch.object(kda_triton, "_mcoplib_update", wraps=_legacy_verify) as vendor,
+            patch.object(
+                kda_triton, "fused_sigmoid_gating_delta_rule_update", create=True
+            ) as native,
+        ):
+            kernel = kda_triton.TritonKDAKernel()
+            kernel.target_verify(**inputs)
+            vendor.assert_called_once()
+            native.assert_not_called()
+            kernel.target_verify(**inputs, cache_ring=True, ring_indices=ring)
+            vendor.assert_called_once()
+            native.assert_called_once()
+            self.assertIs(native.call_args.kwargs["ring_indices"], ring)
+
     def test_verify_preserves_request_ring_mapping(self):
         def ring_verify(*, ring_indices, initial_state_source, **kwargs):
             return initial_state_source.index_select(0, ring_indices.long())
