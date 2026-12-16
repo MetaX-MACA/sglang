@@ -591,6 +591,7 @@ class MoeTransport(MoeRowTransport):
         self.input = None
         self.pre_quant_input = None
         self.precomputed_router_logits = None
+        self.pre_topk_output = None
         if isinstance(hidden_states, MoEOutput):
             completion = MoeFinalize(hidden_states)
             # Without a declared group, only an a2a combine that already summed

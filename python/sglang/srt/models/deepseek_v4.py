@@ -3931,6 +3931,7 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 leave_output_sum=True,
                 pre_quant_input=transport.pre_quant_input,
                 precomputed_router_logits=transport.precomputed_router_logits,
+                pre_topk_output=transport.pre_topk_output,
             )
             return output.finish(hidden_states)
 

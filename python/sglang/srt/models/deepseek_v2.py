@@ -1143,6 +1143,7 @@ class DeepseekV2MoE(nn.Module):
         leave_output_sum: bool = False,
         pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         precomputed_router_logits: Optional[torch.Tensor] = None,
+        pre_topk_output: Optional[TopKOutput] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         """``return_moe_output`` asks for the pieces unmerged, as `MoEOutput`; only
         the TP paths honor it. Distinct from `get_forward().defer_moe_finalize`,
@@ -1240,6 +1241,7 @@ class DeepseekV2MoE(nn.Module):
                     leave_output_sum=leave_output_sum,
                     pre_quant_input=pre_quant_input,
                     precomputed_router_logits=precomputed_router_logits,
+                    pre_topk_output=pre_topk_output,
                 )
         else:
             return self.forward_deepep(
@@ -1456,6 +1458,7 @@ class DeepseekV2MoE(nn.Module):
         leave_output_sum: bool = False,
         pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         precomputed_router_logits: Optional[torch.Tensor] = None,
+        pre_topk_output: Optional[TopKOutput] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         if self.shared_experts is not None and use_intel_amx_backend(
             self.shared_experts.gate_up_proj
@@ -1469,12 +1472,12 @@ class DeepseekV2MoE(nn.Module):
         if hidden_states.shape[0] > 0:
             # Quantize-once (SGLANG_OPT_MOE_QUANT_ONCE): only worthwhile when
             # the shared expert also runs here on the same tensor.
-            if pre_quant_input is None:
-                pre_quant_input = (
-                    None
-                    if skip_shared_experts
-                    else self._maybe_quant_moe_input_once(hidden_states)
-                )
+            if pre_quant_input is None and not skip_shared_experts:
+                pre_quant_input = self._maybe_quant_moe_input_once(hidden_states)
+                if pre_quant_input is None:
+                    pre_quant_input = self._maybe_quant_moe_input_once_int8(
+                        hidden_states
+                    )
             if (
                 not defer_shared
                 and not self._fuse_shared_experts_inside_sbo
@@ -1485,39 +1488,42 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     pre_quant_input=pre_quant_input,
                 )
-            # router_logits: (num_tokens, n_experts)
-            if precomputed_router_logits is not None:
-                router_logits = precomputed_router_logits
-                router_logits_partials = None
-            elif _is_hip:
-                router_logits, router_logits_partials = _hip_moe.forward_gate(
-                    self,
-                    hidden_states,
-                    gemm_output_zero_allocator,
-                    fused_gate=not use_vision_topk,
-                )
+            if pre_topk_output is not None:
+                topk_output = pre_topk_output
             else:
-                router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-                router_logits_partials = None
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            if router_logits_partials is not None:
-                topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
-                topk_output = vision_topk(
-                    self,
-                    router_logits,
-                    input_ids_global,
+                # router_logits: (num_tokens, n_experts)
+                if precomputed_router_logits is not None:
+                    router_logits = precomputed_router_logits
+                    router_logits_partials = None
+                elif _is_hip:
+                    router_logits, router_logits_partials = _hip_moe.forward_gate(
+                        self,
+                        hidden_states,
+                        gemm_output_zero_allocator,
+                        fused_gate=not use_vision_topk,
+                    )
+                else:
+                    router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+                    router_logits_partials = None
+                topk_kwargs = (
+                    {"input_ids": input_ids_global}
+                    if getattr(self, "is_hash", False)
+                    else {}
                 )
-            else:
-                topk_output = self.topk(
-                    hidden_states,
-                    router_logits,
-                    **topk_kwargs,
-                )
+                if router_logits_partials is not None:
+                    topk_kwargs["router_logits_partials"] = router_logits_partials
+                if use_vision_topk:
+                    topk_output = vision_topk(
+                        self,
+                        router_logits,
+                        input_ids_global,
+                    )
+                else:
+                    topk_output = self.topk(
+                        hidden_states,
+                        router_logits,
+                        **topk_kwargs,
+                    )
         else:
             pre_quant_input = None
             shared_output = None
@@ -2024,6 +2030,72 @@ class DeepseekV2MoE(nn.Module):
         if experts.w13_input_scale is not None:
             return False, "static w13 input scale"
         return True, "ok"
+
+    def _can_int8_pre_quant_once(self) -> bool:
+        cached = getattr(self, "_int8_pre_quant_eligible", None)
+        if cached is not None:
+            return cached
+        eligible, _ = self._compute_int8_pre_quant_eligible()
+        self._int8_pre_quant_eligible = eligible
+        return eligible
+
+    def _compute_int8_pre_quant_eligible(self) -> Tuple[bool, str]:
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a8_int8_moe import (
+            CompressedTensorsW4A8Int8MoEMethod,
+        )
+        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+            CompressedTensorsW8A8Int8,
+        )
+
+        if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
+            return False, "a2a_or_sbo"
+        if self.num_fused_shared_experts != 0 or self.shared_experts is None:
+            return False, "no_separate_shared"
+        gate_up = self.shared_experts.gate_up_proj
+        gate_scheme = getattr(gate_up, "scheme", None)
+        if not isinstance(gate_scheme, CompressedTensorsW8A8Int8):
+            return False, f"shared_scheme={type(gate_scheme).__name__}"
+        experts = self.experts
+        if not isinstance(experts, FusedMoE):
+            return False, f"experts_type={type(experts).__name__}"
+        qm = getattr(
+            experts,
+            "scheme",
+            getattr(experts.quant_method, "moe_scheme", experts.quant_method),
+        )
+        if not isinstance(qm, CompressedTensorsW4A8Int8MoEMethod):
+            return False, f"experts_qm={type(qm).__name__}"
+        runner = getattr(qm, "runner", None)
+        if runner is None or not runner.runner_backend.is_triton():
+            return False, "runner_not_triton"
+        if not isinstance(experts.dispatcher, StandardDispatcher):
+            return False, f"dispatcher={type(experts.dispatcher).__name__}"
+        if experts.moe_runner_config.apply_router_weight_on_input:
+            return False, "apply_router_weight_on_input"
+        if getattr(experts, "w13_input_scale", None) is not None:
+            return False, "static_w13_input_scale"
+        return True, "ok"
+
+    def _can_cp_pre_quant_and_route(self) -> bool:
+        return (
+            self._can_int8_pre_quant_once()
+            and not getattr(self, "is_hash", False)
+            and not get_exec().moe.enable_eplb
+        )
+
+    def _maybe_quant_moe_input_once_int8(
+        self, hidden_states: torch.Tensor
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        if hidden_states.shape[0] == 0 or hidden_states.dtype != torch.bfloat16:
+            return None
+        if not self._can_int8_pre_quant_once():
+            return None
+        if is_in_tc_piecewise_cuda_graph():
+            return None
+        from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+
+        return per_token_quant_int8(hidden_states)
 
     def _maybe_quant_moe_input_once(
         self, hidden_states: torch.Tensor

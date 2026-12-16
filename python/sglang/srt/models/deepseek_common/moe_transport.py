@@ -10,6 +10,7 @@ from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
     _tbo_event,
+    attn_cp_all_gather_into_tensor,
     attn_tp_all_gather,
     attn_tp_all_gather_into_tensor,
     dp_gather_replicate,
@@ -107,9 +108,13 @@ def _attn_tp_all_gather_chunks(
     )
 
 
+_CP_PRE_QUANT_BUF_CACHE: dict = {}
+
+
 class MoeRowTransport(ComputeTransport):
     pre_quant_input = None
     precomputed_router_logits = None
+    pre_topk_output = None
 
     def __init__(
         self,
@@ -182,10 +187,147 @@ class MoeRowTransport(ComputeTransport):
             hidden_states = hidden_states[1]
         _pre_quant_out = None
         _precomputed_router_logits = None
+        _pre_topk_output = None
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
             if moe_a2a_backend.is_none():
-                if (
+                _can_cp_pre_route = (
+                    not isinstance(hidden_states, tuple)
+                    and hidden_states.shape[0] > 0
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.is_contiguous()
+                    and not do_shared_local
+                    and getattr(
+                        moe, "_can_cp_pre_quant_and_route", lambda: False
+                    )()
+                )
+                if _can_cp_pre_route:
+                    from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+                    parallel = get_parallel()
+                    cp_size = parallel.attn_cp_size
+                    cp_rank = parallel.attn_cp_rank
+                    local_m, hidden_dim = hidden_states.shape
+                    global_m = local_m * cp_size
+
+                    if pre_quant_input is not None:
+                        x_q_local, x_scale_local = pre_quant_input
+                        if x_scale_local.ndim == 1:
+                            x_scale_local = x_scale_local.unsqueeze(-1)
+                    else:
+                        from sglang.kernels.ops.quantization.int8_kernel import (
+                            per_token_quant_int8,
+                        )
+
+                        x_q_local, x_scale_local = per_token_quant_int8(hidden_states)
+
+                    router_logits_local = moe.gate(hidden_states)
+                    if moe.gate.e_score_correction_bias_vl is not None:
+                        from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
+
+                        _local_ids = input_ids
+                        if (
+                            _local_ids is not None
+                            and _local_ids.shape[0] != local_m
+                            and input_ids_global is not None
+                            and input_ids_global.shape[0] == global_m
+                        ):
+                            _local_ids = input_ids_global[
+                                cp_rank * local_m : (cp_rank + 1) * local_m
+                            ]
+                        elif (
+                            _local_ids is None
+                            and input_ids_global is not None
+                            and input_ids_global.shape[0] == global_m
+                        ):
+                            _local_ids = input_ids_global[
+                                cp_rank * local_m : (cp_rank + 1) * local_m
+                            ]
+                        topk_local = vision_topk(
+                            moe,
+                            router_logits_local,
+                            _local_ids,
+                        )
+                    else:
+                        topk_local = moe.topk(
+                            hidden_states,
+                            router_logits_local,
+                        )
+                    if (
+                        isinstance(topk_local, StandardTopKOutput)
+                        and topk_local.topk_weights.dtype == torch.float32
+                        and topk_local.topk_ids.dtype.itemsize == 4
+                    ):
+                        topk_k = topk_local.topk_weights.shape[1]
+                        ids_dtype = topk_local.topk_ids.dtype
+                        meta_local = torch.cat(
+                            (
+                                x_scale_local,
+                                topk_local.topk_weights,
+                                topk_local.topk_ids.view(torch.float32),
+                            ),
+                            dim=-1,
+                        ).contiguous()
+                        _meta_cols = 1 + 2 * topk_k
+                        _buf_key = (
+                            hidden_states.device,
+                            hidden_dim,
+                            _meta_cols,
+                            hidden_states.dtype,
+                        )
+                        _cached = _CP_PRE_QUANT_BUF_CACHE.get(_buf_key)
+                        if _cached is None or _cached[0].shape[0] < global_m:
+                            _cached = (
+                                torch.empty(
+                                    (global_m, hidden_dim),
+                                    dtype=torch.int8,
+                                    device=hidden_states.device,
+                                ),
+                                torch.zeros(
+                                    (global_m, _meta_cols),
+                                    dtype=torch.float32,
+                                    device=hidden_states.device,
+                                ),
+                                torch.empty(
+                                    (global_m, hidden_dim),
+                                    dtype=hidden_states.dtype,
+                                    device=hidden_states.device,
+                                ),
+                            )
+                            _CP_PRE_QUANT_BUF_CACHE[_buf_key] = _cached
+                        x_q_global = _cached[0][:global_m]
+                        meta_global = _cached[1][:global_m]
+                        out_bf16_global = _cached[2][:global_m]
+                        attn_cp_all_gather_into_tensor(
+                            x_q_global, x_q_local.contiguous()
+                        )
+                        attn_cp_all_gather_into_tensor(meta_global, meta_local)
+                        x_scale_global = meta_global[:, :1].contiguous()
+                        topk_weights_global = meta_global[
+                            :, 1 : 1 + topk_k
+                        ].contiguous()
+                        topk_ids_global = (
+                            meta_global[:, 1 + topk_k :].contiguous().view(ids_dtype)
+                        )
+                        _pre_quant_out = (x_q_global, x_scale_global)
+                        _pre_topk_output = StandardTopKOutput(
+                            topk_weights=topk_weights_global,
+                            topk_ids=topk_ids_global,
+                            router_logits=None,
+                        )
+                        hidden_states = out_bf16_global
+                    else:
+                        x_int8_g = attn_cp_interleave_gather(x_q_local)
+                        x_scale_g = attn_cp_interleave_gather(x_scale_local)
+                        router_logits_g = attn_cp_interleave_gather(router_logits_local)
+                        hidden_states = torch.empty(
+                            x_int8_g.shape,
+                            dtype=hidden_states.dtype,
+                            device=x_int8_g.device,
+                        )
+                        _pre_quant_out = (x_int8_g, x_scale_g)
+                        _precomputed_router_logits = router_logits_g
+                elif (
                     pre_quant_input is not None
                     and not isinstance(hidden_states, tuple)
                     and hidden_states.shape[0] > 0
@@ -283,6 +425,7 @@ class MoeRowTransport(ComputeTransport):
         self.input = hidden_states
         self.pre_quant_input = _pre_quant_out
         self.precomputed_router_logits = _precomputed_router_logits
+        self.pre_topk_output = _pre_topk_output
         self.input_ids, self.input_ids_global = input_ids, input_ids_global
         self.batch = forward_batch
         self.cp_return_contiguous = cp_return_contiguous
@@ -507,6 +650,9 @@ class OverlappedMoeTransport(ComputeTransport):
     """
 
     is_overlapped = True
+    pre_quant_input = None
+    precomputed_router_logits = None
+    pre_topk_output = None
 
     def __init__(self, moe, hidden_states, batch, subbatch_index, rows):
         self.rows = rows
