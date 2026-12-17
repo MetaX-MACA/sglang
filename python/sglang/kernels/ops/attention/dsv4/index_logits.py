@@ -239,7 +239,8 @@ def deep_gemm_fp4_paged_mqa_logits(
     backend = maca_fp4_mqa_backend() if maca else None
     if next_n is None:
         next_n = q[0].shape[1] if kind.is_fp4 else 1
-    if maca and indices is None and next_n > 2:
+    flatten_verify_group = maca and indices is None and next_n > 2
+    if flatten_verify_group:
         # MACA DeepGEMM supports next_n <= 2. Flatten long DSPARK verify groups
         # into independent queries, retaining request-major order and each
         # token's own causal length.
@@ -252,18 +253,21 @@ def deep_gemm_fp4_paged_mqa_logits(
             q = q.flatten(0, 1).unsqueeze(1)
         sl = sl.reshape(-1, 1).contiguous()
         page_table = page_table.repeat_interleave(next_n, dim=0)
-        if backend == "triton":
-            # Unlike maca_c, Triton consumes the schedule. Its query cursors
-            # must refer to the flattened rows, including during graph replay.
-            from deep_gemm import get_num_sms, get_paged_mqa_logits_metadata
-
-            deep_gemm_metadata = get_paged_mqa_logits_metadata(
-                sl, k_cache.shape[1], get_num_sms()
-            )
     if kind.is_int8 and q.dim() == 3:
         q = q.unsqueeze(1)
         if sl.dim() == 1:
             sl = sl.unsqueeze(-1)
+    rebuild_int8_schedule = (
+        maca and kind.is_int8 and q.ndim == 4 and q.shape[1] == 1 and q.shape[0] > 1
+    )
+    if rebuild_int8_schedule or (flatten_verify_group and backend == "triton"):
+        # The worker cursors must cover the actual query rows. A request-level
+        # schedule can leave rows of an expanded DSPARK verify group unscored.
+        from deep_gemm import get_num_sms, get_paged_mqa_logits_metadata
+
+        deep_gemm_metadata = get_paged_mqa_logits_metadata(
+            sl, k_cache.shape[1], get_num_sms()
+        )
     # deep_gemm FP4 paged MQA requires contiguous block_table; DSPARK verify
     # and some slicing paths hand us non-contiguous views.  (eager path: safe copy)
     page_table = page_table.contiguous()
