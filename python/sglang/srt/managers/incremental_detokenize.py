@@ -15,6 +15,7 @@ from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.utils.byte_level import ByteLevelRecovery
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +212,7 @@ class DetokenizeState(msgspec.Struct):
         surr_text: str,
         finished_reason: Optional[Dict],
         trim_matched_stop: Callable,
+        byte_recovery: ByteLevelRecovery | None = None,
     ) -> str:
         """Advance by one row's decoded texts; return the text to send."""
         new_text = read_text[len(surr_text) :]
@@ -227,6 +229,19 @@ class DetokenizeState(msgspec.Struct):
                 self.read_offset = len(self.decode_ids)
                 self.sent_offset = self.decoded_text_len
                 return new_text[pending:] if pending else new_text
+            elif byte_recovery is not None:
+                # Only a truncated suffix can change on the next row. Keep its
+                # equivalent byte IDs private to decoding, leaving the received
+                # token count intact for continuity checks.
+                carry = byte_recovery.tail_ids(
+                    self.decode_ids, self.read_offset, self.header.skip_special_tokens
+                )
+                stable = new_text[:-1] if carry else new_text
+                self.append_decoded_text(stable)
+                self.sent_offset = self.decoded_text_len
+                self.decode_ids = carry
+                self.surr_offset = self.read_offset = 0
+                return stable[pending:] if pending else stable
             else:
                 # Incomplete UTF-8: emit the printable prefix only; do not
                 # commit (token offsets stay so the next iteration retries
