@@ -58,11 +58,29 @@ def get_online_rotation_module_config(
         raise ValueError("online_rotation.modules is required")
     if not isinstance(modules, Mapping):
         raise TypeError("online_rotation.modules must be a mapping")
-    module_config = modules.get(module_name)
+    # Checkpoints differ in whether the module path carries the ``model.``
+    # prefix: the 1214 W4A8 export keys ``online_rotation.modules`` as
+    # ``layers.1.engram.global_rotation`` while older configs use
+    # ``model.layers.1.engram.global_rotation``.  Accept either spelling;
+    # an exact match still wins when both are present.
+    module_config = None
+    matched_name = module_name
+    aliases = (
+        (module_name, module_name.removeprefix("model."))
+        if module_name.startswith("model.")
+        else (module_name, f"model.{module_name}")
+    )
+    for candidate in aliases:
+        if candidate in modules:
+            matched_name = candidate
+            module_config = modules[candidate]
+            break
     if module_config is None:
         return None
     if not isinstance(module_config, Mapping):
-        raise TypeError(f"online_rotation.modules[{module_name!r}] must be a mapping")
+        raise TypeError(
+            f"online_rotation.modules[{matched_name!r}] must be a mapping"
+        )
     return module_config
 
 
