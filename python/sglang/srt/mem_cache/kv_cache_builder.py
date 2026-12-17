@@ -43,6 +43,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
+from sglang.srt.mem_cache.pd_decode_radix import validate_dsv41_decode_radix
 from sglang.srt.mem_cache.pool_host.base import _WRITE_BACK_STAGING_PAGE_CHUNK
 from sglang.srt.mem_cache.pool_host.mha import prepare_mha_write_back_staging
 from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
@@ -329,6 +330,10 @@ def build_kv_cache(
         get_disagg().disaggregation_decode_enable_radix_cache
         and get_disagg().disaggregation_mode == "decode"
     ):
+        if getattr(model_config, "is_deepseek_v4_arch", False):
+            validate_dsv41_decode_radix(
+                model_config, token_to_kv_pool, token_to_kv_pool_allocator
+            )
         if mamba_state_from_prefill:
             memory = get_memory()
             if (
@@ -355,11 +360,6 @@ def build_kv_cache(
                     "window attention (SWA) models currently supports only "
                     "device-resident cache and is incompatible with "
                     "--enable-hierarchical-cache."
-                )
-            if getattr(model_config, "is_deepseek_v4_arch", False):
-                raise ValueError(
-                    "--disaggregation-decode-enable-radix-cache does not support "
-                    "DeepSeek-V4 (DSA) compressed KV (c4/c128/indexer) yet."
                 )
             if getattr(model_config, "is_hybrid_swa_compress", False):
                 raise ValueError(
@@ -404,6 +404,18 @@ def build_kv_cache(
         chunked_prefill_size=effective_chunked_prefill_size,
         sliding_window_size=sliding_window_size,
         mtp_draft_device_pools=mtp_draft_device_pools,
+        # This port changes the Python SWA match validator. Keep native Rust
+        # matching out of this profile until it implements the same ownership.
+        tree_core_backend=(
+            "python"
+            if (
+                get_disagg().disaggregation_mode == "decode"
+                and get_disagg().disaggregation_decode_enable_radix_cache
+                and getattr(model_config.hf_config, "model_type", None)
+                == "deepseek_v41"
+            )
+            else None
+        ),
     )
 
     tree_context = TreeCacheBuildContext(
