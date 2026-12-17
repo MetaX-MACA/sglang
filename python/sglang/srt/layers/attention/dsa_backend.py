@@ -4306,11 +4306,14 @@ class DeepseekSparseAttnBackend(
         else:
             sched_meta = metadata.flashmla_sched_metadata
 
-        # FP8 KV store on a device without FP8-MMA support (MACA C500/C600):
-        # dequantize the selected KV rows to bf16, mirroring the
-        # flashmla_sparse decode branch.
+        # The MACA packed-cache flag covers both FP8 and native INT8.
         kv_cache_is_fp8 = self.dsa_kv_cache_store_fp8
-        if kv_cache_is_fp8 and not _support_fp8_mma(torch.cuda.current_device()):
+        # Native packed INT8 FlashMLA expects a 64-element BF16 RoPE tail
+        # (656 bytes per row). No-RoPE INT8 rows occupy only 528 bytes.
+        native_int8 = self.dsa_kv_cache_store_int8 and self.qk_rope_head_dim == 64
+        if (self.dsa_kv_cache_store_int8 and not native_int8) or (
+            kv_cache_is_fp8 and not _support_fp8_mma(torch.cuda.current_device())
+        ):
             kv_cache, page_table_1 = _dequantize_selected_kv_cache_for_flashmla_kv(
                 kv_cache, page_table_1, self.physical_page_size
             )
@@ -4363,7 +4366,7 @@ class DeepseekSparseAttnBackend(
             block_table=torch.empty(
                 (q_all.shape[0], 0), dtype=torch.int32, device=q_all.device
             ),
-            is_fp8_kvcache=(kv_cache_is_fp8 or self.dsa_kv_cache_store_int8),
+            is_fp8_kvcache=kv_cache_is_fp8 or native_int8,
             **kwargs,
         )
         if metadata.flashmla_sched_metadata.tile_scheduler_metadata is None:
