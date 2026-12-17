@@ -1832,6 +1832,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 meta.kv_len_combined_tensor,
                 layer.scaling,
                 max_q=meta.max_seqlen_q_combined,
+                is_prefill_cp=True,
             )
             if pending is not None:
                 # Keep the prefetched K/V alive through the cache write above.
@@ -1882,6 +1883,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             meta.kv_len_combined_tensor,
             layer.scaling,
             max_q=meta.max_seqlen_q_combined,
+            is_prefill_cp=True,
         )
         if pending is not None:
             # The gathered K/V live in the side stream's pool; order their

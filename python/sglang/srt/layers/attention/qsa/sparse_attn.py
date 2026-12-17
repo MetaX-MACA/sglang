@@ -25,6 +25,24 @@ _L20_CONFIGS = [
 ]
 
 
+def _use_pcp_layout(q, k, v):
+    return (
+        is_maca()
+        and q.dtype == torch.bfloat16
+        and k.dtype == v.dtype == torch.bfloat16
+        and not is_batch_invariant_mode_enabled()
+        and q.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+        and all(
+            x.ndim == 3
+            and x.shape[1] > 0
+            and x.shape[-1] == q.shape[-1]
+            and x.stride()[-2:] == (q.shape[-1], 1)
+            for x in (q, k, v)
+        )
+    )
+
+
 def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
@@ -209,6 +227,7 @@ def _sparse_gqa_chunk_prefill(
     HEAD_DIM: tl.constexpr,
     SLOT_INDICES: tl.constexpr,
     SPLIT_FP8: tl.constexpr = False,
+    TRANSPOSE_PV: tl.constexpr = False,
 ):
     """One query row x one KV head group over its ``topk`` selected tokens.
 
@@ -250,7 +269,10 @@ def _sparse_gqa_chunk_prefill(
         )
         q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
         qs += (q_values,)
-        accumulators += (tl.zeros([BLOCK_M, TILE_D], tl.float32),)
+        if TRANSPOSE_PV:
+            accumulators += (tl.zeros([TILE_D, BLOCK_M], tl.float32),)
+        else:
+            accumulators += (tl.zeros([BLOCK_M, TILE_D], tl.float32),)
     k_base = k + k_start * sk_n + group * sk_h
     v_base = v + k_start * sv_n + group * sv_h
     idx_row = indices + query * si_m + group * si_g
@@ -300,19 +322,24 @@ def _sparse_gqa_chunk_prefill(
                 values = values.to(tl.float16).to(qs[i].dtype)
             else:
                 values = prefetched_v
-            updated += (
-                tl.dot(
-                    probabilities.to(values.dtype),
-                    values,
-                    accumulators[i] * alpha[:, None],
-                ),
-            )
+            probs = probabilities.to(values.dtype)
+            if TRANSPOSE_PV:
+                # Distribute the long head dimension across threads on MACA.
+                acc = tl.dot(
+                    tl.trans(values), tl.trans(probs), accumulators[i] * alpha[None, :]
+                )
+            else:
+                acc = tl.dot(probs, values, accumulators[i] * alpha[:, None])
+            updated += (acc,)
         accumulators = updated
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
     for i in tl.static_range(PARTS):
         offs_d = tl.arange(0, TILE_D) + i * TILE_D
-        output = accumulators[i] / normalizer[:, None]
+        acc = accumulators[i]
+        if TRANSPOSE_PV:
+            acc = tl.trans(acc)
+        output = acc / normalizer[:, None]
         tl.store(
             out
             + query * so_m
@@ -424,7 +451,8 @@ def pack_qsa_prefill_kv(
 
 
 def sparse_gqa_fwd_interface_triton_ck(
-    q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q: Optional[int] = None
+    q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q: Optional[int] = None,
+    *, is_prefill_cp: bool = False,
 ):
     k, v = k.contiguous(), v.contiguous()
     total_q, num_q_heads, head_dim = q.shape
@@ -468,6 +496,7 @@ def sparse_gqa_fwd_interface_triton_ck(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SLOT_INDICES=False,
+        TRANSPOSE_PV=is_prefill_cp and _use_pcp_layout(q, k, v),
         num_warps=warps,
         num_stages=stages,
     )
@@ -557,7 +586,8 @@ def _resolve_prefill_slots(
 
 
 def sparse_gqa_paged_prefill_triton(
-    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q,
+    is_prefill_cp: bool = False,
 ):
     """Chunk-prefill sparse attention that reads K/V in place from the KV pool.
 
@@ -640,6 +670,7 @@ def sparse_gqa_paged_prefill_triton(
         HEAD_DIM=head_dim,
         SLOT_INDICES=True,
         SPLIT_FP8=split_fp8,
+        TRANSPOSE_PV=is_prefill_cp and _use_pcp_layout(q, k_cache, v_cache),
         num_warps=1 if split_fp8 else warps,
         num_stages=stages,
     )
