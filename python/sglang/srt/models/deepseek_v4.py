@@ -234,6 +234,7 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
 )
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_parallel,
@@ -1010,6 +1011,17 @@ def deepseek_v4_engram_hash_ids(
 
 
 bcg_deepseek_v4_engram_hash_ids = eager_on_graph(True)(deepseek_v4_engram_hash_ids)
+
+
+def _uses_v41_vision_weights(config) -> bool:
+    # In PD the prefill worker encodes images and transfers their KV. Decode
+    # still expands image placeholders for matching KV lengths and Engram IDs.
+    return (
+        config.model_type == "deepseek_v41"
+        and config.vision_n_layers > 0
+        and not getattr(config, "language_model_only", False)
+        and get_disagg().disaggregation_mode != "decode"
+    )
 
 
 def _engram_image_token_id(config) -> Optional[int]:
@@ -3345,9 +3357,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             routed_quant_stream=moe_routed_quant_stream,
             is_nextn=is_nextn,
             is_deepseek_v4=True,
-            vl_correction_bias=config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False),
+            vl_correction_bias=_uses_v41_vision_weights(config),
         )
 
         if _use_aiter:
@@ -4249,11 +4259,7 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay needs hash routing before the late layers"
             )
         # Only vision routing reads token IDs in the late layers.
-        self.late_layer_vl_routing = (
-            config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False)
-        )
+        self.late_layer_vl_routing = _uses_v41_vision_weights(config)
         self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
 
     def get_input_embeddings(self) -> nn.Module:
@@ -5206,11 +5212,7 @@ class DeepseekV4ForCausalLM(
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.vision = None
-        if (
-            config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False)
-        ):
+        if _uses_v41_vision_weights(config):
             if (
                 get_parallel().pp_group.world_size != 1
                 or not _v41_vision_a2a_supported()
