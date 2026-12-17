@@ -2735,17 +2735,28 @@ def _post_process_topk_ids(
             fused_topk_ids = None
             recorder = get_global_expert_distribution_recorder()
             load_buffer = recorder.get_current_pass_count_buffer()
-            if load_buffer is not None:
+            fuse_map_mask = (
+                _is_maca
+                and expert_location_dispatch_info is not None
+                and expert_location_dispatch_info.ep_dispatch_algorithm == "static"
+                and topk_ids.is_cuda
+                and topk_ids.ndim == 2
+                and topk_ids.dtype in (torch.int32, torch.int64)
+            )
+            if load_buffer is not None or fuse_map_mask:
                 fused_topk_ids = topk_ids_logical_to_physical_and_record(
                     topk_ids,
                     expert_location_dispatch_info,
                     load_buffer,
                     num_token_non_padded,
+                    mask_output=fuse_map_mask,
                 )
             if fused_topk_ids is not None:
                 topk_ids = fused_topk_ids
-                _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
-                recorder_was_fused = True
+                if not fuse_map_mask:
+                    _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+                # A map-only launch must still pass IDs to other recorder hooks.
+                recorder_was_fused = load_buffer is not None
             else:
                 # A remap table indexed by -1 aliases its last entry, so only the
                 # identity-remap branch may drop the padded-row mask.
