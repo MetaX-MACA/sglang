@@ -86,6 +86,7 @@ from sglang.srt.runtime_context import (
     process_model_config,
 )
 from sglang.srt.utils import (
+    ceil_div,
     cpu_has_amx_support,
     get_bool_env_var,
     is_cpu,
@@ -810,6 +811,60 @@ class FusedMoE(torch.nn.Module):
         elif shard_id == "w2":
             param_data[expert_id] = loaded_weight
 
+    def _narrow_tp_shard(
+        self,
+        loaded_weight: torch.Tensor,
+        shard_dim: int,
+        shard_id: str,
+        is_block_scale: bool,
+    ) -> torch.Tensor:
+        """Slice checkpoint weights or the blocks overlapping this TP rank."""
+        tp, rank = self.moe_tp_size, self.moe_tp_rank
+        length = loaded_weight.size(shard_dim)
+        size = length // tp
+        shard = loaded_weight.narrow(shard_dim, rank * size, size)
+        if not is_block_scale or tp == 1:
+            return shard
+
+        config = self.quant_config
+        blocks = getattr(config, "weight_block_size", None)
+        if (
+            blocks is None
+            or getattr(config, "use_mxfp8", False)
+            or getattr(config, "is_fp4_experts", False)
+        ):
+            return shard
+
+        method = (
+            self.scheme if self.scheme is not None else _weight_layout_method(self)
+        )
+        if isinstance(method, KTEPWrapperMethod):
+            method = method.gpu_method
+        if isinstance(method, Fp8MoEMethod) and (
+            method.w2_weight_block_size is not None or method.weight_block_size != blocks
+        ):
+            return shard
+
+        block = int(blocks[1 if shard_id == "w2" else 0])
+        n = self.intermediate_size_per_partition
+        if block <= 1 or n % block == 0:
+            return shard
+
+        # Fused gate/up scales occupy two independent checkpoint grids.
+        parts = 2 if shard_id == "w13" and self.moe_runner_config.is_gated else 1
+        if length != parts * ceil_div(n * tp, block):
+            return shard
+
+        first = rank * n // block
+        count = ceil_div((rank + 1) * n, block) - first
+        if parts == 1:
+            return loaded_weight.narrow(shard_dim, first, count)
+        gate, up = loaded_weight.chunk(2, dim=shard_dim)
+        return torch.cat(
+            [gate.narrow(shard_dim, first, count), up.narrow(shard_dim, first, count)],
+            dim=shard_dim,
+        )
+
     def _load_model_weight_or_group_weight_scale(
         self,
         shard_dim: int,
@@ -818,6 +873,7 @@ class FusedMoE(torch.nn.Module):
         loaded_weight: torch.Tensor,
         is_bias: bool = False,
         load_full_w2: bool = False,
+        is_block_scale: bool = False,
     ):
         # Load grouped weight scales for group quantization
         # or model weights
@@ -828,6 +884,7 @@ class FusedMoE(torch.nn.Module):
                 loaded_weight=loaded_weight,
                 expert_data=expert_data,
                 is_bias=is_bias,
+                is_block_scale=is_block_scale,
                 load_full=load_full_w2,
             )
         elif shard_id in ("w1", "w3", "w13"):
@@ -837,6 +894,7 @@ class FusedMoE(torch.nn.Module):
                 loaded_weight=loaded_weight,
                 expert_data=expert_data,
                 is_bias=is_bias,
+                is_block_scale=is_block_scale,
             )
 
     def _load_per_channel_weight_scale(
@@ -865,6 +923,7 @@ class FusedMoE(torch.nn.Module):
         shard_id: str,
         loaded_weight: torch.Tensor,
         is_bias: bool = False,
+        is_block_scale: bool = False,
     ):
         # Index the loaded weight for tp sharding.
         # gate_up_proj: "MergedColumnParallel", so tp sharding on output_dim
@@ -919,13 +978,8 @@ class FusedMoE(torch.nn.Module):
             )
         else:
             if not self.use_presharded_weights:
-                # When the buffer is padded (e.g., MXFP4 SM100 rounds
-                # intermediate up to 256), shard_size from the buffer may
-                # exceed the checkpoint's per-TP slice.  Derive the actual
-                # shard size from the loaded weight so we index correctly.
-                loaded_shard_size = loaded_weight.shape[shard_dim] // self.moe_tp_size
-                loaded_weight = loaded_weight.narrow(
-                    shard_dim, loaded_shard_size * self.moe_tp_rank, loaded_shard_size
+                loaded_weight = self._narrow_tp_shard(
+                    loaded_weight, shard_dim, shard_id, is_block_scale and not is_bias
                 )
 
             expert_data = expert_data.narrow(shard_dim, start, shard_size)
@@ -956,6 +1010,7 @@ class FusedMoE(torch.nn.Module):
         loaded_weight: torch.Tensor,
         is_bias: bool = False,
         load_full: bool = False,
+        is_block_scale: bool = False,
     ):
         """Load w2 weights for down projection.
 
@@ -1013,11 +1068,8 @@ class FusedMoE(torch.nn.Module):
                     not self.use_presharded_weights,
                 )
             elif not is_bias and not self.use_presharded_weights:
-                # Derive shard size from the loaded weight so padded buffers
-                # do not cause out-of-bounds indexing into the checkpoint.
-                loaded_shard_size = loaded_weight.shape[shard_dim] // self.moe_tp_size
-                loaded_weight = loaded_weight.narrow(
-                    shard_dim, loaded_shard_size * self.moe_tp_rank, loaded_shard_size
+                loaded_weight = self._narrow_tp_shard(
+                    loaded_weight, shard_dim, shard_id, is_block_scale
                 )
 
         # w2, down_proj: Load into only logical weight of w2.
@@ -1565,6 +1617,9 @@ class FusedMoE(torch.nn.Module):
                     shard_dim=shard_dim,
                     loaded_weight=loaded_weight,
                     expert_data=expert_data,
+                    is_block_scale=(
+                        quant_method == FusedMoeWeightScaleSupported.BLOCK.value
+                    ),
                     load_full_w2=getattr(param, "load_full_w2", False),
                 )
             elif quant_method == FusedMoeWeightScaleSupported.TENSOR.value:
@@ -1704,6 +1759,11 @@ class FusedMoE(torch.nn.Module):
                 shard_dim=shard_dim,
                 loaded_weight=loaded_weight,
                 expert_data=expert_data,
+                is_block_scale=(
+                    getattr(param, "quant_method", None)
+                    == FusedMoeWeightScaleSupported.BLOCK.value
+                    or "weight_scale" in weight_name
+                ),
                 is_bias=is_bias,
             )
             return
