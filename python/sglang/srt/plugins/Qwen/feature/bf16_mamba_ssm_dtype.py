@@ -43,8 +43,59 @@ def _is_maca() -> bool:
     return _maca
 
 
+_state_pool_downgraded = False
+
+
+def _flashinfer_supports_bf16_state() -> bool:
+    """Whether this flashinfer build accepts bf16 GDN SSM state.
+
+    bf16 state is only valid through the indexed (state_indices) prefill path;
+    the decode kernel still requires float32.  A missing capability function
+    means the wheel predates bf16-state support entirely.
+    """
+    try:
+        from flashinfer.gdn_prefill import supports_gdn_prefill_state_indices
+    except Exception:
+        return False
+    try:
+        return bool(
+            supports_gdn_prefill_state_indices(
+                torch.device("cuda", torch.cuda.current_device())
+            )
+        )
+    except Exception:
+        return False
+
+
+def _downgrade_state_pool_if_unsupported() -> None:
+    """Fall back the SSM state pool itself to float32 when flashinfer cannot use bf16.
+
+    The pool dtype comes from ``SGLANG_MAMBA_SSM_DTYPE`` (set from
+    ``--mamba-ssm-dtype``) when the state cache params are built, before any
+    kernel runs.  The prefill-only fallback in ``_extend_bf16_state`` cannot
+    cover the decode path, whose kernel asserts float32 state -- so force the
+    env var to float32 once, early (plugin registration), so the pool, decode
+    and prefill are all float32.
+    """
+    global _state_pool_downgraded
+    if _state_pool_downgraded or not _bf16_state_fallback_enabled():
+        return
+    if not _bf16_state_enabled():
+        return
+    if _flashinfer_supports_bf16_state():
+        return
+    _state_pool_downgraded = True
+    os.environ["SGLANG_MAMBA_SSM_DTYPE"] = "float32"
+    logger.warning(
+        "flashinfer GDN does not support bf16 SSM state; "
+        "falling back the state pool to float32"
+    )
+
+
 def _bf16_state_enabled() -> bool:
     """bf16 state is opt-in: env var or --mamba-ssm-dtype must say bfloat16."""
+    if _state_pool_downgraded:
+        return False
     if (os.getenv("SGLANG_MAMBA_SSM_DTYPE") or "").strip().lower() == "bfloat16":
         return True
     try:
@@ -62,6 +113,11 @@ def _supports_indexed_state(device) -> bool:
         return bool(supports_gdn_prefill_state_indices(device))
     except Exception:
         return False
+
+
+def _bf16_state_fallback_enabled() -> bool:
+    """Whether to fall back to float32 staging when flashinfer lacks bf16 state."""
+    return os.getenv("SGLANG_GDN_BF16_STATE_FALLBACK", "1") != "0"
 
 
 def _signature_ok(fn) -> bool:
@@ -109,7 +165,25 @@ def make_init(original_init):
         if not _is_maca():
             return
         self.use_state_pool = True
-        self._bf16_state = _bf16_state_enabled()
+        self._bf16_state_requested = _bf16_state_enabled()
+        self._prefill_indexed_state = bool(
+            self._bf16_state_requested
+            and _supports_indexed_state(torch.device("cuda", torch.cuda.current_device()))
+        )
+        fallback = _bf16_state_fallback_enabled()
+        # flashinfer 仅在 indexed(state_indices) 路径接受 bf16 池状态；
+        # 非 indexed（packed）路径只接受 fp32。
+        self._bf16_state = bool(
+            self._bf16_state_requested and self._prefill_indexed_state
+        )
+        if self._bf16_state_requested and not self._prefill_indexed_state:
+            if fallback:
+                logger.warning(
+                    "flashinfer GDN prefill does not support bf16 state "
+                    "(no state_indices support); falling back to fp32 staging"
+                )
+            else:
+                self._bf16_state = True   # 保持旧行为，后续会在 flashinfer 校验处报错
         # sglang 1.0.0's stock prewarm_extend/_run_prefill passes a packed
         # (non-indexed) initial/output state, and flashinfer only accepts bf16
         # for indexed pools; keep the flag True so prewarm uses fp32 staging.
@@ -117,12 +191,6 @@ def make_init(original_init):
         self._prefill_needs_fp32_state = True
         # 1.0.0 gates verify on sm_major; 0.5.21 enabled it on MACA too.
         self.supports_target_verify = True
-        self._prefill_indexed_state = bool(
-            self._bf16_state
-            and _supports_indexed_state(
-                torch.device("cuda", torch.cuda.current_device())
-            )
-        )
         logger.info(
             "FlashInfer GDN state: pool=%s bf16=%s indexed=%s",
             self.use_state_pool,
@@ -243,7 +311,12 @@ def _extend_bf16_state(
         output_state = ssm_states
     else:
         gathered = ssm_states[slots]
-        initial_state = gathered if bf16_state else gathered.to(torch.float32)
+        # Fallback disabled: keep the old behavior and let flashinfer's
+        # validation reject the bf16 state.
+        if bf16_state and not _bf16_state_fallback_enabled():
+            initial_state = gathered
+        else:
+            initial_state = gathered.to(torch.float32)
         output_state = torch.empty(
             initial_state.shape, dtype=torch.float32, device=initial_state.device
         )
@@ -292,6 +365,7 @@ def _extend_bf16_state(
 
 
 def hooks():
+    _downgrade_state_pool_if_unsupported()
     from sglang.srt.layers.attention.linear.kernels import gdn_flashinfer
 
     kernel = gdn_flashinfer.FlashInferGDNKernel
