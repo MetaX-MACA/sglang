@@ -1053,6 +1053,23 @@ def _mcoplib_mhc_op(name: str):
         return None
 
 
+def _prepare_norm_weight(
+    norm_weight: torch.Tensor,
+    norm_eps: float | None,
+    hidden_size: int,
+) -> torch.Tensor:
+    assert norm_eps is not None, "norm_eps required when norm_weight is provided"
+    assert norm_weight.shape == (hidden_size,), (
+        f"norm_weight shape {tuple(norm_weight.shape)} != (hidden_size={hidden_size},)"
+    )
+    norm_weight_bf = (
+        norm_weight.bfloat16() if norm_weight.dtype != torch.bfloat16 else norm_weight
+    )
+    if not norm_weight_bf.is_contiguous():
+        norm_weight_bf = norm_weight_bf.contiguous()
+    return norm_weight_bf
+
+
 def mhc_pre(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -1096,7 +1113,6 @@ def mhc_pre(
 
     if (
         num_tokens
-        and norm_weight is None
         and not eps_outside_sqrt
         and envs.MX_OPT_MHC_PRE.get()
         and (pre := _mcoplib_mhc_op("mhc_pre")) is not None
@@ -1113,6 +1129,12 @@ def mhc_pre(
             square_sums,
             splits,
         )
+        norm_kwargs = {}
+        if norm_weight is not None:
+            norm_kwargs["norm_weight"] = _prepare_norm_weight(
+                norm_weight, norm_eps, hidden_size
+            )
+            norm_kwargs["norm_eps"] = norm_eps
         return pre(
             partials,
             square_sums,
@@ -1125,6 +1147,7 @@ def mhc_pre(
             hc_post_mult_value,
             sinkhorn_repeat,
             splits,
+            **norm_kwargs,
         )
 
     post_mix = torch.empty(
@@ -1239,17 +1262,7 @@ def mhc_pre(
             big_fuse_n_splits = n_splits
 
     if norm_weight is not None:
-        assert norm_eps is not None, "norm_eps required when norm_weight is provided"
-        assert norm_weight.shape == (hidden_size,), (
-            f"norm_weight shape {tuple(norm_weight.shape)} != (hidden_size={hidden_size},)"
-        )
-        norm_weight_bf = (
-            norm_weight.bfloat16()
-            if norm_weight.dtype != torch.bfloat16
-            else norm_weight
-        )
-        if not norm_weight_bf.is_contiguous():
-            norm_weight_bf = norm_weight_bf.contiguous()
+        norm_weight_bf = _prepare_norm_weight(norm_weight, norm_eps, hidden_size)
         mhc_pre_big_fuse_with_norm_tilelang(
             gemm_out_mul,
             gemm_out_sqrsum,
@@ -1842,15 +1855,7 @@ def mhc_fused_post_pre(
     if norm_weight is not None:
         # Final mhc_pre stage: convert GEMM partials into post/comb/layer_input
         # and fuse the following RMSNorm when the model passed a norm weight.
-        assert norm_eps is not None
-        assert norm_weight.shape == (hidden_size,)
-        norm_weight_bf = (
-            norm_weight.bfloat16()
-            if norm_weight.dtype != torch.bfloat16
-            else norm_weight
-        )
-        if not norm_weight_bf.is_contiguous():
-            norm_weight_bf = norm_weight_bf.contiguous()
+        norm_weight_bf = _prepare_norm_weight(norm_weight, norm_eps, hidden_size)
         mhc_pre_big_fuse_with_norm_tilelang(
             gemm_out_mul,
             gemm_out_sqrsum,
