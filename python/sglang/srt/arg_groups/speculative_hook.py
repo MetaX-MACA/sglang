@@ -476,10 +476,16 @@ def _handle_dfly(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if not cfg.device.startswith("cuda"):
         raise ValueError("DFLY speculative decoding requires CUDA.")
-    if attn_dp_enabled_of(cfg) or cfg.pp_size != 1 or cfg.attn_cp_size != 1:
-        raise ValueError("DFLY does not support DP attention, PP or CP.")
-    if cfg.disaggregation_mode != "null":
-        raise ValueError("DFLY does not support PD disaggregation.")
+    if cfg.pp_size != 1 or cfg.attn_cp_size != 1:
+        raise ValueError("DFLY does not support PP or CP.")
+
+    if cfg.disaggregation_mode == "prefill":
+        raise ValueError("DFLY does not support PD prefill.")
+
+    if attn_dp_enabled_of(cfg):
+        if not cfg.enable_dp_lm_head:
+            raise ValueError("DFLY with dp attention requires --enable-dp-lm-head.")
+
     if cfg.enable_lora:
         raise ValueError("DFLY does not support LoRA.")
     if cfg.speculative_draft_model_path not in (None, cfg.model_path):

@@ -20,7 +20,8 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP
 from sglang.srt.models.hunyuan_v4_flash import HYV4FlashAttention
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.speculative.dfly_utils import DFlyRequestState, build_draft_topk
+from sglang.srt.speculative.dfly_utils import build_draft_topk
+from sglang.srt.speculative.hy4_dfly_utils import VLDFlyRequestState
 from sglang.srt.utils import BumpAllocator
 
 CHECKPOINT_PREFIX = "model.dfly_layers."
@@ -71,7 +72,8 @@ class HYV4FlashDFlyLayer(nn.Module):
             if self.mlp.gate_up_proj.output_sizes[0] != width:
                 raise ValueError("Inconsistent DFly FFN widths in the checkpoint")
             return
-        if width % get_parallel().tp_size:
+        parallel = get_parallel()
+        if not parallel.attn_dp_enabled and width % parallel.tp_size:
             raise ValueError("DFly FFN width must be divisible by TP")
         previous = torch.get_default_dtype()
         torch.set_default_dtype(dtype)
@@ -84,6 +86,7 @@ class HYV4FlashDFlyLayer(nn.Module):
                     quant_config=self.quant_config,
                     reduce_results=True,
                     prefix=f"{self.prefix}.mlp",
+                    parallel_group="replicated" if parallel.attn_dp_enabled else "tp",
                 )
         finally:
             torch.set_default_dtype(previous)
@@ -134,6 +137,7 @@ class HYV4FlashDFlyHiddenCorrection(nn.Module):
         d = config.hidden_size
         width = getattr(config, "dfly_hidden_correction_intermediate_size", None) or d
         prefix = f"{CHECKPOINT_PREFIX}hidden_correction"
+        parallel_group = "attn_tp" if get_parallel().attn_dp_enabled else "tp"
         self.hidden_norm = RMSNorm(d, eps=config.rms_norm_eps)
         self.embed_norm = RMSNorm(d, eps=config.rms_norm_eps)
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -141,6 +145,7 @@ class HYV4FlashDFlyHiddenCorrection(nn.Module):
             [width, width],
             bias=False,
             quant_config=None,
+            parallel_group=parallel_group,
             prefix=f"{prefix}.gate_up_proj",
         )
         self.act = SiluAndMul()
@@ -150,6 +155,8 @@ class HYV4FlashDFlyHiddenCorrection(nn.Module):
             bias=False,
             quant_config=None,
             reduce_results=True,
+            parallel_group=parallel_group,
+            use_dp_attention_reduce=parallel_group == "attn_tp",
             prefix=f"{prefix}.down_proj",
         )
 
@@ -180,9 +187,10 @@ class HYV4FlashDFly(nn.Module):
         self.hidden_correction = HYV4FlashDFlyHiddenCorrection(config)
         self.embed_tokens = None
         self.lm_head = None
-        self.state: Optional[DFlyRequestState] = None
+        self.state: Optional[VLDFlyRequestState] = None
         self.draft_rows: Optional[torch.Tensor] = None
         self.draft_counts: Optional[torch.Tensor] = None
+        self.draft_active: Optional[torch.Tensor] = None
         self.candidates_out: Optional[torch.Tensor] = None
 
     def bind_target(self, embed_tokens, lm_head) -> None:
@@ -192,7 +200,7 @@ class HYV4FlashDFly(nn.Module):
     def bind_buffers(
         self,
         *,
-        state: DFlyRequestState,
+        state: VLDFlyRequestState,
         draft_rows: torch.Tensor,
         draft_counts: torch.Tensor,
         candidates_out: torch.Tensor,
@@ -201,6 +209,8 @@ class HYV4FlashDFly(nn.Module):
         self.draft_rows = draft_rows
         self.draft_counts = draft_counts
         self.candidates_out = candidates_out
+        max_bs = candidates_out.numel() // self.dfly_config.block_size
+        self.draft_active = candidates_out.new_zeros((max_bs,), dtype=torch.bool)
         for i, layer in enumerate(self.layers):
             layer.indexer.rows = draft_rows[i]
 
@@ -213,7 +223,9 @@ class HYV4FlashDFly(nn.Module):
         num_rows = input_ids.shape[0]
         width = self.dfly_config.block_size
         bs = num_rows // width
-        req_pool_indices = forward_batch.req_pool_indices[:bs]
+        active = self.draft_active[:bs]
+        # Only redirect draft history to the empty row. Verify owns the real KV slots.
+        req_pool_indices = torch.where(active, forward_batch.req_pool_indices[:bs], 0)
         build_draft_topk(
             state_topk=self.state.topk,
             req_pool_indices=req_pool_indices,
@@ -236,7 +248,7 @@ class HYV4FlashDFly(nn.Module):
             )
         finally:
             backend.forward_metadata = metadata
-        block_ids[:, 1:] = drafts
+        block_ids[:, 1:] = drafts.masked_fill(~active[:, None], 0)
         self.candidates_out[:num_rows].copy_(input_ids)
 
     @torch.no_grad()
@@ -276,11 +288,14 @@ class HYV4FlashDFly(nn.Module):
         head = self.lm_head
         shard = head.shard_indices
         weight = head.weight[: shard.num_org_elements]
-        logits = torch.mm(hidden, weight.T, out_dtype=torch.float32)
+        if hidden.is_cuda and hidden.dtype == weight.dtype == torch.bfloat16:
+            logits = torch.mm(hidden, weight.T, out_dtype=torch.float32)
+        else:
+            logits = hidden.float() @ weight.float().T
         local_max, local_arg = logits.max(dim=-1)
         local_ids = local_arg + shard.org_vocab_start_index
-        tp_group = get_parallel().tp_group
-        if tp_group.world_size == 1:
+        tp_group = head.tp_group
+        if tp_group is None or tp_group.world_size == 1:
             return local_ids
         rows = hidden.shape[0]
         maxes = local_max.new_empty((tp_group.world_size * rows,))
