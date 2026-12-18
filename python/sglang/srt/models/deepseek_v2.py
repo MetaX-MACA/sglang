@@ -2109,9 +2109,14 @@ class DeepseekV2MoE(nn.Module):
         )
 
     def _moe_int8_quant_once_enabled(self) -> bool:
-        """MX_ENABLE_MOE_INT8_QUANT_ONCE: quantize dynamic W8A8-Int8 input once."""
+        """Both experts must consume the same per-token INT8 activation."""
         if self._moe_int8_quant_once is None:
             from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+            from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+                CompressedTensorsW4A8Int8MoEMethod,
+                CompressedTensorsW8A8Int8,
+                CompressedTensorsW8A8Int8DynamicMoE,
+            )
             from sglang.srt.layers.quantization.w8a8_int8 import (
                 W8A8Int8LinearMethod,
                 W8A8Int8MoEMethod,
@@ -2123,21 +2128,44 @@ class DeepseekV2MoE(nn.Module):
                 self._moe_int8_quant_once = False
                 return False
             gate_up = self.shared_experts.gate_up_proj
+            shared_scheme = getattr(gate_up, "scheme", None)
+            routed_scheme = getattr(
+                experts, "scheme", getattr(experts.quant_method, "moe_scheme", None)
+            )
+            direct_int8 = isinstance(
+                gate_up.quant_method, W8A8Int8LinearMethod
+            ) and isinstance(experts.quant_method, W8A8Int8MoEMethod)
+            # Both compressed-tensors backends accept the same (INT8, FP32)
+            # pair. Never reinterpret static or asymmetric activations as such.
+            compressed_int8 = (
+                _is_maca
+                and isinstance(shared_scheme, CompressedTensorsW8A8Int8)
+                and not shared_scheme.is_static_input_scheme
+                and shared_scheme.input_symmetric
+                and isinstance(
+                    routed_scheme,
+                    (
+                        CompressedTensorsW8A8Int8DynamicMoE,
+                        CompressedTensorsW4A8Int8MoEMethod,
+                    ),
+                )
+                and routed_scheme.input_quant.dynamic
+                and routed_scheme.input_quant.symmetric
+            )
             self._moe_int8_quant_once = (
                 not self._enable_a2a_moe
                 and not self._fuse_shared_experts_inside_sbo
                 and self.num_fused_shared_experts == 0
                 and self.shared_experts_is_int8
-                and isinstance(gate_up.quant_method, W8A8Int8LinearMethod)
                 and isinstance(experts, FusedMoE)
-                and isinstance(experts.quant_method, W8A8Int8MoEMethod)
+                and (direct_int8 or compressed_int8)
                 and runner is not None
                 and runner.runner_backend.is_triton()
                 and runner.fused_func is not None
                 and not runner.lora_enabled
                 and isinstance(experts.dispatcher, StandardDispatcher)
                 and not experts.moe_runner_config.apply_router_weight_on_input
-                and experts.w13_input_scale is None
+                and getattr(experts, "w13_input_scale", None) is None
             )
         return self._moe_int8_quant_once
 
