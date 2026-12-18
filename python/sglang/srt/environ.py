@@ -1004,6 +1004,8 @@ class Envs:
     MX_FUSE_MOE_SUM_ADD = EnvBool(False)
     # Quantize compatible shared and routed expert inputs once per token.
     MX_ENABLE_MOE_INT8_QUANT_ONCE = EnvBool(False)
+    MX_MOE_CP_INT8_GATHER = EnvBool(False)
+    MX_MOE_CP_INT8_VERIFY = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

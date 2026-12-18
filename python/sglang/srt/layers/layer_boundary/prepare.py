@@ -26,6 +26,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.layers.cp.interleave import (
+    LocalMoEInput,
     attn_cp_interleave_gather,
 )
 from sglang.srt.layers.dp_attention import (
@@ -309,6 +310,7 @@ def _run_entry(
     pending=None,
     written_step: Optional[Callable] = None,
     written: bool = False,
+    defer_cp_moe_gather: bool = False,
     update: ResidualUpdate = PLAIN_ADD,
     read_context=None,
     **call,
@@ -413,6 +415,8 @@ def _run_entry(
                 hidden_states = owed.partial
     if bind is not None:
         call["read"] = read
+    if defer_cp_moe_gather and getattr(step, "func", None) is _then_attn_cp_gather:
+        call["defer_cp_moe_gather"] = True
     return step(hidden_states, residual, forward_batch, norm, update=update, **call)
 
 
@@ -572,6 +576,7 @@ def _then_attn_cp_gather(
     *,
     cache=None,
     gather: Callable,
+    defer_cp_moe_gather: bool = False,
     update: ResidualUpdate = PLAIN_ADD,
     **call,
 ):
@@ -581,6 +586,14 @@ def _then_attn_cp_gather(
     hidden_states, residual = gather(
         hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
     )
+    if (
+        defer_cp_moe_gather
+        and isinstance(hidden_states, torch.Tensor)
+        and hidden_states.ndim == 2
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+    ):
+        return LocalMoEInput(hidden_states), residual
     return attn_cp_interleave_gather(hidden_states), residual
 
 

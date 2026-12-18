@@ -29,7 +29,7 @@ After all-gather, tokens are restored to the original order:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, List, NamedTuple, Optional
 
 import torch
 
@@ -69,6 +69,27 @@ def attn_cp_interleave_gather(hidden_states: torch.Tensor):
         )
     attn_cp_all_gather_into_tensor(gathered, hidden_states.contiguous())
     return gathered
+
+
+class LocalMoEInput(NamedTuple):
+    """Normalized local tokens whose CP gather is deferred to the MoE."""
+
+    hidden: torch.Tensor
+
+
+def gather_cp_moe_int8_inputs(values, scales, router_logits):
+    """Keep expert inputs contiguous and gather scales and logits together."""
+    metadata = torch.cat(
+        (scales.view(torch.uint8), router_logits.view(torch.uint8)), dim=1
+    )
+    gathered_values = attn_cp_interleave_gather(values)
+    gathered_metadata = attn_cp_interleave_gather(metadata)
+    scale_bytes = scales.element_size()
+    gathered_scales = gathered_metadata[:, :scale_bytes].contiguous().view(scales.dtype)
+    gathered_logits = (
+        gathered_metadata[:, scale_bytes:].contiguous().view(router_logits.dtype)
+    )
+    return (gathered_values, gathered_scales), gathered_logits
 
 
 @dataclass

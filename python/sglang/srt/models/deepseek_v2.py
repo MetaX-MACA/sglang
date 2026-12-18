@@ -87,6 +87,12 @@ from sglang.srt.layers.cp.cp_decode_attn_tp import (
     configure_cp_decode_attn_tp,
     get_cp_decode_attn_tp_ctx,
 )
+from sglang.srt.layers.cp.interleave import (
+    LocalMoEInput,
+    attn_cp_interleave_gather,
+    gather_cp_moe_int8_inputs,
+    is_interleave_extend,
+)
 from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
 from sglang.srt.layers.dcp.planner import (
     prepare_decode_context_parallel_metadata,
@@ -259,6 +265,7 @@ if _use_aiter_gfx95:
     )
 
 _is_maca = is_maca()
+_moe_cp_int8_verified = False
 
 if _use_aiter:
     pass
@@ -1194,7 +1201,7 @@ class DeepseekV2MoE(nn.Module):
 
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Union[torch.Tensor, LocalMoEInput],
         forward_batch: Optional[ForwardBatch] = None,
         gemm_output_zero_allocator: BumpAllocator = None,
         input_ids: Optional[torch.Tensor] = None,
@@ -1211,6 +1218,17 @@ class DeepseekV2MoE(nn.Module):
         the V2/V3 layer-boundary handoff. ``leave_output_sum`` returns those
         pieces with the selected finalize kernel, for
         a boundary that owns reduction and the replicated shared add."""
+        if isinstance(hidden_states, LocalMoEInput):
+            return self.forward_normal(
+                hidden_states,
+                gemm_output_zero_allocator,
+                input_ids,
+                input_ids_global=input_ids_global,
+                skip_shared_experts=skip_shared_experts,
+                return_moe_output=return_moe_output,
+                leave_output_sum=leave_output_sum,
+            )
+
         from sglang.srt.layers.moe.gluon_backend import (
             forward_gluon_moe,
             should_use_gluon_moe,
@@ -1509,7 +1527,7 @@ class DeepseekV2MoE(nn.Module):
 
     def forward_normal(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Union[torch.Tensor, LocalMoEInput],
         gemm_output_zero_allocator: BumpAllocator = None,
         input_ids: Optional[torch.Tensor] = None,
         input_ids_global: Optional[torch.Tensor] = None,
@@ -1521,6 +1539,12 @@ class DeepseekV2MoE(nn.Module):
         precomputed_router_logits: Optional[torch.Tensor] = None,
         pre_topk_output: Optional[TopKOutput] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
+        if isinstance(hidden_states, LocalMoEInput):
+            pre_quant_input, precomputed_router_logits, hidden_states = (
+                self._gather_cp_moe_inputs(
+                    hidden_states.hidden, gemm_output_zero_allocator
+                )
+            )
         if self.shared_experts is not None and use_intel_amx_backend(
             self.shared_experts.gate_up_proj
         ):
@@ -2281,6 +2305,73 @@ class DeepseekV2MoE(nn.Module):
         if getattr(experts, "w13_input_scale", None) is not None:
             return False, "static_w13_input_scale"
         return True, "ok"
+
+    def _can_gather_cp_moe_int8(self, forward_batch: ForwardBatch) -> bool:
+        if not (
+            _is_maca
+            and envs.MX_MOE_CP_INT8_GATHER.get()
+            and not envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+            and is_interleave_extend(forward_batch)
+            and not is_in_tc_piecewise_cuda_graph()
+            and not is_in_breakable_cuda_graph()
+            and not get_is_capture_mode()
+        ):
+            return False
+        parallel = get_parallel()
+        meta = forward_batch.attn_cp_metadata
+        # Decide from shared metadata on all ranks. Leave padded tails to BF16.
+        lengths = meta.per_rank_logical_token or meta.per_rank_actual_token
+        if not (
+            parallel.attn_cp_size > 1
+            and parallel.attn_tp_size == parallel.attn_dp_size == 1
+            and parallel.moe_ep_size == 1
+            and meta.total_seq_lens > 0
+            and lengths == meta.per_rank_actual_token
+            and all(n * parallel.attn_cp_size == meta.total_seq_lens for n in lengths)
+        ):
+            return False
+        if (
+            self.is_hash
+            or self.gate.e_score_correction_bias_vl is not None
+            or get_exec().moe.enable_eplb
+            or get_exec().deterministic.enable_deterministic_inference
+        ):
+            return False
+        # Standard TopK reads the logits. A custom router may read BF16 values.
+        return (
+            self.topk.topk_config.custom_routing_function is None
+            and not self.topk.enable_waterfill
+            and self._moe_int8_quant_once_enabled()
+        )
+
+    def _gather_cp_moe_inputs(
+        self, local_hidden_states, gemm_output_zero_allocator
+    ):
+        from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+
+        global _moe_cp_int8_verified
+        router_logits = self.gate(local_hidden_states, gemm_output_zero_allocator)
+        q, scale = per_token_quant_int8(local_hidden_states)
+        pre_quant, router_logits = gather_cp_moe_int8_inputs(q, scale, router_logits)
+        output_scratch = local_hidden_states.new_empty(pre_quant[0].shape)
+        if envs.MX_MOE_CP_INT8_VERIFY.get() and not _moe_cp_int8_verified:
+            full = attn_cp_interleave_gather(local_hidden_states)
+            ref_q, ref_scale = per_token_quant_int8(full)
+            ref_logits = self.gate(full, gemm_output_zero_allocator)
+            assert torch.equal(pre_quant[0], ref_q)
+            assert torch.equal(pre_quant[1], ref_scale)
+            logger.info(
+                "MoE CP INT8 pre-gather verified: router_equal=%s, "
+                "router_max_abs=%.8g, router_changed=%d",
+                torch.equal(router_logits, ref_logits),
+                (router_logits.float() - ref_logits.float()).abs().amax().item(),
+                (router_logits != ref_logits).count_nonzero().item(),
+            )
+            _moe_cp_int8_verified = True
+        # The gate used the original local BF16 input. Standard routing
+        # and the prequantized experts use this BF16 scratch for shape, dtype
+        # and output storage only.
+        return pre_quant, router_logits, output_scratch
 
     def _can_cp_pre_quant_and_route(self) -> bool:
         return (
@@ -3415,7 +3506,16 @@ class DeepseekV2DecoderLayer(nn.Module):
         )
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        defer_cp_gather = (
+            isinstance(self.mlp, DeepseekV2MoE)
+            and self.mlp._can_gather_cp_moe_int8(forward_batch)
+        )
+        if defer_cp_gather:
+            hidden_states = self.ffn_boundary.prepare(
+                hidden_states, forward_batch, defer_cp_moe_gather=True
+            )
+        else:
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, DeepseekV2MLP):
             gemm_output_zero_allocator = None
