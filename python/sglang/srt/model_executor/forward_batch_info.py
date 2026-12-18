@@ -29,6 +29,7 @@ ScheduleBatch -> ForwardBatch
 from __future__ import annotations
 
 import hashlib
+import math
 import warnings
 from dataclasses import dataclass
 from functools import lru_cache
@@ -1843,10 +1844,28 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         sync_group_size = len(global_num_tokens)
         attn_tp_size = get_parallel().attn_tp_size
 
+        # DSpark's draft-block / target-verify attention requires the token count to
+        # stay divisible by gamma (draft_token_num) so that the uniform-gamma
+        # kernels see whole blocks. DP attention additionally needs the count to be
+        # divisible by attn_tp_size for reduce-scatter, so pad to the LCM of both.
+        dspark_pad_align = attn_tp_size
+        if (
+            attn_tp_size > 1
+            and model_runner.is_draft_worker
+            and self.forward_mode.is_target_verify()
+            and self.spec_algorithm is not None
+            and self.spec_algorithm.is_dspark()
+            and self.spec_info is not None
+            and self.spec_info.num_tokens_per_req > 0
+        ):
+            dspark_pad_align = math.lcm(
+                attn_tp_size, int(self.spec_info.num_tokens_per_req)
+            )
+
         for i in range(sync_group_size):
             # make sure that the padded length is divisible by attn_tp_size because we may need reduce-scatter across attn_tp dim.
             # there is no reduce-scatter in LM logprob, so we do not need to adjust the padded length for logprob
-            global_num_tokens[i] = ceil_align(global_num_tokens[i], attn_tp_size)
+            global_num_tokens[i] = ceil_align(global_num_tokens[i], dspark_pad_align)
 
         dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
             self.is_extend_in_batch, global_num_tokens
