@@ -3412,6 +3412,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         else getattr(layer, "_aiter_gate_up_interleaved", None),
                     ),
                     "use_mxfp8": self.use_mxfp8,
+                    # bf16×fp4 masked GEMM rejects activation scales.
+                    **(
+                        {
+                            "bf16_dispatch": True,
+                            "dispatcher_output_dtype": "bf16",
+                        }
+                        if self.is_fp4_expert
+                        and not self.use_mxfp4_w4a8
+                        and get_moe_runner_backend().is_deep_gemm()
+                        else {}
+                    ),
                 }
             )
 
