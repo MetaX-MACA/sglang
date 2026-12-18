@@ -36,7 +36,9 @@ from sglang.srt.runtime_context import (
     get_resources,
     get_spec,
     get_stream,
+    process_model_config,
 )
+from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
 from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_xpu
 from sglang.srt.utils.common import ceil_align
 
@@ -1356,6 +1358,12 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
         assert get_parallel().num_dp_ranks > 1, (
             "attention DP needs more than one DP rank"
         )
+        if moe_a2a_backend.is_deepep() and dfly_targets_hy4_flash(
+            process_model_config().hf_config.architectures
+        ):
+            # Sharded Engram gathers token hashes across TP even without DFLY.
+            # Idle ranks must use the same padded row count as active ranks.
+            return True
         if get_exec().moe.elastic_ep_backend is not None:
             from sglang.srt.elastic_ep.elastic_ep import (
                 elastic_expanded_world_enabled,

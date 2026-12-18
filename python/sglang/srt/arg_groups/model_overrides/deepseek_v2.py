@@ -114,6 +114,17 @@ def _reject_unsupported_hyv4_flash_parallelism(cfg: Any, model_arch: str) -> Non
             "provide single-owner semantics for learnable attention sinks. "
             f"Got architecture={model_arch!r} and dcp_size={dcp_size!r}."
         )
+    if attn_dp_enabled_of(cfg):
+        if cfg.disaggregation_mode != "decode":
+            raise ValueError(
+                "Hy4-Flash DP attention requires --disaggregation-mode decode."
+            )
+        if cfg.moe_a2a_backend != "deepep":
+            raise ValueError(
+                "Hy4-Flash DP attention requires --moe-a2a-backend deepep."
+            )
+    elif cfg.moe_a2a_backend != "none":
+        raise ValueError("Hy4-Flash MoE all-to-all requires DP attention.")
 
 
 def _dsa_dcp_overrides(cfg: Any) -> dict:
@@ -148,13 +159,13 @@ def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
     unsupported = {
         "speculative decoding other than DFLY": cfg.speculative_algorithm
         not in (None, "DFLY"),
-        "DP attention": attn_dp_enabled_of(cfg),
-        "--moe-a2a-backend": cfg.moe_a2a_backend != "none" or cfg.enable_waterfill,
+        "--enable-waterfill": cfg.enable_waterfill,
         "--enable-hierarchical-cache": cfg.enable_hierarchical_cache,
         "--enable-hisparse": cfg.enable_hisparse,
         "two-batch overlap": cfg.enable_two_batch_overlap,
         "single-batch overlap": cfg.enable_single_batch_overlap,
-        "PD disaggregation": cfg.disaggregation_mode != "null",
+        "PD disaggregation": cfg.disaggregation_mode
+        not in ("null", "prefill", "decode"),
     }
     names = [name for name, enabled in unsupported.items() if enabled]
     if names:

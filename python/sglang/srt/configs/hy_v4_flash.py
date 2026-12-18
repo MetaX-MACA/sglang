@@ -461,6 +461,10 @@ class HYV4FlashConfig(PretrainedConfig):
             text_config = dict(text_config)
             text_config.pop("model_type", None)
             text_config.pop("architectures", None)
+            if kwargs.get("quantization_config") is not None:
+                text_config.setdefault(
+                    "quantization_config", kwargs["quantization_config"]
+                )
             self.text_config = HYV4FlashTextConfig(**text_config)
         elif text_config is None:
             top_level = {

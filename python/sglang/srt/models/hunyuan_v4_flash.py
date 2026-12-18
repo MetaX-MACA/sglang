@@ -51,8 +51,10 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.topk import TopK
-from sglang.srt.layers.moe.utils import RoutingMethodType
+from sglang.srt.layers.moe.utils import RoutingMethodType, get_moe_a2a_backend
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.utils import PPMissingLayer
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -67,7 +69,7 @@ from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
@@ -81,11 +83,12 @@ from sglang.srt.models.hunyuan_v4 import (
     HYV4Attention,
     HYV4HCHeadLayer,
     HYV4HCLayer,
+    normalize_hyv4_weight_scale,
 )
 from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel, get_spec
-from sglang.srt.utils import BumpAllocator
+from sglang.srt.utils import BumpAllocator, is_maca
 
 logger = logging.getLogger(__name__)
 
@@ -611,6 +614,8 @@ def _topk(logits: torch.Tensor, k: int):
     if logits.shape[1] <= k:
         idx = torch.arange(logits.shape[1], device=logits.device)
         return logits, idx.expand(logits.shape[0], -1).contiguous()
+    if is_maca():
+        return torch.topk(logits, k, dim=-1, sorted=False)
     import flashinfer
 
     return flashinfer.top_k(logits, k)
@@ -937,14 +942,31 @@ class FlashEngram(nn.Module):
             return True
         return False
 
-    def forward(self, hidden: torch.Tensor, hashes: torch.Tensor) -> torch.Tensor:
-        """hidden [T, hc_mult, dim]; hashes [T, n_hash_cols] of this layer."""
-        if hidden.shape[0] == 0:
+    def forward(
+        self, hidden: torch.Tensor, hashes: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        """Project sharded Engram tables before applying gates to local tokens."""
+        local_rows = hashes.shape[0]
+        lookup_hashes = hashes
+        parallel = get_parallel()
+        if parallel.attn_dp_enabled:
+            # Engram tables are sharded over TP. Every shard must project the
+            # same token rows, including when some attention-DP ranks are idle.
+            width = max(
+                forward_batch.global_num_tokens_padded_cpu
+                or forward_batch.global_num_tokens_cpu
+            )
+            if not width:
+                return hidden
+            padded = hashes.new_full((width, hashes.shape[1]), -1)
+            padded[:local_rows].copy_(hashes)
+            lookup_hashes = parallel.tp_group.all_gather(padded, dim=0)
+        elif local_rows == 0:
             return hidden
         table = self.multi_head_embedding
         if table.weight.numel() and hidden.is_cuda:
             x = hy4_flash_engram_lookup(
-                hashes,
+                lookup_hashes,
                 table.head_start,
                 self.local_heads,
                 table.vocab_start,
@@ -953,7 +975,7 @@ class FlashEngram(nn.Module):
                 self.lookup_gamma,
             )
         else:
-            x = self._lookup_eager(hashes, hidden.dtype)
+            x = self._lookup_eager(lookup_hashes, hidden.dtype)
         # The 4 key projections and the value projection share their input: one
         # GEMM and one all-reduce for all of them.
         if self._fused_kv is None:
@@ -964,6 +986,10 @@ class FlashEngram(nn.Module):
                 torch.cat([p.bias for p in self.key_projs] + [self.value_proj.bias]),
             )
         kv = _maybe_all_reduce(F.linear(x, *self._fused_kv))
+        if parallel.attn_dp_enabled:
+            if not local_rows:
+                return hidden
+            kv = kv.narrow(0, parallel.tp_group.rank_in_group * width, local_rows)
         if hidden.is_cuda:
             return hy4_flash_engram_combine(
                 kv,
@@ -1061,7 +1087,7 @@ class HYV4FlashAttention(HYV4Attention):
                 ),
             )
         # The sandwich norm needs the full sum before the post-projection norm.
-        self.o_proj.reduce_results = True
+        self.o_proj.reduce_results = get_parallel().attn_tp_size > 1
         if external_indexer is not None:
             self.indexer = external_indexer
         elif self.is_window_layer:
@@ -1104,6 +1130,10 @@ class HYV4FlashAttention(HYV4Attention):
         return out
 
 
+def _uses_compressed_tensors(quant_config) -> bool:
+    return quant_config is not None and quant_config.get_name() == "compressed_tensors"
+
+
 class HYV4FlashDenseMLP(DeepseekV2MLP):
     def __init__(self, config, quant_config, prefix):
         super().__init__(
@@ -1112,6 +1142,7 @@ class HYV4FlashDenseMLP(DeepseekV2MLP):
             config.hidden_act,
             quant_config=quant_config,
             prefix=prefix,
+            parallel_group="replicated" if get_parallel().attn_dp_enabled else "tp",
             reduce_results=True,
         )
         self.post_fc2_norm = (
@@ -1137,6 +1168,7 @@ class HYV4FlashMoE(nn.Module):
     def __init__(self, config, layer_id, quant_config, prefix):
         super().__init__()
         self.layer_id = layer_id
+        self.attention_dp = get_parallel().attn_dp_enabled
         self.routed_scaling_factor = config.routed_scaling_factor
         latent = config.routed_expert_hidden_size or config.hidden_size
         self.latent = latent
@@ -1159,6 +1191,10 @@ class HYV4FlashMoE(nn.Module):
             routing_method_type=RoutingMethodType.DeepSeekV3,
             swiglu_limit=config.swiglu_limit,
             prefix=f"{prefix}.experts",
+        )
+        self.scale_deepep_output = (
+            get_moe_a2a_backend().is_deepep()
+            and not self.experts.should_fuse_routed_scaling_factor_in_topk
         )
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
@@ -1198,9 +1234,12 @@ class HYV4FlashMoE(nn.Module):
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
             hidden_act=config.hidden_act,
-            quant_config=None,
+            quant_config=quant_config
+            if _uses_compressed_tensors(quant_config)
+            else None,
             reduce_results=False,
             prefix=f"{prefix}.shared_experts",
+            parallel_group="replicated" if self.attention_dp else "tp",
         )
         self.combine_output_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1213,20 +1252,29 @@ class HYV4FlashMoE(nn.Module):
         return self.combine_output_norm
 
     def forward(self, hidden_states, forward_batch=None, apply_out_norm=True):
-        if hidden_states.shape[0] == 0:
+        if hidden_states.shape[0]:
+            router_logits = self.gate(hidden_states)
+            topk_output = self.topk(hidden_states, router_logits)
+        elif self.attention_dp:
+            # DeepEP dispatch/combine is collective across active and idle ranks.
+            topk_output = self.topk.empty_topk_output(hidden_states.device)
+        else:
             return hidden_states
-        router_logits = self.gate(hidden_states)
-        topk_output = self.topk(hidden_states, router_logits)
         routed_input = hidden_states
         if self.routed_latent_down is not None:
             routed_input = self.routed_latent_down(hidden_states)[0]
         routed = self.experts(routed_input, topk_output)
-        # The replicated up projection is linear, so project each rank's partial
-        # latent sum and reduce it together with the shared expert's partial
-        # output: one all-reduce instead of two.
+        if hidden_states.shape[0] == 0:
+            return hidden_states
+        if self.scale_deepep_output:
+            routed.mul_(self.routed_scaling_factor)
         if self.routed_latent_up is not None:
             routed = self.routed_latent_up(routed)[0]
-        out = _maybe_all_reduce(routed + self.shared_experts(hidden_states))
+        out = routed + self.shared_experts(hidden_states)
+        # TP reduces both partial sums together. DeepEP has already combined
+        # routed tokens and the shared expert is replicated under attention DP.
+        if not self.attention_dp:
+            out = _maybe_all_reduce(out)
         if apply_out_norm and self.combine_output_norm is not None:
             out = self.combine_output_norm(out)
         return out
@@ -1249,7 +1297,11 @@ class HYV4FlashDecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         if config.mlp_layer_types[layer_id] == "dense":
-            self.mlp = HYV4FlashDenseMLP(config, None, f"{prefix}.mlp")
+            self.mlp = HYV4FlashDenseMLP(
+                config,
+                quant_config if _uses_compressed_tensors(quant_config) else None,
+                f"{prefix}.mlp",
+            )
         else:
             self.mlp = HYV4FlashMoE(config, layer_id, quant_config, f"{prefix}.mlp")
         self.hc_attn_layer = HYV4HCLayer(config, f"{prefix}.hc_attn_layer")
@@ -1302,7 +1354,7 @@ class HYV4FlashDecoderLayer(nn.Module):
         if pending is None:
             residual = self.hc_attn_layer.prepare_input(hidden_states)
             if self.engram_layer is not None:
-                residual = self.engram_layer(residual, engram_hashes)
+                residual = self.engram_layer(residual, engram_hashes, forward_batch)
             residual, x, post = self._ihc_pre(
                 self.hc_attn_layer, self.input_layernorm, residual
             )
@@ -1345,57 +1397,68 @@ class HYV4FlashModel(nn.Module):
         visual_token_ids: Optional[tuple[int, int]] = None,
     ):
         super().__init__()
-        if get_parallel().pp_group.world_size != 1:
-            raise ValueError("Hy4-Flash pipeline parallelism is not supported")
+        self.pp_group = get_parallel().pp_group
         self.config = config
-        self.start_layer = 0
-        self.end_layer = config.num_hidden_layers
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            prefix=f"{prefix}.embed_tokens",
-            **get_embedding_tp_kwargs(),
-        )
+        if self.pp_group.is_first_rank:
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                prefix=f"{prefix}.embed_tokens",
+                **get_embedding_tp_kwargs(),
+            )
+        else:
+            self.embed_tokens = PPMissingLayer()
         self.alt_stream = None
         self.rope_store = (
             _MRopePositionStore(config.mrope_section)
             if visual_token_ids is not None
             else None
         )
-        self.layers = nn.ModuleList(
-            HYV4FlashDecoderLayer(
+        self.layers, self.start_layer, self.end_layer = make_pp_layers(
+            config.num_hidden_layers,
+            lambda idx, prefix: HYV4FlashDecoderLayer(
                 config,
-                i,
+                idx,
                 quant_config,
-                f"{prefix}.layers.{i}",
+                prefix,
                 self.alt_stream,
                 rope_store=self.rope_store,
-            )
-            for i in range(config.num_hidden_layers)
+            ),
+            prefix=f"{prefix}.layers",
         )
         self.engram_hasher = None
         self.engram_index = {}
-        if config.engram_layer_ids:
+        for index, layer_number in enumerate(config.engram_layer_ids):
+            layer_id = layer_number - 1
+            if self.start_layer <= layer_id < self.end_layer:
+                self.engram_index[layer_id] = index
+                self.layers[layer_id].engram_layer = FlashEngram(
+                    config, layer_number, f"{prefix}.layers.{layer_id}.engram_layer"
+                )
+        if self.engram_index:
             self.engram_hasher = FlashEngramHasher(config)
             if visual_token_ids is not None:
                 self.engram_hasher.visual_token_ids = visual_token_ids
-            for index, layer_number in enumerate(config.engram_layer_ids):
-                layer = self.layers[layer_number - 1]
-                layer.engram_layer = FlashEngram(
-                    config,
-                    layer_number,
-                    f"{prefix}.layers.{layer_number - 1}.engram_layer",
-                )
-                self.engram_index[layer_number - 1] = index
-        self.hc_head = HYV4HCHeadLayer(config, f"{prefix}.hc_head")
-        self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        if self.pp_group.is_last_rank:
+            self.hc_head = HYV4HCHeadLayer(config, f"{prefix}.hc_head")
+            self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
     def forward(
-        self, input_ids, positions, forward_batch, input_embeds=None, mm_pad_ids=None
+        self,
+        input_ids,
+        positions,
+        forward_batch,
+        input_embeds=None,
+        mm_pad_ids=None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
-        hidden_states = (
-            self.embed_tokens(input_ids) if input_embeds is None else input_embeds
-        )
+        if self.pp_group.is_first_rank:
+            hidden_states = (
+                self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+            )
+        else:
+            assert pp_proxy_tensors is not None
+            hidden_states = pp_proxy_tensors["hidden_states"]
         if self.rope_store is not None and not forward_batch.forward_mode.is_idle():
             self.rope_store.write(positions, forward_batch.out_cache_loc)
         hashes = None
@@ -1403,12 +1466,13 @@ class HYV4FlashModel(nn.Module):
             hashes = self.engram_hasher(input_ids, forward_batch, mm_pad_ids)
         forward_batch.hy4f_layouts = {}
         zero_allocator = BumpAllocator(
-            buffer_size=2 * len(self.layers),
+            buffer_size=2 * (self.end_layer - self.start_layer),
             dtype=torch.float32,
             device=hidden_states.device,
         )
         pending = None
-        for i, layer in enumerate(self.layers):
+        for i in range(self.start_layer, self.end_layer):
+            layer = self.layers[i]
             layer_hashes = None
             if i in self.engram_index:
                 layer_hashes = hashes[:, self.engram_index[i]]
@@ -1421,6 +1485,8 @@ class HYV4FlashModel(nn.Module):
                 pending,
             )
         hidden_states = HYV4FlashDecoderLayer._finish_post(hidden_states, pending)
+        if not self.pp_group.is_last_rank:
+            return PPProxyTensors({"hidden_states": hidden_states})
         return self.hc_head(hidden_states, self.norm)
 
 
@@ -1442,6 +1508,7 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
         super().__init__()
         text_config = getattr(config, "text_config", config)
         self.config = text_config
+        self.enable_dequant_bf16 = _uses_compressed_tensors(quant_config)
         self.quant_config = quant_config
         self.pp_group = get_parallel().pp_group
         self.num_fused_shared_experts = 0
@@ -1465,14 +1532,20 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
             "model",
             visual_token_ids=self.visual_token_ids,
         )
-        self.lm_head = ParallelLMHead(
-            text_config.vocab_size,
-            text_config.hidden_size,
-            quant_config=None,
-            prefix="lm_head",
-            use_attn_tp_group=get_parallel().enable_dp_lm_head,
-        )
-        self.logits_processor = LogitsProcessor(text_config)
+        self.start_layer = self.model.start_layer
+        self.end_layer = self.model.end_layer
+        if self.pp_group.is_last_rank:
+            self.lm_head = ParallelLMHead(
+                text_config.vocab_size,
+                text_config.hidden_size,
+                quant_config=None,
+                prefix="lm_head",
+                use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            )
+            self.logits_processor = LogitsProcessor(text_config)
+        else:
+            self.lm_head = PPMissingLayer()
+
         self.dfly = None
         if get_spec().speculative_algorithm == "DFLY":
             from sglang.srt.models.hunyuan_v4_flash_dfly import HYV4FlashDFly
@@ -1480,12 +1553,26 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
             self.dfly = HYV4FlashDFly(
                 text_config,
                 parse_dfly_config(text_config, get_spec().speculative_num_draft_tokens),
-                quant_config,
+                # The W8A8 checkpoint stores the bundled DFly layers in BF16.
+                None if _uses_compressed_tensors(quant_config) else quant_config,
             )
             self.dfly.bind_target(self.model.embed_tokens, self.lm_head)
 
     @torch.no_grad()
-    def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwargs):
+    def forward(
+        self,
+        input_ids,
+        positions,
+        forward_batch,
+        input_embeds=None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        **kwargs,
+    ):
+        if forward_batch.forward_mode.is_idle():
+            input_ids = input_ids[:0]
+            positions = positions[:0]
+            if input_embeds is not None:
+                input_embeds = input_embeds[:0]
         mm_pad_ids = None
         if self.is_mrope_enabled:
             positions = forward_batch.mrope_positions
@@ -1503,8 +1590,15 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
                 multimodal_model=self,
             )
         hidden_states = self.model(
-            input_ids, positions, forward_batch, input_embeds, mm_pad_ids=mm_pad_ids
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds,
+            mm_pad_ids=mm_pad_ids,
+            pp_proxy_tensors=pp_proxy_tensors,
         )
+        if not self.pp_group.is_last_rank:
+            return hidden_states
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch
         )
@@ -1552,7 +1646,9 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
         return torch.cat(self.visual(pixel_values, grid_thw.tolist()), dim=0)
 
     def get_embed_and_head(self):
-        return self.model.embed_tokens.weight, self.lm_head.weight
+        embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
+        head = self.lm_head.weight if self.pp_group.is_last_rank else None
+        return embed, head
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         model = self.model
@@ -1575,6 +1671,10 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
                     continue
                 if name.startswith("model.mtp_layers."):
                     continue
+                if not self.pp_group.is_last_rank and name.startswith(
+                    ("lm_head.", "model.hc_head.")
+                ):
+                    continue
                 if ".engram_layer." in name:
                     self._load_engram(name, loaded_weight)
                     continue
@@ -1592,7 +1692,9 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
                 ):
                     name = name.removesuffix("_inv")
                 elif name.endswith(".weight_scale"):
-                    name += "_inv"
+                    name, loaded_weight = normalize_hyv4_weight_scale(
+                        name, loaded_weight, self.quant_config
+                    )
                 yield name, loaded_weight
 
         self.do_load_weights(mapped_weights())
@@ -1609,6 +1711,9 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
     def _load_engram(self, name: str, value: torch.Tensor):
         prefix, leaf = name.split(".engram_layer.", 1)
         layer_id = int(prefix.rsplit(".", 1)[1])
+        # Engram weights bypass the shared loader's PP layer filter.
+        if not self.start_layer <= layer_id < self.end_layer:
+            return
         engram = self.model.layers[layer_id].engram_layer
         if engram is None:
             raise ValueError(f"Undeclared Engram checkpoint weight: {name}")
