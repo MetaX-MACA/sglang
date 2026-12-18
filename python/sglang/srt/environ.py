@@ -972,6 +972,7 @@ class Envs:
     MX_FP8_MM_FORCE_DEEPGEMM = EnvBool(False)
     # Opt-in single-stream gate: disable the DSA indexer's alternate stream.
     MX_DISABLE_INDEXER_ALT_STREAM = EnvBool(False)
+    MX_INDEXER_CP_QUANT_BEFORE_GATHER = EnvBool(False)
     # Dedup the query-expanded tilelang decode/verify FP8 KV dequant to
     # one row per request (target-verify / draft-extend repeat each request's
     # shared top-k slots once per draft token).

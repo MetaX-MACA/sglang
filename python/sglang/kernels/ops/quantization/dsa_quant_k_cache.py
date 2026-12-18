@@ -350,6 +350,8 @@ def _act_quant_int8_kernel(
     N,
     group_size: tl.constexpr,
     round_scale: tl.constexpr,
+    y_row_stride: tl.constexpr,
+    scale_row_stride: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -400,16 +402,20 @@ def _act_quant_int8_kernel(
     y = tl.minimum(tl.maximum(y, int8_min), int8_max)
     y_int8 = y.to(tl.int8)
 
-    y_ptrs = Y_ptr + rows[:, None] * N + cols[None, :]
+    y_ptrs = Y_ptr + rows[:, None] * y_row_stride + cols[None, :]
     tl.store(y_ptrs, y_int8, mask=mask)
 
-    s_ptrs = S_ptr + rows * (N // group_size) + pid_n
+    s_ptrs = S_ptr + rows * scale_row_stride + pid_n
     tl.store(s_ptrs, scale, mask=rows < M)
 
 
 # launch
 def act_quant_int8(
-    x: torch.Tensor, block_size: int = 128, scale_fmt: Optional[str] = None
+    x: torch.Tensor,
+    block_size: int = 128,
+    scale_fmt: Optional[str] = None,
+    *,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Quantizes the input tensor `x` using block-wise quantization with Triton.
@@ -434,12 +440,16 @@ def act_quant_int8(
     x_flat = x.view(-1, N)
     M = x_flat.size(0)
 
-    y = torch.empty_like(x_flat, dtype=torch.int8)
-    y_flat = y.view(-1, N)
-    # scale shape
-    # s = torch.empty((*x.size()[:-1], N // block_size), dtype=torch.float32, device=x.device)
-    s = x.new_empty(*x.size()[:-1], N // block_size, dtype=torch.float32)
-    s_flat = s.view(-1, N // block_size)
+    if out is None:
+        y_flat = torch.empty_like(x_flat, dtype=torch.int8)
+        s_flat = x.new_empty((M, N // block_size), dtype=torch.float32)
+    else:
+        # The CP caller writes K and its scale into adjacent columns of one buffer.
+        y_flat, s_flat = out
+        assert y_flat.shape == (M, N) and y_flat.dtype == torch.int8
+        assert s_flat.shape == (M, N // block_size) and s_flat.dtype == torch.float32
+        assert y_flat.device == s_flat.device == x.device
+        assert y_flat.stride(-1) == s_flat.stride(-1) == 1
 
     BLOCK_M = 32
     BLOCK_N = block_size
@@ -453,12 +463,14 @@ def act_quant_int8(
         M=M,
         N=N,
         group_size=block_size,
-        round_scale=scale_fmt is not None,
+        round_scale=round_scale,
+        y_row_stride=y_flat.stride(0),
+        scale_row_stride=s_flat.stride(0),
         BLOCK_M=BLOCK_M,
         BLOCK_N=block_size,
         num_stages=0 if round_scale else 2,
     )
 
-    y = y.view(*x.shape)
-    s = s.view(*x.shape[:-1], N // block_size)
+    y = y_flat.view(*x.shape)
+    s = s_flat.view(*x.shape[:-1], N // block_size)
     return y, s

@@ -420,6 +420,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.index_cache_dtype = get_nsa_index_cache_dtype()
         self.fp8_cache = self.index_cache_dtype == "fp8"
         self.int8_cache = self.index_cache_dtype == "int8"
+        self.quantize_k_before_cp_gather = (
+            self.int8_cache and envs.MX_INDEXER_CP_QUANT_BEFORE_GATHER.get()
+        )
         if self.dsa_enable_prefill_cp:
             self.cp_size = get_parallel().attn_cp_size
         else:
@@ -1239,9 +1242,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # Gather the full key on alt_stream so the CP all-gather overlaps
             # with the query rotate above on the current stream.
             with torch.cuda.stream(self.alt_stream):
-                key = get_cp_strategy().materialize_full_indexer_k_cache(
-                    key, forward_batch
-                )
+                key = self._gather_indexer_k_cp(key, forward_batch)
             current_stream.wait_stream(self.alt_stream)
             return query, key, weights_raw
         else:
@@ -1250,8 +1251,44 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # allgather+rerrange
         if is_cp_active(forward_batch):
-            key = get_cp_strategy().materialize_full_indexer_k_cache(key, forward_batch)
+            key = self._gather_indexer_k_cp(key, forward_batch)
         return query, key, weights_raw
+
+    def _gather_indexer_k_cp(self, key, forward_batch):
+        """Return BF16 K, or an already quantized (K, scale) pair."""
+        strategy = get_cp_strategy()
+        if not (
+            self.quantize_k_before_cp_gather
+            and is_maca()
+            and _index_k_dcp()[0] == 1
+            and strategy.name == "interleave"
+            # All ranks must choose the same collective dtype for a short tail.
+            and forward_batch.attn_cp_metadata.total_seq_lens >= strategy.cp_size
+            and key.dtype == torch.bfloat16
+            and key.ndim == 2
+            and key.shape[0] > 0
+            and key.shape[1] == self.block_size == 128
+            and not _is_in_piecewise_or_breakable_cuda_graph()
+        ):
+            return strategy.materialize_full_indexer_k_cache(key, forward_batch)
+
+        from sglang.kernels.ops.quantization.dsa_quant_k_cache import act_quant_int8
+
+        # Pack one FP32 scale after each row of INT8 keys in a single collective.
+        key_bytes = key.shape[1] * torch.int8.itemsize
+        row_bytes = key_bytes + torch.float32.itemsize
+        packed = key.new_empty((key.shape[0], row_bytes), dtype=torch.uint8)
+        act_quant_int8(
+            key.contiguous(),
+            self.block_size,
+            self.scale_fmt,
+            out=(
+                packed[:, :key_bytes].view(torch.int8),
+                packed[:, key_bytes:].view(torch.float32),
+            ),
+        )
+        full = strategy.materialize_full_indexer_k_cache(packed, forward_batch)
+        return full[:, :key_bytes].view(torch.int8), full[:, key_bytes:].view(torch.float32)
 
     def _get_k_bf16(
         self,
@@ -2722,7 +2759,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self,
         forward_batch: ForwardBatch,
         layer_id: int,
-        key: torch.Tensor,
+        key: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         *,
         act_quant=None,  # fallback only
         out_cache_loc: Optional[torch.Tensor] = None,
@@ -2753,10 +2790,21 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         forward_batch: ForwardBatch,
         pool: DSATokenToKVPool,
         layer_id: int,
-        key: torch.Tensor,
+        key: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         act_quant,
         out_cache_loc: torch.Tensor,
     ) -> None:
+        if isinstance(key, tuple):
+            # Already quantized on the local shard. Keep pool-specific page routing.
+            k_int8, scale = key
+            pool.set_index_k_scale_buffer(
+                layer_id=layer_id,
+                loc=out_cache_loc.contiguous(),
+                index_k=k_int8,
+                index_k_scale=scale,
+            )
+            return
+
         dcp_size, dcp_rank = _index_k_dcp()
         if is_maca() and dcp_size > 1 and not (self.fp8_cache or self.int8_cache):
             raise ValueError(
