@@ -118,7 +118,10 @@ class QSATokenToKVPool(HybridLinearKVPool):
         quant_method=None,
         post_capture_active: bool = False,
         qsa_indexer_dtype: torch.dtype = torch.bfloat16,
+        qsa_dcp_size: int = 1,
     ):
+        if qsa_dcp_size < 1:
+            raise ValueError(f"QSA DCP size must be positive, got {qsa_dcp_size}")
         if page_size <= 1 or page_size % qsa_compress_ratio != 0:
             raise ValueError(
                 "compressed QSA requires a paged full-KV cache with the page "
@@ -179,14 +182,16 @@ class QSATokenToKVPool(HybridLinearKVPool):
             self.qsa_compressed_dtype,
             self.index_state_dtype,
         )
-        # KV sharding stripes the full K/V, but every rank compresses the whole
-        # chunk, so compressed keys stay replicated over the widened slot space.
+        # DCP and KV sharding stripe the full K/V, but every rank compresses the
+        # whole chunk. Index keys therefore retain the widened logical slots.
+        # A replicated draft already receives a widened pool size and uses 1.
         shard_size = (
             self.full_kv_pool.shard_size
             if isinstance(self.full_kv_pool, PageInterleaveKVPoolMixin)
             else 1
         )
-        state_size = (size + page_size) * shard_size
+        self.qsa_dcp_size = int(qsa_dcp_size)
+        state_size = (size + page_size) * shard_size * self.qsa_dcp_size
         # Compressed slots mirror the full-KV slot space 1:ratio; the "page"
         # seen by the scoring kernels is one full-KV page's worth of groups.
         self.qsa_compressed_page_size = page_size // self.qsa_compress_ratio

@@ -2948,6 +2948,9 @@ class KVCacheConfigurator:
                 qsa_token_topk=qsa_profile.budget,
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
+                qsa_dcp_size=(
+                    1 if self.is_draft_worker else get_parallel().attn_dcp_size
+                ),
             )
         if self.modelslim_cache_layout is not None:
             full_pool_class = partial(
@@ -3392,7 +3395,10 @@ class KVCacheConfigurator:
             # out of the budget at any fraction, so the fraction has to leave
             # room for them as well as for the weights.
             fixed_reservation_gb = (
-                mm_reservation_gb + linear_state_reservation_gb + draft_ring_gb + hyv4_dfly_buffer_gb
+                mm_reservation_gb
+                + linear_state_reservation_gb
+                + draft_ring_gb
+                + hyv4_dfly_buffer_gb
             )
             minimum_mem_fraction_static = (
                 1

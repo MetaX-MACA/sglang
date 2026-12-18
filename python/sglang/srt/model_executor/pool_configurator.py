@@ -649,12 +649,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             hf_config=model_config.hf_config,
             num_layers=num_layers,
             kv_shard_size=kvc.kv_shard_size,
+            dcp_size=1 if kvc.is_draft_worker else dcp_size,
         )
         return cell_size
 
     @staticmethod
     def _compute_qsa_cell_size(
-        *, hf_config, num_layers: int, kv_shard_size: int
+        *, hf_config, num_layers: int, kv_shard_size: int, dcp_size: int = 1
     ) -> int:
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,
@@ -669,14 +670,20 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         qsa_profile = parse_qsa_profile(hf_config)
         if qsa_profile is None:
             return 0
-        # Under KV sharding the compressed keys stay replicated over the
-        # N-times widened logical slot space (see QSATokenToKVPool).
-        return kv_shard_size * QSATokenToKVPool.qsa_bytes_per_token(
-            kv_heads=qsa_profile.kv_heads,
-            head_dim=qsa_profile.head_dim,
-            compress_ratio=qsa_profile.compress_ratio,
-            num_layers=num_layers,
-            compressed_dtype=resolve_qsa_indexer_dtype(get_model().qsa_indexer_dtype),
+        # Full K/V are sharded, while compressed index keys cover every logical
+        # slot. Draft sizing passes 1 here and widens the entire draft pool later.
+        return (
+            kv_shard_size
+            * dcp_size
+            * QSATokenToKVPool.qsa_bytes_per_token(
+                kv_heads=qsa_profile.kv_heads,
+                head_dim=qsa_profile.head_dim,
+                compress_ratio=qsa_profile.compress_ratio,
+                num_layers=num_layers,
+                compressed_dtype=resolve_qsa_indexer_dtype(
+                    get_model().qsa_indexer_dtype
+                ),
+            )
         )
 
     def _compute_dsa_indexer_cell_size(

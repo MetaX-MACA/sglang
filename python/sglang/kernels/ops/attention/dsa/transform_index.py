@@ -11,6 +11,13 @@ def transform_index_page_table_dcp_kernel(
     page_table_ptr,
     result_ptr,
     counts_ptr,
+    request_table,
+    request_ids,
+    seq_ids,
+    lengths,
+    TABLE_STRIDE: tl.constexpr,
+    TABLE_WIDTH: tl.constexpr,
+    TABLE_ROWS: tl.constexpr,
     row_stride: tl.constexpr,
     DCP_SIZE: tl.constexpr,
     DCP_RANK: tl.constexpr,
@@ -22,6 +29,15 @@ def transform_index_page_table_dcp_kernel(
     slots = tl.load(
         page_table_ptr + row * row_stride + offsets, mask=offsets < TOPK, other=-1
     )
+    if request_table is not None:
+        seq = tl.load(seq_ids + row)
+        req = tl.load(request_ids + seq).to(tl.int64)
+        length = tl.load(lengths + seq)
+        valid = (slots >= 0) & (slots < length) & (slots < TABLE_WIDTH)
+        valid = valid & (req >= 0) & (req < TABLE_ROWS)
+        slots = tl.load(
+            request_table + req * TABLE_STRIDE + slots, mask=valid, other=-1
+        ).to(tl.int32)
     owned = (slots >= 0) & (slots % DCP_SIZE == DCP_RANK)
     packed_offsets = tl.cumsum(owned.to(tl.int32), axis=0) - 1
     count = tl.sum(owned.to(tl.int32), axis=0)
@@ -34,17 +50,30 @@ def transform_index_page_table_dcp(
     page_table: torch.Tensor,
     dcp_size: int,
     dcp_rank: int,
+    *,
+    request_table=None,
+    request_ids=None,
+    seq_ids=None,
+    lengths=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_rows, topk = page_table.shape
-    result = torch.empty_like(page_table)
+    result = torch.empty_like(page_table, memory_format=torch.contiguous_format)
     counts = torch.empty(num_rows, dtype=torch.int32, device=page_table.device)
     if num_rows == 0 or topk == 0:
         return result, counts.zero_()
-    assert page_table.stride(1) == 1
+    # A singleton column can have any stride, even after contiguous().
+    assert topk == 1 or page_table.stride(1) == 1
     transform_index_page_table_dcp_kernel[(num_rows,)](
         page_table,
         result,
         counts,
+        request_table,
+        request_ids,
+        seq_ids,
+        lengths,
+        request_table.stride(0) if request_table is not None else 0,
+        request_table.shape[1] if request_table is not None else 0,
+        request_table.shape[0] if request_table is not None else 0,
         page_table.stride(0),
         DCP_SIZE=dcp_size,
         DCP_RANK=dcp_rank,

@@ -228,6 +228,8 @@ def _sparse_gqa_chunk_prefill(
     SLOT_INDICES: tl.constexpr,
     SPLIT_FP8: tl.constexpr = False,
     TRANSPOSE_PV: tl.constexpr = False,
+    lse=None,
+    RETURN_LSE: tl.constexpr = False,
 ):
     """One query row x one KV head group over its ``topk`` selected tokens.
 
@@ -308,8 +310,12 @@ def _sparse_gqa_chunk_prefill(
             scores = tl.dot(qs[i], keys, scores)
         scores = tl.where(valid[None, :], scores, -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
-        alpha = tl.math.exp2(max_value - next_max)
-        probabilities = tl.math.exp2(scores - next_max[:, None])
+        # A leading empty DCP tile must not evaluate -inf - -inf.
+        safe_max = next_max
+        if RETURN_LSE:
+            safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
+        alpha = tl.math.exp2(max_value - safe_max)
+        probabilities = tl.math.exp2(scores - safe_max[:, None])
         updated = ()
         for i in tl.static_range(PARTS):
             offs_d = tl.arange(0, TILE_D) + i * TILE_D
@@ -334,6 +340,19 @@ def _sparse_gqa_chunk_prefill(
         accumulators = updated
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
+    if RETURN_LSE:
+        # The running maximum uses log2 units; consumers merge natural-log LSE.
+        log_normalizer = tl.where(
+            normalizer > 0,
+            max_value * 0.6931471805599453 + tl.log(normalizer),
+            -float("inf"),
+        )
+        tl.store(
+            lse + query * (NUM_KV_HEADS * GROUP_SIZE) + group * GROUP_SIZE + offs_h,
+            log_normalizer,
+            mask=offs_h < GROUP_SIZE,
+        )
+        normalizer = tl.where(normalizer > 0, normalizer, 1.0)
     for i in tl.static_range(PARTS):
         offs_d = tl.arange(0, TILE_D) + i * TILE_D
         acc = accumulators[i]
@@ -604,13 +623,10 @@ def sparse_gqa_paged_prefill_triton(
     The slots are resolved in a pass of their own: looking them up inside the
     attention loop puts a second dependent load in front of every K/V load and
     made the kernel 1.5x slower."""
-    total_q, num_q_heads, head_dim = q.shape
-    num_kv_heads = k_cache.shape[1]
-    group_size = num_q_heads // num_kv_heads
+    total_q = q.shape[0]
     num_entries = cu_q.shape[0] - 1
-    out = torch.empty_like(q)
     if total_q == 0 or num_entries == 0:
-        return out
+        return torch.empty_like(q)
     indices = indices[:total_q]
     topk = indices.shape[-1]
     assert indices.ndim == 2 and indices.stride(-1) == 1
@@ -629,6 +645,34 @@ def sparse_gqa_paged_prefill_triton(
         BLOCK=triton.next_power_of_2(topk),
         num_warps=4,
     )
+    return _sparse_gqa_slots(
+        q, k_cache, v_cache, slots, cu_q, kv_lens, scale, max_q, is_prefill_cp=is_prefill_cp
+    )
+
+
+def _sparse_gqa_slots(
+    q,
+    k_cache,
+    v_cache,
+    slots,
+    cu_q,
+    kv_lens,
+    scale,
+    max_q,
+    *,
+    return_lse=False,
+    is_prefill_cp: bool = False,
+):
+    """Read physical slots directly. Empty DCP rows have zero mass."""
+    total_q, num_q_heads, head_dim = q.shape
+    num_kv_heads = k_cache.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    num_entries = cu_q.shape[0] - 1
+    topk = slots.shape[-1]
+    out = torch.empty_like(q, dtype=torch.float32 if return_lse else q.dtype)
+    lse = q.new_empty(q.shape[:2], dtype=torch.float32) if return_lse else None
+    if total_q == 0:
+        return (out, lse) if return_lse else out
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
     split_fp8 = (
@@ -672,9 +716,11 @@ def sparse_gqa_paged_prefill_triton(
         SPLIT_FP8=split_fp8,
         TRANSPOSE_PV=is_prefill_cp and _use_pcp_layout(q, k_cache, v_cache),
         num_warps=1 if split_fp8 else warps,
+        lse=lse,
+        RETURN_LSE=return_lse,
         num_stages=stages,
     )
-    return out
+    return (out, lse) if return_lse else out
 
 
 @triton.jit
@@ -699,10 +745,14 @@ def _fa2_valid_counts(
 
 
 @triton.jit
-def _fa2_prefix_sum(counts, cu_k, batch, BLOCK_B: tl.constexpr):
+def _fa2_prefix_sum(
+    counts, cu_k, batch, BLOCK_B: tl.constexpr, MIN_COUNT: tl.constexpr = 0
+):
     rows = tl.arange(0, BLOCK_B)
     valid_rows = rows < batch
     row_counts = tl.load(counts + rows, mask=valid_rows, other=0)
+    if MIN_COUNT:
+        row_counts = tl.where(valid_rows, tl.maximum(row_counts, MIN_COUNT), 0)
     tl.store(cu_k, 0)
     tl.store(cu_k + rows + 1, tl.cumsum(row_counts, 0), mask=valid_rows)
 
@@ -711,17 +761,11 @@ def qwen_sparse_fa2_cu_seqlens_triton(
     seq_lens, indices, counts, cu_k, batch, topk, block_b: Optional[int] = None
 ):
     block_b = block_b or triton.next_power_of_2(batch)
-    # One request per program: Triton caps a tile at 1M elements,
-    # which [next_pow2(topk), next_pow2(batch)] exceeds at topk=2051, batch=512.
-    _fa2_valid_counts[(batch,)](
-        seq_lens,
-        indices,
-        counts,
-        topk,
-        indices.stride(0),
-        BLOCK_TOPK=triton.next_power_of_2(topk),
-        num_warps=8,
-    )
+    # DCP supplies compact physical slots and their counts directly.
+    if seq_lens is not None:
+        # One request per program: Triton caps a tile at 1M elements,
+        # which [next_pow2(topk), next_pow2(batch)] exceeds at topk=2051, batch=512.
+        qwen_sparse_valid_counts_triton(seq_lens, indices, counts, batch, topk)
     # Prefix sum is only over the batch dimension and remains a small 1-D
     # tensor, including during CUDA graph capture.
     _fa2_prefix_sum[(1,)](
@@ -729,6 +773,7 @@ def qwen_sparse_fa2_cu_seqlens_triton(
         cu_k,
         batch,
         BLOCK_B=block_b,
+        MIN_COUNT=int(seq_lens is None),
         num_warps=8,
     )
 
@@ -749,6 +794,8 @@ def _compact_kv(
     dim: tl.constexpr,
     req_stride: tl.constexpr,
     idx_stride: tl.constexpr,
+    k_stride: tl.constexpr,
+    v_stride: tl.constexpr,
     pad_cols,
     BLOCK_TOPK: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -757,28 +804,35 @@ def _compact_kv(
     batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
     dims = tl.arange(0, BLOCK_D)
-    length = tl.load(seq_lens + batch)
-    req = tl.load(req_indices + batch)
     pack_start = tl.load(cu_k + batch)
     valid_count = tl.load(cu_k + batch + 1) - pack_start
     positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
-    valid = (cols < valid_count) & (positions >= 0) & (positions < length)
-    slots = tl.load(
-        req_to_token + req * req_stride + tl.where(valid, positions, 0),
-        mask=valid,
-        other=0,
-    )
+    valid = (cols < valid_count) & (positions >= 0)
+    if req_to_token is None:
+        # DCP already compacted physical slots. FA2 needs one zero KV for empty rows.
+        slots = positions
+    else:
+        length = tl.load(seq_lens + batch)
+        req = tl.load(req_indices + batch)
+        valid = valid & (positions < length)
+        slots = tl.load(
+            req_to_token + req * req_stride + positions, mask=valid, other=0
+        )
     # 64-bit element offsets: slot * heads * dim exceeds int32 once the pool holds
     # more than 2^31 / (heads * dim) tokens (~4.2M for 2 x 256), which an FP8 pool
     # on one GPU does reach.
-    src = slots.to(tl.int64)[:, None] * heads * dim + head * dim + dims[None, :]
+    slot = slots.to(tl.int64)[:, None]
+    src_k = slot * k_stride[0] + head * k_stride[1] + dims[None, :] * k_stride[2]
+    src_v = slot * v_stride[0] + head * v_stride[1] + dims[None, :] * v_stride[2]
     dst = (
         (pack_start + cols).to(tl.int64)[:, None] * heads * dim
         + head * dim
         + dims[None, :]
     )
     load_mask = valid[:, None] & (dims[None, :] < dim)
-    if ZERO_FILL:
+    if req_to_token is None:
+        store_mask = (cols < valid_count)[:, None] & (dims[None, :] < dim)
+    elif ZERO_FILL:
         # Strided (page-aligned) packing: the paged decode kernel reads whole pages,
         # so every slot in [valid_count, pad_cols) must hold zeros, never stale bytes.
         # `valid_count` here is the row's page-aligned stride, not its valid count, so
@@ -793,12 +847,12 @@ def _compact_kv(
     out_dtype = out_k.dtype.element_ty
     tl.store(
         out_k + dst,
-        tl.load(k + src, mask=load_mask, other=0.0).to(out_dtype),
+        tl.load(k + src_k, mask=load_mask, other=0.0).to(out_dtype),
         mask=store_mask,
     )
     tl.store(
         out_v + dst,
-        tl.load(v + src, mask=load_mask, other=0.0).to(out_dtype),
+        tl.load(v + src_v, mask=load_mask, other=0.0).to(out_dtype),
         mask=store_mask,
     )
 
@@ -863,13 +917,24 @@ def qwen_sparse_kv_extraction_compact_triton(
         topk,
         heads,
         dim,
-        req_to_token.stride(0),
+        req_to_token.stride(0) if req_to_token is not None else 0,
         indices.stride(0),
+        tuple(k.stride()),
+        tuple(v.stride()),
         num_cols,
         BLOCK_TOPK=block_topk,
         BLOCK_D=triton.next_power_of_2(dim),
         ZERO_FILL=zero_fill,
         num_warps=8,
+    )
+
+
+def sparse_gqa_dcp_attention_triton(q, k_cache, v_cache, local_slots, scale):
+    rows, width = local_slots.shape
+    cu_q = torch.arange(rows + 1, dtype=torch.int32, device=q.device)
+    lengths = torch.full((rows,), width, dtype=torch.int32, device=q.device)
+    return _sparse_gqa_slots(
+        q, k_cache, v_cache, local_slots, cu_q, lengths, scale, 1, return_lse=True
     )
 
 

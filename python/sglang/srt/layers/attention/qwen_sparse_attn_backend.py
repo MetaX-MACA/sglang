@@ -16,6 +16,9 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention.dsa.transform_index import (
+    transform_index_page_table_dcp,
+)
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -39,6 +42,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_kv_extraction_compact_triton,
     qwen_sparse_valid_counts_triton,
+    sparse_gqa_dcp_attention_triton,
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
     sparse_gqa_packed_decode_triton,
@@ -51,18 +55,48 @@ from sglang.srt.layers.cp.utils import (
     get_cp_strategy,
     is_cp_active,
 )
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
+from sglang.srt.layers.dcp.comm import (
+    cp_lse_ag_out_rs_mha,
+    cp_lse_ag_out_rs_mla,
+    dcp_a2a_lse_reduce,
+    dcp_collective_scope,
+)
+from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
+    KVWriteLoc,
+    MHATokenToKVPool,
+)
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_spec, get_stream
+from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import is_hip, is_npu, is_sm100_supported, is_sm120
+from sglang.srt.utils.device import is_maca
 
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
+
+
+def _valid_qsa_rows(q, layer, topk_indices):
+    q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+    num_output_rows = q.shape[0]
+    num_valid_rows = topk_indices.shape[0]
+    if num_valid_rows > num_output_rows:
+        raise ValueError(
+            "QSA top-k rows exceed query rows: "
+            f"topk={num_valid_rows}, query={num_output_rows}"
+        )
+    # DP attention may pad q beyond the indexer's query rows.
+    # The kernels see only valid rows; the output is zero-padded to q's row count.
+    return q[:num_valid_rows], num_output_rows
+
+
+def _gather_dcp_q(group, q):
+    with dcp_collective_scope(group, q):
+        return group.all_gather(q, dim=1).contiguous()
 
 
 def _flatten_qsa_kv_cache(cache: torch.Tensor, name: str) -> torch.Tensor:
@@ -323,7 +357,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         ] = {}
         self._cuda_graph_max_tokens = 0
         self._fa2_scratch: Dict[
-            Tuple[int, int, torch.dtype, torch.device],
+            Tuple[int, int, torch.dtype, torch.device, Optional[int]],
             Tuple[torch.Tensor, torch.Tensor],
         ] = {}
         self._graph_seq_lens = None
@@ -1493,7 +1527,10 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def _can_defer_block_expansion(self, forward_mode):
         return (
-            self._fused_kv_pool_eligible
+            (
+                getattr(self.token_to_kv_pool, "qsa_dcp_size", 1) > 1
+                or self._fused_kv_pool_eligible
+            )
             and self.qsa_profile is not None
             and self.compress_ratio == 4
             and self.qsa_profile.block_topk == 512
@@ -1598,74 +1635,85 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
-        if getattr(
-            forward_batch, "attn_cp_metadata", None
-        ) is not None and is_cp_active(forward_batch):
-            return self._forward_extend_cp(
-                q, k, v, layer, forward_batch, topk_indices, save_kv_cache
+        dcp_size = getattr(self.token_to_kv_pool, "qsa_dcp_size", 1)
+        if dcp_size == 1:
+            if getattr(
+                forward_batch, "attn_cp_metadata", None
+            ) is not None and is_cp_active(forward_batch):
+                return self._forward_extend_cp(
+                    q, k, v, layer, forward_batch, topk_indices, save_kv_cache
+                )
+            if save_kv_cache:
+                fused_output = self._try_fused_kv_attention(
+                    q, k, v, layer, forward_batch, topk_indices
+                )
+                if fused_output is not None:
+                    return fused_output
+                self.kv_layers.layer(layer.layer_id).store(
+                    layer, forward_batch.out_cache_loc, k, v
+                )
+            q, num_output_rows = _valid_qsa_rows(q, layer, topk_indices)
+            if self._is_speculative_paged_mode(forward_batch.forward_mode):
+                output = self._forward_paged_attention(
+                    q, layer, forward_batch, topk_indices
+                )
+                return self._pad_extend_output(output, num_output_rows)
+            if _is_npu or not q.is_cuda:
+                metadata = self._resolve_metadata(forward_batch)
+                slots = self._logical_to_physical(topk_indices, metadata)
+                cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+                attention = _npu_sparse_attention if _is_npu else qsa_sparse_attention
+                output = attention(q, cache.key(), cache.value(), slots, layer.scaling)
+                return self._pad_extend_output(output, num_output_rows)
+
+        # Verify has no CPU extend lengths and always reads the sharded cache.
+        fresh = False
+        if dcp_size == 1 or forward_batch.forward_mode.is_extend_without_speculative():
+            extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
+            sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
+            fresh = extend_lens == sequence_lens
+        if dcp_size > 1:
+            if not fresh:
+                return self._forward_dcp(
+                    q, k, v, layer, forward_batch, topk_indices, save_kv_cache
+                )
+            group = get_parallel().dcp_group
+            topk_indices, _ = self._prepare_dcp(
+                group, k, v, layer, forward_batch, topk_indices, save_kv_cache
             )
-        if save_kv_cache:
-            fused_output = self._try_fused_kv_attention(
-                q, k, v, layer, forward_batch, topk_indices
-            )
-            if fused_output is not None:
-                return fused_output
-            self.kv_layers.layer(layer.layer_id).store(
-                layer, forward_batch.out_cache_loc, k, v
-            )
-        q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
-        num_output_rows = q.shape[0]
-        num_valid_rows = topk_indices.shape[0]
-        if num_valid_rows > num_output_rows:
-            raise ValueError(
-                "QSA top-k rows exceed query rows: "
-                f"topk={num_valid_rows}, query={num_output_rows}"
-            )
-        # DP attention may pad q beyond the indexer's query rows.
-        # The kernels see only valid rows; the output is zero-padded to q's row count.
-        q = q[:num_valid_rows]
-        if self._is_speculative_paged_mode(forward_batch.forward_mode):
-            output = self._forward_paged_attention(
-                q, layer, forward_batch, topk_indices
-            )
-            return self._pad_extend_output(output, num_output_rows)
-        if _is_npu or not q.is_cuda:
-            metadata = self._resolve_metadata(forward_batch)
-            slots = self._logical_to_physical(topk_indices, metadata)
-            pool = self.token_to_kv_pool
-            if _is_npu:
-                attention = _npu_sparse_attention
-            else:
-                attention = qsa_sparse_attention
-            output = attention(
-                q,
-                pool.layer_router.read(layer.layer_id).key(),
-                pool.layer_router.read(layer.layer_id).value(),
-                slots,
-                layer.scaling,
-            )
-            return self._pad_extend_output(output, num_output_rows)
+            q, num_output_rows = _valid_qsa_rows(q, layer, topk_indices)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
-        extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
-        sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
-        prefix_lens = [
-            sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
-        ]
         cu_seqlens_q = F.pad(
             forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
             (1, 0),
         ).contiguous()
-        if not any(prefix_lens):
+        if fresh:
+            # Fresh prefill reads original K/V even when the persistent cache is FP8.
+            if dcp_size > 1:
+                rank = group.rank_in_group
+                kv_heads = layer.tp_k_head_num
+                k = k.reshape(-1, kv_heads, layer.qk_head_dim)
+                v = v.reshape(-1, layer.tp_v_head_num, layer.v_head_dim)
+                if kv_heads % dcp_size and dcp_size % kv_heads:
+                    # A TP slice crosses a GQA boundary. Compute all heads first.
+                    q = _gather_dcp_q(group, q)
+                else:
+                    first = rank * kv_heads // dcp_size
+                    heads = slice(first, first + max(1, kv_heads // dcp_size))
+                    k, v = k[:, heads], v[:, heads]
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
-                k[:num_valid_rows].contiguous(),
-                v[:num_valid_rows].contiguous(),
+                k[: q.shape[0]].contiguous(),
+                v[: q.shape[0]].contiguous(),
                 max(sequence_lens, default=1),
                 topk_indices,
                 cu_seqlens_q,
                 layer.scaling,
             )
+            if dcp_size > 1 and q.shape[1] != layer.tp_q_head_num:
+                start = rank * layer.tp_q_head_num
+                output = output[:, start : start + layer.tp_q_head_num]
             return self._pad_extend_output(output, num_output_rows)
 
         # Current-chunk K/V has already been committed to the cache above.
@@ -1893,7 +1941,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     @staticmethod
     def _pad_extend_output(output: torch.Tensor, num_rows: int) -> torch.Tensor:
-        output = output.reshape(output.shape[0], -1)
+        output = output.flatten(1)
         if output.shape[0] == num_rows:
             return output
         if output.shape[0] > num_rows:
@@ -1912,8 +1960,13 @@ class QwenSparseAttnBackend(AttentionBackend):
         head_dim: int,
         dtype: torch.dtype,
         device: torch.device,
+        *,
+        is_cuda_graph: bool,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        key = (num_kv_heads, head_dim, dtype, device)
+        # Graphs replay fixed addresses. Keep each captured capacity alive
+        # while allowing eager batches to grow their own reusable buffers.
+        graph_capacity = capacity if is_cuda_graph else None
+        key = (num_kv_heads, head_dim, dtype, device, graph_capacity)
         buffers = self._fa2_scratch.get(key)
         if buffers is None or buffers[0].shape[0] < capacity:
             shape = (capacity, num_kv_heads, head_dim)
@@ -1988,6 +2041,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer.shape[2],
             packed_dtype,
             k_buffer.device,
+            is_cuda_graph=metadata.is_cuda_graph,
         )
         if new_kv is not None:
             k, v, loc, width = new_kv
@@ -2094,6 +2148,10 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
+        if getattr(self.token_to_kv_pool, "qsa_dcp_size", 1) > 1:
+            return self._forward_dcp(
+                q, k, v, layer, forward_batch, topk_indices, save_kv_cache
+            )
         if save_kv_cache:
             fused_output = self._try_fused_kv_attention(
                 q, k, v, layer, forward_batch, topk_indices
@@ -2106,51 +2164,172 @@ class QwenSparseAttnBackend(AttentionBackend):
         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
         return self._forward_paged_attention(q, layer, forward_batch, topk_indices)
 
+    def _prepare_dcp(
+        self, group, k, v, layer, forward_batch, topk_indices, save_kv_cache
+    ):
+        """Write only owned KV rows and agree on indices for fresh and cached attention."""
+        if (
+            getattr(forward_batch, "attn_cp_metadata", None) is not None
+            and is_cp_active(forward_batch)
+        ) or self._kv_shard_pool is not None:
+            raise NotImplementedError(
+                "QSA DCP cannot be combined with prefill CP or KV sharding"
+            )
+        dcp_size = self.token_to_kv_pool.qsa_dcp_size
+        if save_kv_cache:
+            rank = group.rank_in_group
+            slots = forward_batch.out_cache_loc
+            self.kv_layers.layer(layer.layer_id).store(
+                layer,
+                KVWriteLoc(
+                    slots // dcp_size,
+                    physical=getattr(forward_batch, "out_cache_loc_is_physical", False),
+                ),
+                k.reshape(-1, layer.tp_k_head_num, layer.qk_head_dim),
+                v.reshape(-1, layer.tp_v_head_num, layer.v_head_dim),
+                dcp_kv_mask=(slots >= 0) & (slots % dcp_size == rank),
+            )
+        metadata = self._resolve_metadata(forward_batch)
+        # Replicated indexers can resolve tied scores differently. Every shard
+        # must attend to the same selection before its LSE can be merged.
+        with dcp_collective_scope(group, topk_indices):
+            topk_indices = group.all_gather(topk_indices.contiguous(), dim=0)[
+                : topk_indices.shape[0]
+            ]
+        # Exchange block IDs before expansion. Pending tokens use the live row lengths.
+        return self._expand_block_indices(topk_indices, metadata), metadata
+
+    def _forward_dcp(self, q, k, v, layer, batch, indices, save_kv_cache):
+        """Decode, verify and cached extend all read the same sharded KV layout."""
+        parallel = get_parallel()
+        group = parallel.dcp_group
+        topk_indices, metadata = self._prepare_dcp(
+            group, k, v, layer, batch, indices, save_kv_cache
+        )
+        q, num_output_rows = _valid_qsa_rows(q, layer, topk_indices)
+        rank = group.rank_in_group
+        dcp_size = self.token_to_kv_pool.qsa_dcp_size
+        if metadata.is_cuda_graph and topk_indices.is_cuda:
+            # Read live MTP rows and compact owner-local slots in the same kernel.
+            assert metadata.req_to_token.stride(1) == 1
+            assert metadata.token_to_batch_idx.numel() == q.shape[0]
+            local_slots, local_counts = transform_index_page_table_dcp(
+                topk_indices.contiguous(),
+                dcp_size,
+                rank,
+                request_table=metadata.req_to_token,
+                request_ids=metadata.row_req_pool_indices.contiguous(),
+                seq_ids=metadata.token_to_batch_idx.contiguous(),
+                lengths=metadata.sequence_lengths.contiguous(),
+            )
+        else:
+            slots = self._logical_to_physical(topk_indices, metadata)
+            local_slots, local_counts = transform_index_page_table_dcp(
+                slots.contiguous(), dcp_size, rank
+            )
+        # Q heads are contiguous TP slices. The DCP group shares its K/V heads,
+        # so concatenating Q in rank order preserves the model's GQA mapping.
+        q = _gather_dcp_q(group, q.contiguous())
+        output, lse = self._forward_paged_attention(
+            q, layer, batch, local_slots, local_counts=local_counts, metadata=metadata
+        )
+        comm_backend = parallel.dcp_comm_backend
+        if comm_backend in ("a2a", "fi_a2a"):
+            # Exchange partial output and FP32 LSE together using the shared
+            # DCP implementation. It returns the local TP heads in [B, H, D].
+            output = dcp_a2a_lse_reduce(
+                output.to(q.dtype),
+                lse,
+                group,
+                is_lse_base_on_e=True,
+                comm_backend=comm_backend,
+            )
+        elif is_maca() and dcp_size & (dcp_size - 1) == 0:
+            # Reuse the existing fused LSE correction + head reduce-scatter.
+            # It returns head-major output and requires the FA2 natural-log LSE.
+            # The correction kernel uses tl.arange over the group, so retain
+            # the general merge below for non-power-of-two DCP sizes.
+            output = cp_lse_ag_out_rs_mla(
+                output.float().nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0),
+                lse,
+                group,
+                is_lse_base_on_e=True,
+            )
+            output = output.transpose(0, 1).to(
+                q.dtype, memory_format=torch.contiguous_format
+            )
+        else:
+            output = cp_lse_ag_out_rs_mha(output.float(), lse, group).to(q.dtype)
+        return self._pad_extend_output(output, num_output_rows)
+
     def _forward_paged_attention(
         self,
         q: torch.Tensor,
         layer,
         forward_batch,
         topk_indices: torch.Tensor,
-    ) -> torch.Tensor:
-        pool = self.token_to_kv_pool
-        k_buffer = pool.layer_router.read(layer.layer_id).key()
-        v_buffer = pool.layer_router.read(layer.layer_id).value()
-        metadata = self._resolve_metadata(forward_batch)
-        topk_indices = self._expand_block_indices(topk_indices, metadata)
-        if _is_npu or not q.is_cuda:
-            slots = self._logical_to_physical(topk_indices, metadata)
-            if _is_npu:
-                attention = _npu_sparse_attention
-            else:
-                attention = qsa_sparse_attention
-            output = attention(q, k_buffer, v_buffer, slots, layer.scaling)
-            return output.reshape(q.shape[0], -1)
+        *,
+        local_counts: Optional[torch.Tensor] = None,
+        metadata: Optional[QwenSparseAttnMetadata] = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """DCP passes compact physical slots and needs the partial output and LSE."""
+        cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+        k_buffer, v_buffer = cache.key(), cache.value()
+        if metadata is None:
+            metadata = self._resolve_metadata(forward_batch)
+        dcp = local_counts is not None
+        if dcp:
+            if not is_maca():
+                return sparse_gqa_dcp_attention_triton(
+                    q, k_buffer, v_buffer, topk_indices, layer.scaling
+                )
+            if not topk_indices.numel():
+                return torch.zeros_like(q), q.new_full(
+                    q.shape[:2], -torch.inf, dtype=torch.float32
+                )
+            sequence_lens = req_to_token = req_indices = None
+        else:
+            topk_indices = self._expand_block_indices(topk_indices, metadata)
+            if _is_npu or not q.is_cuda:
+                slots = self._logical_to_physical(topk_indices, metadata)
+                attention = _npu_sparse_attention if _is_npu else qsa_sparse_attention
+                output = attention(q, k_buffer, v_buffer, slots, layer.scaling)
+                return output.reshape(q.shape[0], -1)
 
-        topk_indices = topk_indices.to(torch.int32).contiguous()
-        trtllm_decode = _resolve_trtllm_sparse_decode()
-        if trtllm_decode is not None:
-            return self._forward_trtllm_sparse(
-                q,
-                k_buffer,
-                v_buffer,
-                layer,
-                forward_batch,
-                metadata,
-                topk_indices,
-                trtllm_decode,
-            )
+            topk_indices = topk_indices.to(torch.int32).contiguous()
+            trtllm_decode = _resolve_trtllm_sparse_decode()
+            if trtllm_decode is not None:
+                return self._forward_trtllm_sparse(
+                    q,
+                    k_buffer,
+                    v_buffer,
+                    layer,
+                    forward_batch,
+                    metadata,
+                    topk_indices,
+                    trtllm_decode,
+                )
+
+            sequence_lens = metadata.sequence_lengths
+            req_to_token = self.req_to_token_pool.req_to_token
+            req_indices = metadata.row_req_pool_indices
+            if req_indices is None:
+                req_indices = forward_batch.req_pool_indices
 
         batch, topk = topk_indices.shape
-        sequence_lens = metadata.sequence_lengths
+        valid_counts = local_counts
+        if not dcp:
+            valid_counts = (
+                metadata.fa2_valid_counts
+                if metadata.is_cuda_graph
+                else torch.empty(batch, dtype=torch.int32, device=q.device)
+            )
         if metadata.is_cuda_graph:
-            valid_counts = metadata.fa2_valid_counts
             cu_seqlens_k = metadata.fa2_cu_seqlens_k
             cu_seqlens_q = metadata.fa2_cu_seqlens_q
             if valid_counts is None or cu_seqlens_k is None or cu_seqlens_q is None:
                 raise RuntimeError("QSA CUDA graph FA2 metadata is incomplete")
         else:
-            valid_counts = torch.empty(batch, dtype=torch.int32, device=q.device)
             cu_seqlens_k = torch.empty(batch + 1, dtype=torch.int32, device=q.device)
             cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
         qwen_sparse_fa2_cu_seqlens_triton(
@@ -2162,26 +2341,21 @@ class QwenSparseAttnBackend(AttentionBackend):
             topk,
         )
         scratch_capacity = (
-            self._cuda_graph_max_tokens * topk
-            if metadata.is_cuda_graph
-            else batch * topk
-        )
+            self._cuda_graph_max_tokens if metadata.is_cuda_graph else batch
+        ) * topk
         packed_k, packed_v = self._get_fa2_scratch(
             scratch_capacity,
             k_buffer.shape[1],
             k_buffer.shape[2],
             q.dtype,
             k_buffer.device,
+            is_cuda_graph=metadata.is_cuda_graph,
         )
         qwen_sparse_kv_extraction_compact_triton(
             k_buffer,
             v_buffer,
-            self.req_to_token_pool.req_to_token,
-            (
-                metadata.row_req_pool_indices
-                if metadata.row_req_pool_indices is not None
-                else forward_batch.req_pool_indices
-            ),
+            req_to_token,
+            req_indices,
             topk_indices,
             sequence_lens,
             cu_seqlens_k,
@@ -2190,7 +2364,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
-        if is_hip():
+        if not dcp and is_hip():
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)
@@ -2219,8 +2393,20 @@ class QwenSparseAttnBackend(AttentionBackend):
             max_seqlen_q=1,
             max_seqlen_k=topk,
             softmax_scale=layer.scaling,
-            causal=True,
+            causal=not dcp,
+            **({"return_attn_probs": True, "dropout_p": 0.0} if dcp else {}),
         )
+        if dcp:
+            # Empty shards use one dummy KV for FA2 and zero weight in the merge.
+            output, lse, _ = output
+            empty = local_counts == 0
+            output.masked_fill_(empty[:, None, None], 0)
+            lse = (
+                lse.transpose(0, 1)
+                .contiguous()
+                .masked_fill_(empty[:, None], -torch.inf)
+            )
+            return output, lse
         return output.reshape(q.shape[0], -1)
 
 
