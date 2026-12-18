@@ -192,3 +192,58 @@ class IndexKeyCache:
         data_lens = [self.buffer[i].nbytes for i in range(layer_num)]
         item_lens = [self._item_len(i) for i in range(layer_num)]
         return data_ptrs, data_lens, item_lens
+
+
+class IndexPoolTail:
+    """Per-request group members awaiting pooling, independent of KV page IDs.
+
+    Positions and keys use the same ring. The extra verify slots protect the
+    committed prefix when a speculative step rolls back to any accepted length.
+    """
+
+    @staticmethod
+    def bytes_per_slot(head_dim: int) -> int:
+        return head_dim * torch.bfloat16.itemsize + 3 * torch.int32.itemsize
+
+    def __init__(
+        self, pool: DSATokenToKVPool, layer_ids: list[int], num_rows: int, ratio: int
+    ):
+        self.ratio = ratio
+        self.width = ratio + pool.tail_extra_slots
+        self.layer_ids = tuple(layer_ids)
+        shape = (len(layer_ids), num_rows, self.width)
+        with (
+            pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
+            torch.cuda.use_mem_pool(pool.custom_mem_pool)
+            if pool.custom_mem_pool is not None
+            else nullcontext(),
+        ):
+            self.keys = torch.zeros(
+                (*shape, pool.index_head_dim), device=pool.device, dtype=torch.bfloat16
+            )
+            self.positions = torch.zeros(
+                (*shape, 3), device=pool.device, dtype=torch.int32
+            )
+
+    def layer(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        i = self.layer_ids.index(layer_id)
+        return self.keys[i], self.positions[i]
+
+    def state_buf_infos(self):
+        # PP stages may own discontiguous layers. Keys and XYZ share layer IDs.
+        buffers = [*self.keys.unbind(), *self.positions.unbind()]
+        return (
+            [b.data_ptr() for b in buffers],
+            [b.nbytes for b in buffers],
+            [b.stride(0) * b.element_size() for b in buffers],
+        )
+
+    def cpu_copy(self, row: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.keys[:, row].to("cpu", copy=True), self.positions[:, row].to(
+            "cpu", copy=True
+        )
+
+    def load_cpu_copy(self, row: int, saved: tuple[torch.Tensor, torch.Tensor]) -> None:
+        keys, positions = saved
+        self.keys[:, row].copy_(keys)
+        self.positions[:, row].copy_(positions)

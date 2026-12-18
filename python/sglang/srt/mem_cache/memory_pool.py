@@ -86,7 +86,7 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
-from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
+from sglang.srt.mem_cache.index_key_cache import IndexKeyCache, IndexPoolTail
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
@@ -6116,6 +6116,45 @@ class DSATokenToKVPool(MLATokenToKVPool):
             for scales in self.index_key_cache.scale_buffer:
                 kv_size_bytes += get_tensor_size_bytes(scales)
         return kv_size_bytes
+
+
+class IndexPoolDSATokenToKVPool(DSATokenToKVPool):
+    """Paged DSA index keys plus a small ring for unfinished pooling groups."""
+
+    def __init__(
+        self, *args, index_pool_layers, index_pool_ratio, max_running_requests, **kwargs
+    ):
+        self.index_tail = None
+        super().__init__(*args, max_running_requests=max_running_requests, **kwargs)
+        self.index_tail = IndexPoolTail(
+            self, index_pool_layers, max_running_requests, index_pool_ratio
+        )
+        self.mem_usage = self.get_kv_size_bytes() / GB
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        result = super().get_cpu_copy(indices, mamba_indices, req_pool_index)
+        if req_pool_index is not None:
+            result["index_tail"] = self.index_tail.cpu_copy(req_pool_index)
+        return result
+
+    def load_cpu_copy(
+        self, kv_cache_cpu_dict, indices, mamba_indices=None, req_pool_index=None
+    ):
+        super().load_cpu_copy(kv_cache_cpu_dict, indices, mamba_indices, req_pool_index)
+        if req_pool_index is not None:
+            self.index_tail.load_cpu_copy(
+                req_pool_index, kv_cache_cpu_dict["index_tail"]
+            )
+
+    def _clear_buffers(self):
+        super()._clear_buffers()
+        self.index_tail = None
+
+    def get_kv_size_bytes(self):
+        size = super().get_kv_size_bytes()
+        if self.index_tail is not None:
+            size += self.index_tail.keys.nbytes + self.index_tail.positions.nbytes
+        return size
 
 
 def move_kv_cache_native(

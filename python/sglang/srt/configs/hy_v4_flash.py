@@ -264,6 +264,13 @@ class HYV4FlashTextConfig(PretrainedConfig):
             SPARSE_ATTENTION if kind in _SPARSE_ALIASES else kind
             for kind in (layer_types or [SPARSE_ATTENTION] * num_hidden_layers)
         ]
+        self.hybrid_layer_pattern = [
+            int(kind == SLIDING_ATTENTION) for kind in self.layer_types
+        ]
+        self.is_hybrid_swa = (
+            SLIDING_ATTENTION in self.layer_types
+            and SPARSE_ATTENTION in self.layer_types
+        )
         self.indexer_types = indexer_types or ["full"] * num_hidden_layers
         # Per-layer-type rope; ``rope_parameters`` stays flat (the sparse layers'
         # values) for engine helpers that expect a single rope config.

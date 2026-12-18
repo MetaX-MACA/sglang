@@ -1617,13 +1617,17 @@ def append_state_component(
 
 
 def get_dsa_tail_state_indices(pool, req_pool_idx: int, seq_len: int) -> List[int]:
-    if getattr(pool, "use_dsa", False):
-        pool = pool.full_kv_pool
-    if not pool.kpool_use_compress:
+    pool = getattr(pool, "full_kv_pool", pool)
+    tail = getattr(pool, "index_tail", None)
+    if tail is not None:
+        # IndexPool groups keys without changing the physical DSA page size.
+        pool_size, tail_size = tail.ratio, tail.width
+    elif pool.kpool_use_compress:
+        pool_size = int(pool.index_kpool)
+        tail_size = pool_size + int(getattr(pool, "tail_extra_slots", 0))
+    else:
         return []
 
-    pool_size = int(pool.index_kpool)
-    tail_size = pool_size + int(getattr(pool, "tail_extra_slots", 0))
     if pool_size <= 1 or tail_size < pool_size:
         raise ValueError(
             "DSA kpool-compress requires pool_size > 1 and "
@@ -1652,7 +1656,14 @@ def slice_dsa_tail_dst_ptrs_for_pp(
     dst_ptrs: List[int],
     start_layer: int,
     end_layer: Optional[int],
+    src_layer_ids: Optional[List[int]] = None,
+    dst_layer_ids: Optional[List[int]] = None,
 ) -> List[int]:
+    if src_layer_ids or dst_layer_ids:
+        pairs = build_transfer_entry_pairs(
+            src_layer_ids or [], dst_layer_ids or [], len(src_ptrs), len(dst_ptrs)
+        )
+        return [dst_ptrs[j] for _, j in pairs]
     if len(src_ptrs) == len(dst_ptrs):
         return list(dst_ptrs)
     if len(src_ptrs) % 2 != 0 or len(dst_ptrs) % 2 != 0:

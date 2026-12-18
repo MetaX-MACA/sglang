@@ -269,8 +269,12 @@ def _decode_update_kernel(
     pages_ptr,  # [R, NP] int32 64-token page table (row r is request r)
     pages_stride,
     num_pages,
-    raw_ptr,  # [slots, 128] bf16 raw keys
-    raw_slots,
+    raw_ptr,  # [request, ring, 128] bf16 raw keys
+    req_ptr,
+    pos_ptr,
+    pos_stride_r,
+    pos_stride_a,
+    RING: tl.constexpr,
     wv_ptr,
     wg_ptr,
     ape_ptr,
@@ -278,7 +282,7 @@ def _decode_update_kernel(
     inv_freq_ptr,
     buf_ptr,
     buf_page_stride,
-    xyz_ptr,  # [slots, 3] int32 MRoPE positions per KV slot (MROPE only)
+    xyz_ptr,  # [request, ring, 3] int32 MRoPE positions
     eps,
     RATIO: tl.constexpr,
     PAGE: tl.constexpr,
@@ -293,29 +297,34 @@ def _decode_update_kernel(
     x = tl.load(key_ptr + r * key_stride + d).to(tl.float32)
     w = tl.load(key_norm_ptr + d).to(tl.float32)
     key = x * tl.rsqrt(tl.sum(x * x, axis=0) / 128 + key_eps) * w
-    slot = tl.load(out_loc_ptr + r).to(tl.int64)
-    slot = tl.minimum(tl.maximum(slot, 0), raw_slots - 1)
-    tl.store(raw_ptr + slot * 128 + d, key.to(tl.bfloat16))
     pos = tl.load(seqlen_ptr + r).to(tl.int64) - 1
-    if (pos >= 0) & (pos % RATIO == RATIO - 1):
+    req = tl.load(req_ptr + r).to(tl.int64)
+    if (req <= 0) | (pos < 0) | (tl.load(out_loc_ptr + r) <= 0):
+        return
+    slot = req * RING + pos % RING
+    tl.store(raw_ptr + slot * 128 + d, key.to(tl.bfloat16))
+    if MROPE:
+        for axis in tl.static_range(3):
+            coord = tl.load(pos_ptr + r * pos_stride_r + axis * pos_stride_a)
+            tl.store(xyz_ptr + slot * 3 + axis, coord)
+    if pos % RATIO == RATIO - 1:
         # The other threads re-read this row's key from global memory.
         tl.debug_barrier()
         rows = tl.arange(0, 16)
         live = rows < RATIO
         first = pos - (RATIO - 1)
         tok = first + tl.where(live, rows, 0)
+        slots = req * RING + tok % RING
         page = tl.load(
-            pages_ptr + r * pages_stride + tl.minimum(tok // 64, num_pages - 1),
-            mask=live,
-            other=0,
+            pages_ptr + r * pages_stride + tl.minimum(first // 64, num_pages - 1)
         ).to(tl.int64)
-        slots = tl.minimum(tl.maximum(page * 64 + tok % 64, 0), raw_slots - 1)
-        dst = tl.sum(tl.where(rows == 0, slots, 0), axis=0)
+        dst = page * 64 + first % 64
         if MROPE:
+            base = (req * RING + first % RING) * 3
             rope_pos = _mrope_positions(
-                tl.load(xyz_ptr + dst * 3),
-                tl.load(xyz_ptr + dst * 3 + 1),
-                tl.load(xyz_ptr + dst * 3 + 2),
+                tl.load(xyz_ptr + base),
+                tl.load(xyz_ptr + base + 1),
+                tl.load(xyz_ptr + base + 2),
                 S1,
                 S2,
             )
@@ -355,7 +364,10 @@ def indexpool_decode_update(
     inv_freq,
     index_buf,
     page_size,
-    rope_xyz=None,
+    *,
+    req_indices,
+    positions,
+    rope_xyz,
     mrope_section=None,
 ):
     """Decode step of the IndexPool cache: RMSNorm + store of each row's raw key,
@@ -363,7 +375,7 @@ def indexpool_decode_update(
 
     raw_key_proj: [R, 128] bf16 (row stride free); seq_lens: [R] int32 including
     this token; pages: [R, NP] int32 64-token page table. With MRoPE, rope_xyz
-    [slots, 3] int32 holds each KV slot's (t, h, w) position."""
+    [requests, ring, 3] holds the logical positions of the pending keys."""
     rows = raw_key_proj.shape[0]
     if rows == 0:
         return
@@ -380,7 +392,11 @@ def indexpool_decode_update(
         pages.stride(0),
         pages.shape[1],
         raw_keys,
-        raw_keys.shape[0],
+        req_indices,
+        positions,
+        positions.stride(0) if mrope else 0,
+        positions.stride(1) if mrope else 0,
+        raw_keys.shape[1],
         wv_t,
         wg_t,
         ape,
@@ -789,6 +805,7 @@ def _window_kernel(
     pages_ptr,
     row_batch_ptr,
     offset_ptr,
+    full_to_swa_ptr,
     out_ptr,
     pages_stride,
     num_pages,
@@ -812,10 +829,14 @@ def _window_kernel(
             tl.int64
         )
         val = page * 64 + tok % 64
+        if full_to_swa_ptr is not None:
+            val = tl.load(full_to_swa_ptr + val, mask=valid & (page >= 0), other=-1)
     tl.store(out_ptr + r * TOPK + cols, tl.where(valid, val, -1).to(tl.int32))
 
 
-def window_indices(positions, pages, row_to_batch, ragged_offsets, window, topk):
+def window_indices(
+    positions, pages, row_to_batch, ragged_offsets, window, topk, *, full_to_swa=None
+):
     assert window <= topk, f"window {window} exceeds topk {topk}"
     rows = positions.shape[0]
     out = torch.empty((rows, topk), dtype=torch.int32, device=positions.device)
@@ -827,6 +848,7 @@ def window_indices(positions, pages, row_to_batch, ragged_offsets, window, topk)
         pages,
         row_to_batch,
         ragged_offsets if ragged else positions,
+        full_to_swa,
         out,
         pages.stride(0),
         pages.shape[1],

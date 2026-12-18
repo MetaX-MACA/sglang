@@ -71,10 +71,12 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+from sglang.srt.mem_cache.index_key_cache import IndexPoolTail
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     HybridLinearKVPool,
     HybridReqToTokenPool,
+    IndexPoolDSATokenToKVPool,
     KVCache,
     MHATokenToKVPool,
     MHATokenToKVPoolMXFP8,
@@ -137,6 +139,20 @@ from sglang.srt.utils.device import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _get_index_pool_layers(kvc: KVCacheConfigurator) -> Optional[list[int]]:
+    """Global IDs of this pipeline stage's layers with grouped index keys."""
+    config = kvc.model_config.hf_config
+    if getattr(config, "model_type", None) != "hy_v4_flash":
+        return None
+    from sglang.srt.configs.hy_v4_flash import SPARSE_ATTENTION
+
+    return [
+        i
+        for i in range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
+        if config.text_config.layer_types[i] == SPARSE_ATTENTION
+    ]
 
 
 def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
@@ -257,6 +273,7 @@ MAMBA_CACHE_BASE_RATIO_DROP_ON_SKIP = 1
 MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_BUFFER = 1
 
 MIN_DEFAULT_MAX_RUNNING_REQUESTS = 2048
+MAX_AUTO_RUNNING_REQUESTS = 4096
 
 
 def _pp_local_per_request_bytes(
@@ -1911,6 +1928,7 @@ class KVCacheConfigurator:
                 )
         elif self.use_mla_backend and self.is_hybrid_swa:
             token_to_kv_pool = self._build_hybrid_mla_swa_kv_pool(
+                max_running_requests=req_to_token_pool.req_to_token.shape[0],
                 full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                 swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
                 is_dsa_model=is_dsa_model,
@@ -2516,6 +2534,14 @@ class KVCacheConfigurator:
             PoolCls = LayerSplitDSATokenToKVPool
             pool_kwargs["layer_shard_rank"] = dsa_cp_layer_shard_rank
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
+        elif (layers := _get_index_pool_layers(self)) is not None:
+            PoolCls = IndexPoolDSATokenToKVPool
+            pool_kwargs.update(
+                index_pool_layers=layers,
+                index_pool_ratio=(
+                    self.model_config.hf_config.text_config.compressed_indexer_compress_ratio
+                ),
+            )
         else:
             PoolCls = dsa_pool_class
         if self.loc_space_scale > 1:
@@ -2559,6 +2585,7 @@ class KVCacheConfigurator:
     def _build_hybrid_mla_swa_kv_pool(
         self,
         *,
+        max_running_requests: int,
         full_max_total_num_tokens: int,
         swa_max_total_num_tokens: int,
         is_dsa_model: bool,
@@ -2591,6 +2618,16 @@ class KVCacheConfigurator:
                 ),
                 use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             )
+            if (layers := _get_index_pool_layers(self)) is not None:
+                full_pool_class = IndexPoolDSATokenToKVPool
+                full_pool_kwargs.update(
+                    index_pool_layers=layers,
+                    index_pool_ratio=(
+                        self.model_config.hf_config.text_config.compressed_indexer_compress_ratio
+                    ),
+                    max_running_requests=max_running_requests,
+                    tail_extra_slots=max_speculative_num_draft_tokens() or 0,
+                )
 
         return SWAKVPool(
             size=full_max_total_num_tokens,
@@ -3006,6 +3043,26 @@ class KVCacheConfigurator:
         )
         return ring_bytes
 
+    def _index_pool_tail_bytes(self) -> int:
+        layers = _get_index_pool_layers(self)
+        if not layers:
+            return 0
+        config = self.model_config.hf_config
+        width = config.text_config.compressed_indexer_compress_ratio + (
+            max_speculative_num_draft_tokens() or 0
+        )
+        # When concurrency is automatic, reserve its upper bound until sizing.
+        requested = get_schedule().max_running_requests
+        running = (
+            max(1, requested // self.attn_dp_size)
+            if requested is not None
+            else MAX_AUTO_RUNNING_REQUESTS
+        )
+        rows = self._req_pool_rows(running) + self._req_pool_pre_alloc_size() + 1
+        return len(layers) * rows * width * IndexPoolTail.bytes_per_slot(
+            get_dsa_index_head_dim(config)
+        )
+
     def _hyv4_dfly_buffer_bytes(self) -> int:
         if self.is_draft_worker or not self.spec_algorithm.is_dfly():
             return 0
@@ -3387,7 +3444,8 @@ class KVCacheConfigurator:
             rest_memory = after_linear_state
         draft_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
         hyv4_dfly_buffer_gb = self._hyv4_dfly_buffer_bytes() / (1 << 30)
-        rest_memory -= draft_ring_gb + hyv4_dfly_buffer_gb
+        index_tail_gb = self._index_pool_tail_bytes() / (1 << 30)
+        rest_memory -= draft_ring_gb + hyv4_dfly_buffer_gb + index_tail_gb
 
         # Fixed post-loading allocations also count against the static budget.
         if rest_memory <= 0:
@@ -3399,6 +3457,7 @@ class KVCacheConfigurator:
                 + linear_state_reservation_gb
                 + draft_ring_gb
                 + hyv4_dfly_buffer_gb
+                + index_tail_gb
             )
             minimum_mem_fraction_static = (
                 1
@@ -3431,6 +3490,7 @@ class KVCacheConfigurator:
                 f"linear-state/replay reservation={linear_state_reservation_gb:.3f} GiB, "
                 f"draft KV ring={draft_ring_gb:.3f} GiB, "
                 f"DFLY buffers={hyv4_dfly_buffer_gb:.3f} GiB, "
+                f"index tail={index_tail_gb:.3f} GiB, "
                 f"remaining KV budget={rest_memory:.3f} GiB. {advice}"
             )
 
@@ -3511,7 +3571,9 @@ class KVCacheConfigurator:
             return min(self._unified_sized.max_running_requests, token_capacity // 2)
         # Estimate pool size (used as upper bound when user specifies max_running_requests)
         estimated = int(token_capacity / self.model_config.context_len * 512)
-        estimated = max(min(estimated, 4096), MIN_DEFAULT_MAX_RUNNING_REQUESTS)
+        estimated = max(
+            min(estimated, MAX_AUTO_RUNNING_REQUESTS), MIN_DEFAULT_MAX_RUNNING_REQUESTS
+        )
 
         max_num_reqs = get_schedule().max_running_requests
         if max_num_reqs is not None:

@@ -871,7 +871,11 @@ class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):
 
 def _static_owner_region(token_to_kv_pool) -> Region:
     """The KV entries a static pool registers."""
-    from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
+    from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+    from sglang.srt.mem_cache.memory_pool import (
+        IndexPoolDSATokenToKVPool,
+        MiniMaxSparseKVPool,
+    )
 
     if isinstance(token_to_kv_pool, MiniMaxSparseKVPool):
         ptrs, lens, item_lens = token_to_kv_pool.get_sparse_kv_buf_infos()
@@ -888,6 +892,8 @@ def _static_owner_region(token_to_kv_pool) -> Region:
         or isinstance(token_to_kv_pool, MiniMaxM3Nvfp4KVPool)
         else ()
     )
+    if isinstance(getattr(token_to_kv_pool, "full_kv_pool", None), IndexPoolDSATokenToKVPool):
+        layer_ids = token_to_kv_pool.layer_router.sub_pool(IdSpaceKind.FULL).layer_ids
     return Region(
         ptrs=tuple(ptrs),
         lens=tuple(lens),
@@ -924,6 +930,7 @@ def _static_state_entries(
     from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
     from sglang.srt.mem_cache.memory_pool import (
         DSATokenToKVPool,
+        IndexPoolDSATokenToKVPool,
         MHATokenToKVPool,
         MHATokenToKVPoolMXFP8,
         MiniMaxSparseKVPool,
@@ -963,6 +970,15 @@ def _static_state_entries(
                 ),
                 view,
             )
+        )
+
+    def add_index_pool(pool, layer_ids) -> None:
+        add(StateType.DSA, *pool.get_state_buf_infos(), layer_ids=layer_ids)
+        tail = pool.index_tail
+        add(
+            StateType.DSA_TAIL,
+            *tail.state_buf_infos(),
+            layer_ids=tail.layer_ids * 2,
         )
 
     def append_dsa_tail(pool) -> None:
@@ -1012,11 +1028,19 @@ def _static_state_entries(
                 router.view(IdSpaceKind.SLIDING_WINDOW), MHATokenToKVPool
             ):
                 swa_kv_layout = router.view(IdSpaceKind.SLIDING_WINDOW).kv_cache_layout
+            window_layer_ids = None
+            if has_window_sub_pool and isinstance(
+                token_to_kv_pool.full_kv_pool, IndexPoolDSATokenToKVPool
+            ):
+                full_ids = router.sub_pool(IdSpaceKind.FULL).layer_ids
+                window_layer_ids = router.sub_pool(IdSpaceKind.SLIDING_WINDOW).layer_ids
+                add_index_pool(token_to_kv_pool.full_kv_pool, full_ids)
             add(
                 StateType.SWA,
                 data_ptrs,
                 data_lens,
                 item_lens,
+                layer_ids=window_layer_ids,
                 kv_layout=swa_kv_layout,
                 # Read when asked, as the window's view was: not every pool
                 # with window state keeps a window pool of its own.
@@ -1158,6 +1182,11 @@ def _static_state_entries(
                     compressed_item_lens,
                     layer_ids=compressed_layer_ids,
                 )
+        elif isinstance(token_to_kv_pool, IndexPoolDSATokenToKVPool):
+            start = token_to_kv_pool.start_layer
+            add_index_pool(
+                token_to_kv_pool, range(start, start + token_to_kv_pool.layer_num)
+            )
         elif isinstance(token_to_kv_pool, (DSATokenToKVPool, NPUMLATokenToKVPool)):
             tail_ptrs, tail_lens, tail_item_lens = [], [], []
             if isinstance(token_to_kv_pool, DSATokenToKVPool):

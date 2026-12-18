@@ -149,27 +149,6 @@ def _build_mrope(rope_dim, max_position, theta, section, interleaved, neox_style
     )
 
 
-class _MRopePositionStore:
-    def __init__(self, section):
-        self.section = tuple(section)
-        self.buffer: Optional[torch.Tensor] = None
-
-    def write(self, positions: torch.Tensor, out_cache_loc: torch.Tensor):
-        if self.buffer is None:
-            pool = get_token_to_kv_pool()
-            slots = pool.size + 2 * pool.page_size + 1
-            self.buffer = torch.zeros(
-                (slots, 3), dtype=torch.int32, device=positions.device
-            )
-        rows = min(out_cache_loc.shape[0], positions.shape[-1])
-        if positions.ndim == 2:
-            xyz = positions[:, :rows].t()
-        else:
-            xyz = positions[:rows, None].expand(-1, 3)
-        slots = layout_clamp(out_cache_loc[:rows].to(torch.int64), self.buffer.shape[0])
-        self.buffer[slots] = xyz.to(torch.int32)
-
-
 # ---------------------------------------------------------------------------
 # Sparse index selection shared by the window and IndexPool indexers.
 # ---------------------------------------------------------------------------
@@ -229,7 +208,9 @@ class _RowLayout:
 def _row_layout(forward_batch: ForwardBatch, metadata, num_rows: int) -> _RowLayout:
     """The row layout is the same for every layer of a forward pass; the model
     resets `forward_batch.hy4f_layouts` at the start of each pass."""
-    cache = forward_batch.hy4f_layouts
+    cache = getattr(forward_batch, "hy4f_layouts", None)
+    if cache is None:
+        return _RowLayout(forward_batch, metadata, num_rows)
     key = (id(metadata.attn_metadata), num_rows)
     layout = cache.get(key)
     if layout is None:
@@ -267,15 +248,15 @@ class FlashWindowIndexer(nn.Module):
             _ragged_offsets(layout),
             self.window,
             self.index_topk,
+            full_to_swa=getattr(get_token_to_kv_pool(), "full_to_swa_index_mapping", None),
         )
 
 
 class FlashIndexPool(nn.Module):
     """Coarse-only gated IndexPool.
 
-    Per DSA layer it keeps a raw per-token key (bf16) and stores each completed
-    group's pooled FP8 key in the DSA index-key cache at the slot of the group's
-    first token.
+    Completed groups use the first token's DSA slot. Only the unfinished
+    group and in-flight verification rows need raw keys across forwards.
     """
 
     # Bytes of fp32 logits one scoring chunk may hold.
@@ -286,12 +267,11 @@ class FlashIndexPool(nn.Module):
         config: HYV4FlashTextConfig,
         layer_id: int,
         prefix: str,
-        rope_store: Optional[_MRopePositionStore] = None,
+        mrope_section: Optional[tuple[int, ...]] = None,
     ):
         super().__init__()
         self.layer_id = layer_id
-        self.rope_store = rope_store
-        self.mrope_section = rope_store.section if rope_store is not None else None
+        self.mrope_section = mrope_section
         self.ratio = config.compressed_indexer_compress_ratio
         if self.ratio != 4:
             raise ValueError("The Hy4-Flash IndexPool kernels assume 4-token groups")
@@ -344,7 +324,6 @@ class FlashIndexPool(nn.Module):
         self.intra_group_ape.weight_loader = self._copy_loader
         for linear in (self.key_value_projection, self.key_gating):
             linear.weight.weight_loader = self._copy_loader
-        self._raw_keys: Optional[torch.Tensor] = None
         self._weights_t = None
         self._key_head_weight = None
         self._direct_weight_update_error = _DIRECT_WEIGHT_UPDATE_ERROR
@@ -353,15 +332,6 @@ class FlashIndexPool(nn.Module):
     @staticmethod
     def _copy_loader(param, loaded_weight):
         param.data.copy_(loaded_weight.to(param.dtype))
-
-    def _raw_key_buffer(self, device) -> torch.Tensor:
-        if self._raw_keys is None:
-            pool = get_token_to_kv_pool()
-            slots = pool.size + 2 * pool.page_size + 1
-            self._raw_keys = torch.zeros(
-                (slots, INDEX_DIM), dtype=torch.bfloat16, device=device
-            )
-        return self._raw_keys
 
     def refresh_derived_weights(self):
         if self._weights_t is not None:
@@ -397,14 +367,13 @@ class FlashIndexPool(nn.Module):
         pool = get_token_to_kv_pool()
         return pool.get_index_k_with_scale_buffer(
             layer_id=self.layer_id
-        ), pool.index_page_size
+        ), getattr(pool, "full_kv_pool", pool).index_page_size
 
-    def _pool_groups(self, members, first_positions, write_slots):
-        raw_buf = self._raw_keys
+    def _pool_groups(self, raw_keys, members, first_positions, write_slots):
         buf, page_size = self._index_buffer()
         indexpool_kernels.indexpool_pool_write(
-            raw_buf,
-            layout_clamp(members, raw_buf.shape[0]),
+            raw_keys,
+            members,
             first_positions,
             write_slots,
             *self._transposed_weights(),
@@ -417,12 +386,10 @@ class FlashIndexPool(nn.Module):
             mrope_section=self.mrope_section,
         )
 
-    def _decode_update_cache(self, raw_key_proj, forward_batch, layout: "_RowLayout"):
-        """Decode: one kernel normalizes and stores the raw keys and pools the
-        groups this step completes."""
-        raw_buf = self._raw_key_buffer(raw_key_proj.device)
+    def _decode_update_cache(self, raw_key_proj, forward_batch, layout, tail, xyz):
         buf, page_size = self._index_buffer()
         rows = raw_key_proj.shape[0]
+        tail_keys, tail_xyz = tail
         indexpool_kernels.indexpool_decode_update(
             raw_key_proj,
             self.token_key_norm.weight,
@@ -430,7 +397,7 @@ class FlashIndexPool(nn.Module):
             forward_batch.out_cache_loc[:rows],
             layout.metadata.get_seqlens_int32()[:rows],
             layout.metadata.get_page_table_64(),
-            raw_buf,
+            tail_keys,
             *self._transposed_weights(),
             self.intra_group_ape,
             self.key_norm,
@@ -438,67 +405,113 @@ class FlashIndexPool(nn.Module):
             self.inv_freq,
             buf,
             page_size,
-            rope_xyz=self.rope_store.buffer if self.rope_store is not None else None,
+            req_indices=forward_batch.req_pool_indices[:rows],
+            positions=xyz,
+            rope_xyz=tail_xyz,
             mrope_section=self.mrope_section,
         )
 
-    def _update_cache(self, keys, forward_batch, layout: "_RowLayout"):
-        raw_buf = self._raw_key_buffer(keys.device)
-        out_loc = forward_batch.out_cache_loc[: keys.shape[0]].to(torch.int64)
-        raw_buf[layout_clamp(out_loc, raw_buf.shape[0])] = keys
-        ratio = self.ratio
+    def _extend_cache(self, keys, forward_batch, layout, tail, xyz):
+        """Pool directly from this chunk and at most ratio-1 earlier keys per request."""
+        tail_keys, tail_xyz = tail
+        ratio, width = self.ratio, tail_keys.shape[1]
         device = keys.device
-        if forward_batch.forward_mode.is_target_verify():
-            self._verify_pool_groups(forward_batch, layout, keys.shape[0])
-            return
         ends = forward_batch.seq_lens.to(torch.int64)
-        starts = ends - forward_batch.extend_seq_lens.to(torch.int64)
+        lengths = forward_batch.extend_seq_lens.to(torch.int64)
+        starts = ends - lengths
+        offsets = lengths.cumsum(0) - lengths
+        reqs = forward_batch.req_pool_indices[: ends.numel()].long()
         first_group = starts // ratio
-        counts = (ends // ratio - first_group).clamp_min(0)
+        counts = ends // ratio - first_group
         seq_cpu, ext_cpu = forward_batch.seq_lens_cpu, forward_batch.extend_seq_lens_cpu
         if seq_cpu is not None and ext_cpu is not None:
-            # Size the work from host copies: a device sync here would stall the
-            # launch queue once per DSA layer.
-            total = sum(
-                max(e // ratio - (e - n) // ratio, 0)
-                for e, n in zip(seq_cpu.tolist(), list(ext_cpu))
-            )
+            spans = [(e - int(n), e) for e, n in zip(seq_cpu.tolist(), ext_cpu)]
+            total = sum(end // ratio - start // ratio for start, end in spans)
+            aligned = all(start % ratio == 0 for start, _ in spans)
+            has_tail = any(end % ratio for _, end in spans)
         else:
             total = int(counts.sum().item())
-        if total == 0:
-            return
-        batch = torch.repeat_interleave(
-            torch.arange(counts.shape[0], device=device), counts, output_size=total
-        )
-        prefix = torch.cumsum(counts, 0) - counts
-        group = first_group[batch] + torch.arange(total, device=device) - prefix[batch]
-        members = group[:, None] * ratio + torch.arange(ratio, device=device)
-        member_slots = layout.slots(members, batch)
-        first_positions = members[:, 0]
-        if self.rope_store is not None:
-            first_positions = self.rope_store.buffer[member_slots[:, 0]]
-        self._pool_groups(member_slots, first_positions, member_slots[:, 0])
+            aligned, has_tail = False, True
 
-    def _verify_pool_groups(self, forward_batch, layout: "_RowLayout", rows: int):
-        ratio = self.ratio
+        cols = torch.arange(ratio - 1, device=device)
+        if total:
+            batch = torch.repeat_interleave(
+                torch.arange(len(counts), device=device), counts, output_size=total
+            )
+            prefix = counts.cumsum(0) - counts
+            group = (
+                first_group[batch] + torch.arange(total, device=device) - prefix[batch]
+            )
+            members = group[:, None] * ratio + torch.arange(ratio, device=device)
+            first = members[:, 0]
+            dst = layout.slots(first, batch)
+            local = members - starts[batch, None]
+            sources = offsets[batch, None] + local
+            pool_keys, pool_xyz = keys, xyz
+            if not aligned:
+                # Only a group spanning chunks reads the previous request tail.
+                previous = (first_group[:, None] * ratio + cols) % width
+                old = tail_keys[reqs[:, None], previous].flatten(0, 1)
+                pool_keys = torch.cat((keys, old))
+                sources = torch.where(
+                    local >= 0,
+                    sources,
+                    keys.shape[0] + batch[:, None] * (ratio - 1) + members % ratio,
+                )
+                if xyz is not None:
+                    old_xyz = tail_xyz[reqs[:, None], previous].flatten(0, 1)
+                    pool_xyz = torch.cat((xyz, old_xyz))
+            if pool_xyz is not None:
+                first = pool_xyz[sources[:, 0]]
+            self._pool_groups(pool_keys, sources, first, dst)
+
+        if not has_tail:
+            return
+        # Store only new members of the unfinished group. A short extend may
+        # append to an earlier tail without completing even one group.
+        logical = (ends // ratio * ratio)[:, None] + cols
+        valid = (logical >= starts[:, None]) & (logical < ends[:, None])
+        rows = torch.where(valid, reqs[:, None], 0)
+        source = torch.where(valid, offsets[:, None] + logical - starts[:, None], 0)
+        slots = logical % width
+        tail_keys[rows, slots] = keys[source]
+        if self.mrope_section is not None:
+            tail_xyz[rows, slots] = xyz[source]
+
+    def _verify_cache(self, keys, forward_batch, layout, tail, xyz):
+        """Keep every possible accepted prefix until the next verify overwrites rejects."""
+        tail_keys, tail_xyz = tail
+        ratio, ring = self.ratio, tail_keys.shape[1]
         bs = forward_batch.batch_size
-        width = rows // bs
-        device = layout.positions.device
-        starts = forward_batch.seq_lens[:bs].to(torch.int64)
-        groups = starts[:, None] // ratio + torch.arange(
-            width // ratio + 1, device=device
-        )
-        live = (groups + 1) * ratio <= starts[:, None] + width
-        members = groups[..., None] * ratio + torch.arange(ratio, device=device)
+        width = keys.shape[0] // bs
+        if width + ratio - 1 > ring:
+            raise ValueError(
+                "IndexPool tail cannot hold the verify block and its prefix"
+            )
+        device = keys.device
+        starts = forward_batch.seq_lens[:bs].long()
         first_rows = torch.arange(bs, device=device) * width
-        live &= (forward_batch.out_cache_loc[first_rows] != 0)[:, None]
-        member_slots = layout.slots(members, first_rows[:, None]).view(-1, ratio)
-        # Slot 0 is the pool's padding slot: no request reads it.
-        write_slots = torch.where(live.view(-1), member_slots[:, 0], 0)
-        first_positions = members[..., 0].reshape(-1)
-        if self.rope_store is not None:
-            first_positions = self.rope_store.buffer[member_slots[:, 0]]
-        self._pool_groups(member_slots, first_positions, write_slots)
+        live = forward_batch.out_cache_loc[first_rows] > 0
+        reqs = torch.where(live, forward_batch.req_pool_indices[:bs], 0).long()
+        slots = (starts[:, None] + torch.arange(width, device=device)) % ring
+        tail_keys[reqs[:, None], slots] = keys.view(bs, width, -1)
+        if self.mrope_section is not None:
+            tail_xyz[reqs[:, None], slots] = xyz.reshape(bs, width, 3)
+
+        groups = starts[:, None] // ratio + torch.arange(
+            (width + ratio - 1) // ratio, device=device
+        )
+        complete = live[:, None] & ((groups + 1) * ratio <= starts[:, None] + width)
+        first = groups * ratio
+        dst = layout.slots(first, first_rows)
+        # Negative destinations are skipped by the pooling kernel.
+        dst = torch.where(complete, dst, -1).flatten()
+        members = first[..., None] + torch.arange(ratio, device=device)
+        sources = (reqs[:, None, None] * ring + members % ring).view(-1, ratio)
+        first = first.flatten()
+        if self.mrope_section is not None:
+            first = tail_xyz.view(-1, 3)[sources[:, 0]]
+        self._pool_groups(tail_keys.view(-1, INDEX_DIM), sources, first, dst)
 
     def _capture_dfly_topk(self, indices, forward_batch):
         mode = forward_batch.forward_mode
@@ -568,7 +581,7 @@ class FlashIndexPool(nn.Module):
         )
 
     def _query_rope_positions(self, positions, layout: "_RowLayout"):
-        if self.rope_store is None:
+        if self.mrope_section is None:
             return layout.positions
         rows = layout.num_rows
         if positions.ndim == 2:
@@ -584,20 +597,31 @@ class FlashIndexPool(nn.Module):
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
         layout = _row_layout(forward_batch, metadata, num_rows)
         raw_key_proj, head_weights = self._project_key_and_head_weights(x)
-        if forward_batch.forward_mode.is_decode():
-            self._decode_update_cache(raw_key_proj, forward_batch, layout)
+        pool = get_token_to_kv_pool()
+        tail = getattr(pool, "full_kv_pool", pool).index_tail.layer(self.layer_id)
+        query_positions = self._query_rope_positions(positions, layout)
+        xyz = None
+        if self.mrope_section is not None:
+            xyz = query_positions.to(torch.int32)
+            if xyz.ndim == 1:
+                xyz = xyz[:, None].expand(-1, 3)
+        mode = forward_batch.forward_mode
+        if mode.is_decode():
+            self._decode_update_cache(raw_key_proj, forward_batch, layout, tail, xyz)
         else:
             keys = self.token_key_norm(raw_key_proj)
-            self._update_cache(keys, forward_batch, layout)
+            if mode.is_target_verify():
+                self._verify_cache(keys, forward_batch, layout, tail, xyz)
+            else:
+                self._extend_cache(keys, forward_batch, layout, tail, xyz)
         q_fp8, weights = indexpool_kernels.indexpool_query(
             self.query_projection(q_lora)[0],
-            self._query_rope_positions(positions, layout),
+            query_positions,
             head_weights,
             self.inv_freq,
             self.num_heads,
             mrope_section=self.mrope_section,
         )
-        mode = forward_batch.forward_mode
         indices = self._select(
             layout,
             q_fp8,
@@ -619,11 +643,6 @@ def _topk(logits: torch.Tensor, k: int):
     import flashinfer
 
     return flashinfer.top_k(logits, k)
-
-
-def layout_clamp(slots: torch.Tensor, size: int) -> torch.Tensor:
-    """Page-table entries past a row's length can be stale or unset."""
-    return slots.clamp(0, size - 1)
 
 
 # ---------------------------------------------------------------------------
@@ -1060,7 +1079,7 @@ class HYV4FlashAttention(HYV4Attention):
         quant_config,
         prefix,
         alt_stream,
-        rope_store: Optional[_MRopePositionStore] = None,
+        mrope_section: Optional[tuple[int, ...]] = None,
         external_indexer: Optional[nn.Module] = None,
     ):
         self.is_window_layer = config.layer_types[layer_id] == SLIDING_ATTENTION
@@ -1074,14 +1093,14 @@ class HYV4FlashAttention(HYV4Attention):
             layer_config.qk_rope_head_dim = config.swa_qk_rope_head_dim
             layer_config.v_head_dim = config.swa_v_head_dim
         super().__init__(layer_config, layer_id, quant_config, prefix, alt_stream)
-        if rope_store is not None:
+        if mrope_section is not None:
             self.rotary_emb = _FlashMRotaryEmbedding(
                 self.rotary_emb,
                 _build_mrope(
                     rope_dim=layer_config.qk_rope_head_dim,
                     max_position=config.max_position_embeddings,
                     theta=layer_config.rope_parameters["rope_theta"],
-                    section=rope_store.section,
+                    section=mrope_section,
                     interleaved=config.mrope_interleaved,
                     neox_style=self.rotary_emb.is_neox_style,
                 ),
@@ -1097,7 +1116,7 @@ class HYV4FlashAttention(HYV4Attention):
             self.indexer = FlashWindowIndexer(config.sliding_window, width)
         else:
             self.indexer = FlashIndexPool(
-                config, layer_id, f"{prefix}.indexer", rope_store=rope_store
+                config, layer_id, f"{prefix}.indexer", mrope_section=mrope_section
             )
         self.post_proj_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1282,7 +1301,7 @@ class HYV4FlashMoE(nn.Module):
 
 class HYV4FlashDecoderLayer(nn.Module):
     def __init__(
-        self, config, layer_id, quant_config, prefix, alt_stream, rope_store=None
+        self, config, layer_id, quant_config, prefix, alt_stream, mrope_section=None
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -1292,7 +1311,7 @@ class HYV4FlashDecoderLayer(nn.Module):
             quant_config,
             f"{prefix}.self_attn",
             alt_stream,
-            rope_store=rope_store,
+            mrope_section=mrope_section,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -1409,10 +1428,8 @@ class HYV4FlashModel(nn.Module):
         else:
             self.embed_tokens = PPMissingLayer()
         self.alt_stream = None
-        self.rope_store = (
-            _MRopePositionStore(config.mrope_section)
-            if visual_token_ids is not None
-            else None
+        mrope_section = (
+            tuple(config.mrope_section) if visual_token_ids is not None else None
         )
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
@@ -1422,7 +1439,7 @@ class HYV4FlashModel(nn.Module):
                 quant_config,
                 prefix,
                 self.alt_stream,
-                rope_store=self.rope_store,
+                mrope_section=mrope_section,
             ),
             prefix=f"{prefix}.layers",
         )
@@ -1459,8 +1476,6 @@ class HYV4FlashModel(nn.Module):
         else:
             assert pp_proxy_tensors is not None
             hidden_states = pp_proxy_tensors["hidden_states"]
-        if self.rope_store is not None and not forward_batch.forward_mode.is_idle():
-            self.rope_store.write(positions, forward_batch.out_cache_loc)
         hashes = None
         if self.engram_hasher is not None:
             hashes = self.engram_hasher(input_ids, forward_batch, mm_pad_ids)

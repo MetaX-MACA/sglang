@@ -2480,6 +2480,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         list(indices),
                         list(dst_indices),
                         st.value,
+                        src_layer_ids=src_state_layer_ids,
+                        dst_layer_ids=dst_state_layer_ids,
                     )
                     or rc
                 )
@@ -2686,6 +2688,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         src_indices: list[int],
         dst_indices: list[int],
         label: str,
+        src_layer_ids: Optional[list[int]] = None,
+        dst_layer_ids: Optional[list[int]] = None,
     ) -> int:
         try:
             dst_ptrs = slice_dsa_tail_dst_ptrs_for_pp(
@@ -2693,12 +2697,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 dst_ptrs,
                 self.kv_args.prefill_start_layer,
                 self.kv_args.prefill_end_layer,
+                src_layer_ids,
+                dst_layer_ids,
             )
             dst_item_lens = slice_dsa_tail_dst_ptrs_for_pp(
                 src_ptrs,
                 dst_item_lens,
                 self.kv_args.prefill_start_layer,
                 self.kv_args.prefill_end_layer,
+                src_layer_ids,
+                dst_layer_ids,
             )
             transfer_blocks = build_dsa_tail_transfer_blocks(
                 src_ptrs,

@@ -142,7 +142,7 @@ from sglang.srt.layers.dcp.layout import (
 )
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import (
@@ -595,6 +595,7 @@ class DSAMetadata:
     pooled_topk_v2_plan: Optional[torch.Tensor] = None
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
+    swa_out_cache_loc: Optional[torch.Tensor] = None
 
 
 @torch.compile
@@ -886,6 +887,7 @@ class DeepseekSparseAttnBackend(
     # init_cuda_graph_state sizes this for every backend, but only the TRT-LLM
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
+    _use_hy4_flash_swa: bool = False
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1031,6 +1033,7 @@ class DeepseekSparseAttnBackend(
         # Translates the ids `req_to_token` holds into the physical ids the
         # page tables carry (`_read_v2p`); identity on a static pool.
         self.runner_ids = model_runner.runner_ids
+        self._use_hy4_flash_swa = self._has_hy4_flash_swa(hf_config, self.runner_ids)
 
         self.use_mha: bool = False
         # Dense MHA expands prefix KV outside the DSA metadata path. Keep
@@ -1733,10 +1736,15 @@ class DeepseekSparseAttnBackend(
             actual_forward_mode=getattr(forward_batch, "actual_forward_mode", None),
         )
 
+        if self._use_hy4_flash_swa:
+            self._refresh_hy4_flash_swa(forward_batch, in_capture)
+
         self.init_kernel_metadata(forward_batch)
 
     @property
     def requires_eager_metadata(self) -> bool:
+        if self._use_hy4_flash_swa:
+            return True
         return (
             getattr(self.init_kernel_metadata, "__func__", None)
             is not DeepseekSparseAttnBackend.init_kernel_metadata
@@ -2053,6 +2061,11 @@ class DeepseekSparseAttnBackend(
             seq_lens_sum=forward_batch.seq_lens_sum,
             page_table_1=page_table,
             page_table_1_flattened=page_table_1_flattened,
+            swa_out_cache_loc=(
+                self._hy4_flash_swa_ids(forward_batch)
+                if getattr(self, "_use_hy4_flash_swa", False)
+                else None
+            ),
             flashmla_metadata=(
                 self._compute_flashmla_metadata(
                     cache_seqlens=dsa_cache_seqlens_int32,
@@ -2465,6 +2478,11 @@ class DeepseekSparseAttnBackend(
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k=cu_seqlens_k,
             page_table_1=page_table_1,
+            swa_out_cache_loc=(
+                torch.zeros_like(out_cache_loc)
+                if self._use_hy4_flash_swa and out_cache_loc is not None
+                else None
+            ),
             flashmla_metadata=flashmla_metadata,
             flashmla_sched_metadata=_create_flashmla_metadata(),
             paged_mqa_schedule_metadata=paged_mqa_schedule_metadata,
@@ -2885,6 +2903,50 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
+    @staticmethod
+    def _has_hy4_flash_swa(hf_config, runner_ids) -> bool:
+        return (
+            getattr(hf_config, "model_type", None) == "hy_v4_flash"
+            and runner_ids is not None
+            and runner_ids.space(IdSpaceKind.SLIDING_WINDOW) is not None
+        )
+
+    def _hy4_flash_swa_ids(self, forward_batch: ForwardBatch) -> Optional[torch.Tensor]:
+        if forward_batch.out_cache_loc is None:
+            return None
+        if getattr(forward_batch, "actual_forward_mode", None) == ForwardMode.IDLE:
+            return None
+        if getattr(forward_batch, "iteration_ids", None) is not None:
+            return self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
+        # Standalone forwards without a plan still need one translation per batch.
+        ids = getattr(forward_batch, "out_cache_loc_virtual", None)
+        return self.runner_ids.ids_in(
+            IdSpaceKind.SLIDING_WINDOW,
+            forward_batch.out_cache_loc if ids is None else ids,
+        )
+
+    def _refresh_hy4_flash_swa(self, forward_batch: ForwardBatch, in_capture: bool):
+        # Replay uses the captured address even when the plan or live rows change.
+        slots = self.forward_metadata.swa_out_cache_loc
+        if slots is None:
+            return
+        ids = None if in_capture else self._hy4_flash_swa_ids(forward_batch)
+        n = 0 if ids is None else ids.numel()
+        if n:
+            slots[:n].copy_(ids)
+        slots[n:].zero_()
+
+    def _kv_write_loc(self, forward_batch, layer):
+        if not self._use_hy4_flash_swa:
+            return KVWriteLoc.for_layer(forward_batch, layer)
+        return KVWriteLoc.for_layer(
+            forward_batch,
+            layer,
+            window_locs=window_write_locs(
+                self.runner_ids, self.forward_metadata.swa_out_cache_loc
+            ),
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2958,7 +3020,7 @@ class DeepseekSparseAttnBackend(
             if save_kv_cache:
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
-                    KVWriteLoc.for_layer(forward_batch, layer),
+                    self._kv_write_loc(forward_batch, layer),
                     k,
                     k_rope,
                 )
@@ -3399,7 +3461,7 @@ class DeepseekSparseAttnBackend(
             if save_kv_cache:
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
-                    KVWriteLoc.for_layer(forward_batch, layer),
+                    self._kv_write_loc(forward_batch, layer),
                     k,
                     k_rope,
                 )
@@ -5312,7 +5374,7 @@ class DeepseekSparseAttnBackend(
             assert k is not None and k_rope is not None, (
                 "For populating trtllm_mla kv cache, both k_nope and k_rope should be not None."
             )
-            write_loc = KVWriteLoc.for_layer(forward_batch, layer)
+            write_loc = self._kv_write_loc(forward_batch, layer)
             if cp_store_cache_loc is not None:
                 # cp_store_cache_loc is a prefix of out_cache_loc, so it keeps
                 # the batch's physical mark.
