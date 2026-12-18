@@ -596,7 +596,6 @@ def _then_attn_cp_gather(
             if (
                 residual is not None
                 and post_residual_addition is None
-                and residual.is_contiguous()
                 and norm.can_skip_int8_quant_zeroing(x)
             ):
                 q, hidden, scale = norm.forward_int8_quant(x, residual)

@@ -658,35 +658,41 @@ class RMSNorm(BaseFusedOp):
     def forward_int8_quant(
         self, x: torch.Tensor, residual: Optional[torch.Tensor]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        use_empty_outputs = self.can_skip_int8_quant_zeroing(x)
-        x = x.contiguous()
-        if not self._use_int8_output_buffers or not use_empty_outputs:
-            return rms_norm_dynamic_per_token_quant_custom(
-                x,
+        # The native fallback indexes residual rows as contiguous and updates them in place.
+        kernel_residual = residual.contiguous() if residual is not None else None
+        if not self._use_int8_output_buffers or not self.can_skip_int8_quant_zeroing(x):
+            outputs = rms_norm_dynamic_per_token_quant_custom(
+                x.contiguous(),
                 self.weight.data,
                 self.variance_epsilon,
                 quant_dtype=torch.int8,
-                residual=residual,
+                residual=kernel_residual,
             )
+        else:
+            x = x.contiguous()
 
-        quant_out = torch.empty_like(
-            x, dtype=torch.int8, memory_format=torch.contiguous_format
-        )
-        bf16_out = torch.empty_like(x, memory_format=torch.contiguous_format)
-        scale = torch.empty(
-            (x.numel() // x.shape[-1], 1), dtype=torch.float32, device=x.device
-        )
-        torch.ops.sgl_kernel.rms_norm_dynamic_per_token_quant_custom.default(
-            quant_out,
-            bf16_out,
-            x,
-            self.weight.data,
-            scale,
-            self.variance_epsilon,
-            None,
-            residual,
-        )
-        return quant_out, bf16_out, scale
+            quant_out = torch.empty_like(
+                x, dtype=torch.int8, memory_format=torch.contiguous_format
+            )
+            bf16_out = torch.empty_like(x, memory_format=torch.contiguous_format)
+            scale = torch.empty(
+                (x.numel() // x.shape[-1], 1), dtype=torch.float32, device=x.device
+            )
+            torch.ops.sgl_kernel.rms_norm_dynamic_per_token_quant_custom.default(
+                quant_out,
+                bf16_out,
+                x,
+                self.weight.data,
+                scale,
+                self.variance_epsilon,
+                None,
+                kernel_residual,
+            )
+            outputs = quant_out, bf16_out, scale
+
+        if residual is not None and kernel_residual is not residual:
+            residual.copy_(kernel_residual)
+        return outputs
 
     def _torch_compile_forward(self, num_tokens: int):
         if self.fused_quant:
