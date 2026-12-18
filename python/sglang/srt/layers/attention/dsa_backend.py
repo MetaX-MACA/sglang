@@ -4397,15 +4397,21 @@ class DeepseekSparseAttnBackend(
             kv_cache_is_fp8 = False
 
         # TODO the 2nd dim is seq_len_q, need to be >1 when MTP
-        q_all = q_all.view(-1, 1, layer.tp_q_head_num, layer.head_dim)
+        # q from _flashmla_kv_q may already carry the padded heads.
+        num_q_heads = layer.tp_q_head_num
+        target_q_heads = _flashmla_kv_padded_heads(num_q_heads)
+        prepadded = q_all.dim() == 3 and q_all.shape[1] == target_q_heads
+        q_all = q_all.view(
+            -1, 1, target_q_heads if prepadded else num_q_heads, layer.head_dim
+        )
         if kv_cache_is_fp8 and not _support_fp8_mma(torch.cuda.current_device()):
             # The xcore1600 FlashMLA FP8 KV sparse-decode path expects only the
             # absorbed NoPE query part (512 dims for DeepSeek V3.2), not q_nope
             # concatenated with the 64-dim RoPE query.
             q_all = q_all[..., : self.kv_lora_rank]
-        num_q_heads = q_all.shape[2]
-        target_q_heads = self.flashmla_kv_num_q_heads
-        if target_q_heads != num_q_heads:
+        if prepadded:
+            q_input = q_all
+        elif target_q_heads != num_q_heads:
             # Pad q heads to match FlashMLA decode supported head-count variants.
             q_input = q_all.new_zeros(
                 q_all.shape[0], q_all.shape[1], target_q_heads, q_all.shape[3]
