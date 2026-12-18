@@ -639,6 +639,54 @@ class RMSNorm(BaseFusedOp):
         self.packed_quant = packed_quant
         self.packed_size = packed_size
         self.return_quant_tuple = return_quant_tuple
+        self._use_int8_output_buffers = envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+
+    @staticmethod
+    def can_skip_int8_quant_zeroing(x: torch.Tensor) -> bool:
+        # The per-row BF16 and INT8 outputs are fully written by the MACA
+        # vectorized kernel. Above 8192, its generic fallback may omit BF16.
+        return (
+            x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and x.shape[0] > 0
+            and 0 < x.shape[-1] <= 8192
+            and x.shape[-1] % 4 == 0
+            and is_maca()
+        )
+
+    def forward_int8_quant(
+        self, x: torch.Tensor, residual: Optional[torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        use_empty_outputs = self.can_skip_int8_quant_zeroing(x)
+        x = x.contiguous()
+        if not self._use_int8_output_buffers or not use_empty_outputs:
+            return rms_norm_dynamic_per_token_quant_custom(
+                x,
+                self.weight.data,
+                self.variance_epsilon,
+                quant_dtype=torch.int8,
+                residual=residual,
+            )
+
+        quant_out = torch.empty_like(
+            x, dtype=torch.int8, memory_format=torch.contiguous_format
+        )
+        bf16_out = torch.empty_like(x, memory_format=torch.contiguous_format)
+        scale = torch.empty(
+            (x.numel() // x.shape[-1], 1), dtype=torch.float32, device=x.device
+        )
+        torch.ops.sgl_kernel.rms_norm_dynamic_per_token_quant_custom.default(
+            quant_out,
+            bf16_out,
+            x,
+            self.weight.data,
+            scale,
+            self.variance_epsilon,
+            None,
+            residual,
+        )
+        return quant_out, bf16_out, scale
 
     def _torch_compile_forward(self, num_tokens: int):
         if self.fused_quant:
@@ -745,13 +793,7 @@ class RMSNorm(BaseFusedOp):
                     return packed_result, kernel_residual
                 return packed_result
             else:
-                quant_out, out, quant_scale = rms_norm_dynamic_per_token_quant_custom(
-                    x.contiguous(),
-                    self.weight.data,
-                    self.variance_epsilon,
-                    quant_dtype=torch.int8,
-                    residual=residual,
-                )
+                quant_out, out, quant_scale = self.forward_int8_quant(x, residual)
                 if residual is not None:
                     return (quant_out, quant_scale, out), residual
                 else:

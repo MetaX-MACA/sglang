@@ -75,10 +75,12 @@ class LocalMoEInput(NamedTuple):
     """Normalized local tokens whose CP gather is deferred to the MoE."""
 
     hidden: torch.Tensor
+    quant: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 
 
 def gather_cp_moe_int8_inputs(values, scales, router_logits):
     """Keep expert inputs contiguous and gather scales and logits together."""
+    scales = scales.reshape(values.shape[0], 1)
     metadata = torch.cat(
         (scales.view(torch.uint8), router_logits.view(torch.uint8)), dim=1
     )

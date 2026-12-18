@@ -25,6 +25,7 @@ from sglang.srt.distributed import (
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.interleave import (
     LocalMoEInput,
     attn_cp_interleave_gather,
@@ -583,17 +584,44 @@ def _then_attn_cp_gather(
     """DSA and MLA CP: complete this rank's shard, then gather the shards, of
     equal length, over the attention-CP group. The residual stays on the
     shard."""
+    local_norm = norm
+    if (
+        defer_cp_moe_gather
+        and envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+        and hasattr(norm, "forward_int8_quant")
+        and not call.get("quant_format")
+    ):
+        # The bound read must complete any pending sum before normalization.
+        def local_norm(x, residual=None, post_residual_addition=None):
+            if (
+                residual is not None
+                and post_residual_addition is None
+                and residual.is_contiguous()
+                and norm.can_skip_int8_quant_zeroing(x)
+            ):
+                q, hidden, scale = norm.forward_int8_quant(x, residual)
+                return LocalMoEInput(hidden, (q, scale)), residual
+            return norm(x, residual, post_residual_addition)
+
     hidden_states, residual = gather(
-        hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
+        hidden_states,
+        residual,
+        forward_batch,
+        local_norm,
+        update=update,
+        cache=cache,
+        **call,
     )
+    if isinstance(hidden_states, LocalMoEInput):
+        return hidden_states, residual
     if (
         defer_cp_moe_gather
         and isinstance(hidden_states, torch.Tensor)
         and hidden_states.ndim == 2
         and hidden_states.dtype == torch.bfloat16
-        and hidden_states.is_contiguous()
     ):
-        return LocalMoEInput(hidden_states), residual
+        # A local stride difference must not change the collective on one rank.
+        return LocalMoEInput(hidden_states.contiguous()), residual
     return attn_cp_interleave_gather(hidden_states), residual
 
 

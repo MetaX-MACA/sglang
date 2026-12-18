@@ -1542,7 +1542,7 @@ class DeepseekV2MoE(nn.Module):
         if isinstance(hidden_states, LocalMoEInput):
             pre_quant_input, precomputed_router_logits, hidden_states = (
                 self._gather_cp_moe_inputs(
-                    hidden_states.hidden, gemm_output_zero_allocator
+                    hidden_states.hidden, gemm_output_zero_allocator, hidden_states.quant
                 )
             )
         if self.shared_experts is not None and use_intel_amx_backend(
@@ -2345,21 +2345,38 @@ class DeepseekV2MoE(nn.Module):
         )
 
     def _gather_cp_moe_inputs(
-        self, local_hidden_states, gemm_output_zero_allocator
+        self, local_hidden_states, gemm_output_zero_allocator, cp_local_quant=None
     ):
         from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 
         global _moe_cp_int8_verified
         router_logits = self.gate(local_hidden_states, gemm_output_zero_allocator)
-        q, scale = per_token_quant_int8(local_hidden_states)
+        if cp_local_quant is None:
+            cp_local_quant = per_token_quant_int8(local_hidden_states)
+            from_fused_rmsnorm = False
+        else:
+            from_fused_rmsnorm = True
+        q, scale = cp_local_quant
         pre_quant, router_logits = gather_cp_moe_int8_inputs(q, scale, router_logits)
         output_scratch = local_hidden_states.new_empty(pre_quant[0].shape)
         if envs.MX_MOE_CP_INT8_VERIFY.get() and not _moe_cp_int8_verified:
             full = attn_cp_interleave_gather(local_hidden_states)
             ref_q, ref_scale = per_token_quant_int8(full)
             ref_logits = self.gate(full, gemm_output_zero_allocator)
-            assert torch.equal(pre_quant[0], ref_q)
-            assert torch.equal(pre_quant[1], ref_scale)
+            if from_fused_rmsnorm:
+                # Fused arithmetic can differ by one INT8 unit from quantizing
+                # the materialized BF16 output in a separate launch.
+                value_diff = (pre_quant[0].to(torch.int16) - ref_q.to(torch.int16)).abs()
+                assert value_diff.max().item() <= 1
+                assert torch.allclose(pre_quant[1], ref_scale, rtol=1e-5, atol=1e-8)
+                logger.info(
+                    "MoE CP fused RMSNorm INT8 verified against separate quant: "
+                    "max_int8_diff=%d, changed=%d",
+                    value_diff.max().item(), torch.count_nonzero(value_diff).item(),
+                )
+            else:
+                assert torch.equal(pre_quant[0], ref_q)
+                assert torch.equal(pre_quant[1], ref_scale)
             logger.info(
                 "MoE CP INT8 pre-gather verified: router_equal=%s, "
                 "router_max_abs=%.8g, router_changed=%d",
