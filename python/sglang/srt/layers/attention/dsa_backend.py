@@ -4281,11 +4281,22 @@ class DeepseekSparseAttnBackend(
         return buf[:rows]
 
     @property
+    def _dequantize_flashmla_kpool_fp8(self) -> bool:
+        return (
+            is_maca()
+            and self.dsa_index_kpool > 1
+            and self.dsa_kv_cache_store_fp8
+            and envs.MX_ENABLE_NSA_FP8_KV_STORE.get()
+        )
+
+    @property
     def _use_triton_flashmla_kv(self) -> bool:
         # The upstream FP8 FlashMLA ABI does not interpret INT8 packed values.
         # MACA keeps its vendor path unless the correctness fallback is enabled.
         return (self.dsa_kv_cache_store_int8 and not is_maca()) or (
-            self.dsa_kv_cache_is_quantized and envs.SGLANG_DSA_TRITON_FLASHMLA_KV.get()
+            self.dsa_kv_cache_is_quantized
+            and envs.SGLANG_DSA_TRITON_FLASHMLA_KV.get()
+            and not self._dequantize_flashmla_kpool_fp8
         )
 
     def _forward_flashmla_kv_maca(
@@ -4312,7 +4323,11 @@ class DeepseekSparseAttnBackend(
         # (656 bytes per row). No-RoPE INT8 rows occupy only 528 bytes.
         native_int8 = self.dsa_kv_cache_store_int8 and self.qk_rope_head_dim == 64
         if (self.dsa_kv_cache_store_int8 and not native_int8) or (
-            kv_cache_is_fp8 and not _support_fp8_mma(torch.cuda.current_device())
+            kv_cache_is_fp8
+            and (
+                self._dequantize_flashmla_kpool_fp8
+                or not _support_fp8_mma(torch.cuda.current_device())
+            )
         ):
             kv_cache, page_table_1 = _dequantize_selected_kv_cache_for_flashmla_kv(
                 kv_cache, page_table_1, self.physical_page_size
@@ -4340,7 +4355,13 @@ class DeepseekSparseAttnBackend(
         assert self.physical_page_size == 64, "only page size 64 is supported"
         kv_cache = kv_cache.view(-1, self.physical_page_size, 1, kv_cache.shape[-1])
         indices = page_table_1.unsqueeze(1)
-        assert indices.shape[-1] == self.dsa_index_topk
+        packed_kv = kv_cache_is_fp8 or native_int8
+        index_width = self.dsa_index_topk
+        if self.dsa_index_kpool > 1:
+            # The MACA KPool decode ABI accepts tail slots only for unpacked BF16.
+            assert not packed_kv and kv_cache.dtype == torch.bfloat16
+            index_width += self.dsa_index_kpool - 1
+        assert indices.shape[-1] == index_width
         kwargs = {}
         if get_bool_env_var("MX_ENABLE_FLASH_MLA_OPT", default="true"):
             kwargs["indices_all_valid_per_q"] = (indices != -1).all(
@@ -4366,7 +4387,7 @@ class DeepseekSparseAttnBackend(
             block_table=torch.empty(
                 (q_all.shape[0], 0), dtype=torch.int32, device=q_all.device
             ),
-            is_fp8_kvcache=kv_cache_is_fp8 or native_int8,
+            is_fp8_kvcache=packed_kv,
             **kwargs,
         )
         if metadata.flashmla_sched_metadata.tile_scheduler_metadata is None:

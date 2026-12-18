@@ -4,12 +4,30 @@ Credit: DeepSeek's DeepGEMM project provides the fused Mega mHC kernel.
 https://github.com/deepseek-ai/DeepGEMM
 """
 
+from functools import cache
+from inspect import signature
+
 import torch
 
-from sglang.srt.utils import is_cuda, is_maca
+from sglang.srt.utils import is_maca
 
-if is_cuda() or is_maca():
-    import deep_gemm
+
+@cache
+def _glm_kernel_parameters():
+    try:
+        from deep_gemm import mega_mhc
+
+        params = signature(mega_mhc).parameters
+        backend = params.get("backend")
+        if (
+            backend is not None
+            and backend.default == "maca_c"
+            and {"shifted_prev_mix", "new_prev_mix", "y_bf16"}.issubset(params)
+        ):
+            return params
+    except (ImportError, TypeError, ValueError):
+        pass
+    return {}
 
 
 def mhc_mega_boundary(
@@ -38,6 +56,8 @@ def mhc_mega_boundary(
     on the capture stream to initialize DeepGEMM's per-stream barriers.
     ``y_fp8`` / ``y_gemm_sf`` also receive the normed rows as a DeepGEMM MXFP8 pair.
     """
+    import deep_gemm
+
     rows, hidden = x.shape
     hc = residual.shape[1]
     updated = torch.empty_like(residual)
@@ -106,7 +126,23 @@ def mhc_mega_boundary_maca(
     Runs the post update, Sinkhorn mixing for the next hyper-connection,
     RMSNorm, optional per-token INT8 quantization, and optional direct DeepEP
     packed-row emission (``y_quant_pack``) in one ``maca_c`` launch.
+    GLM supplies no shifted pre-mix. Decline before launching if the
+    installed backend lacks its normal-mode or requested output interface.
     """
+    normal_mode = pre is None
+    native_pack = True
+    if normal_mode:
+        if not is_maca() or (packed_quant and not fused_quant):
+            return None
+        params = _glm_kernel_parameters()
+        if not params or (
+            fused_quant and not {"y_int8", "y_int8_scale"}.issubset(params)
+        ):
+            return None
+        native_pack = "y_quant_pack" in params
+
+    import deep_gemm
+
     rows, hidden = x.shape
     hc = residual.shape[1]
     if hc != 4 or hidden % 512 != 0:
@@ -117,7 +153,8 @@ def mhc_mega_boundary_maca(
 
     x = x.contiguous()
     residual = residual.contiguous()
-    pre = pre.contiguous()
+    if not normal_mode:
+        pre = pre.contiguous()
     post = post.contiguous()
     comb = comb.contiguous()
     fn = fn.contiguous()
@@ -129,8 +166,8 @@ def mhc_mega_boundary_maca(
 
     updated = torch.empty_like(residual)
     normalized = torch.empty_like(x)
-    next_pre = torch.empty((rows, hc, 1), device=x.device, dtype=torch.float32)
-    next_post = torch.empty_like(next_pre)
+    next_post = torch.empty((rows, hc, 1), device=x.device, dtype=torch.float32)
+    next_pre = None if normal_mode else torch.empty_like(next_post)
     next_comb = torch.empty_like(comb)
 
     if fused_quant or packed_quant:
@@ -155,10 +192,16 @@ def mhc_mega_boundary_maca(
             )
         packed = torch.empty((rows, packed_size), device=x.device, dtype=torch.bfloat16)
 
+    optional_outputs = {}
+    if not normal_mode or fused_quant:
+        optional_outputs.update(y_int8=y_int8, y_int8_scale=y_int8_scale)
+    if native_pack:
+        optional_outputs["y_quant_pack"] = packed
+
     deep_gemm.mega_mhc(
         x=x,
         residual=residual,
-        shifted_prev_mix=pre.unsqueeze(-1),
+        shifted_prev_mix=None if normal_mode else pre.unsqueeze(-1),
         post_mix=post.unsqueeze(-1),
         comb_res_mix=comb,
         fn=fn,
@@ -178,16 +221,25 @@ def mhc_mega_boundary_maca(
         new_post_mix=next_post,
         new_comb_res_mix=next_comb,
         y_bf16=normalized,
-        y_int8=y_int8,
-        y_int8_scale=y_int8_scale,
-        y_quant_pack=packed,
         backend="maca_c",
+        **optional_outputs,
     )
+    if normal_mode and packed_quant and not native_pack:
+        # DeepEP rows consist of H INT8 values, one FP32 scale and padding.
+        row_bytes = packed.view(torch.uint8)
+        row_bytes[:, :hidden].copy_(y_int8.view(torch.uint8))
+        scale_bytes = y_int8_scale.view(rows, 1).view(torch.uint8)
+        row_bytes[:, hidden : hidden + 4].copy_(scale_bytes)
+        row_bytes[:, hidden + 4 :].zero_()
     return (
         updated,
         normalized,
         y_int8,
         y_int8_scale,
         packed,
-        (next_pre.squeeze(-1), next_post.squeeze(-1), next_comb),
+        (
+            None if normal_mode else next_pre.squeeze(-1),
+            next_post.squeeze(-1),
+            next_comb,
+        ),
     )

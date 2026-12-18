@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.dsa.kpool_plan import (
     update_pooled_paged_mqa_metadata,
 )
 from sglang.srt.layers.cp.interleave_kpool import local_query_inputs
+from sglang.srt.utils import is_maca
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
@@ -54,13 +55,24 @@ class DeepseekSparseAttnBackendKPoolMixin:
             topk_indices is None
             or self.dsa_index_kpool <= 1
             or dsa_impl in ("fa3", "tilelang", "trtllm")
+            or (
+                phase == "decode"
+                and dsa_impl == "flashmla_kv"
+                and is_maca()
+                and (
+                    self._dequantize_flashmla_kpool_fp8
+                    or (
+                        not self.dsa_kv_cache_is_quantized
+                        and self.token_to_kv_pool.dtype == torch.bfloat16
+                    )
+                )
+            )
             or (phase == "prefill" and dsa_impl == "flashmla_sparse")
         ):
             return
         raise NotImplementedError(
-            "index_kpool > 1 appends tail tokens to topk_indices and is "
-            f"currently only supported by the FA3/TileLang/TRTLLM (decode) or "
-            f"flashmla_sparse (prefill) DSA {phase} backend."
+            f"The DSA {phase} backend ({dsa_impl}) does not support the "
+            "tail-extended index table produced by index_kpool > 1 with this KV layout."
         )
 
     def _resolve_kpool_tail_backend(

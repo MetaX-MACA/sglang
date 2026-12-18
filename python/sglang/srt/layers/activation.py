@@ -134,6 +134,33 @@ if is_npu():
 logger = logging.getLogger(__name__)
 
 
+def resolve_silu_mul_int8_backend(
+    limit: Optional[float], dtype: torch.dtype
+) -> Optional[str]:
+    """Select a Dense INT8 activation kernel for the actual input contract."""
+    if (
+        _is_maca
+        and envs.MX_ENABLE_DEEP_GEMM_OPS.get()
+        and limit is not None
+        and dtype == torch.bfloat16
+    ):
+        from sglang.kernels.ops.quantization.int8_kernel import (
+            has_fused_silu_mul_clamp_quant_int8,
+        )
+
+        if has_fused_silu_mul_clamp_quant_int8():
+            return "clamp"
+
+    name = "fused_silu_mul_dq_nomask_quant_nopack"
+    if _is_maca and not hasattr(torch.ops.sgl_kernel, name):
+        try:
+            import mcoplib.sgl_kernel  # noqa: F401
+        except (ImportError, OSError):
+            return None
+    packet = getattr(torch.ops.sgl_kernel, name, None)
+    return "nopack" if callable(getattr(packet, "default", None)) else None
+
+
 class SiluAndMul(BaseFusedOp):
     def __init__(self, fused_quant=False, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -159,35 +186,46 @@ class SiluAndMul(BaseFusedOp):
 
     def forward_cuda(
         self, x: torch.Tensor, limit: Optional[float] = None
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.fused_quant:
             if x.ndim != 2:
                 raise ValueError("Fused INT8 SiLU requires a 2D input")
-            if (
-                _is_maca
-                and envs.MX_ENABLE_DEEP_GEMM_OPS.get()
-                and limit is not None
-                and x.dtype == torch.bfloat16
-            ):
+            if x.shape[1] % 2:
+                raise ValueError("Fused INT8 SiLU requires an even input width")
+            backend = resolve_silu_mul_int8_backend(limit, x.dtype)
+            if backend == "clamp":
                 from sglang.kernels.ops.quantization.int8_kernel import (
                     fused_silu_mul_clamp_quant_int8,
                 )
 
                 return fused_silu_mul_clamp_quant_int8(x.contiguous(), float(limit))
-            output = torch.empty(
-                (x.shape[0], x.shape[1] // 2), device=x.device, dtype=torch.int8
-            )
-            scale = torch.empty((x.shape[0], 1), device=x.device, dtype=torch.float32)
-            torch.ops.sgl_kernel.fused_silu_mul_dq_nomask_quant_nopack.default(
-                output, scale, x, limit, None
-            )
-            return (output, scale)
-        else:
-            d = x.shape[-1] // 2
-            output_shape = x.shape[:-1] + (d,)
-            out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
-            silu_and_mul(x, out)
-            return out
+            if backend == "nopack":
+                output = torch.empty(
+                    (x.shape[0], x.shape[1] // 2), device=x.device, dtype=torch.int8
+                )
+                scale = torch.empty((x.shape[0], 1), device=x.device, dtype=torch.float32)
+                if x.shape[0]:
+                    torch.ops.sgl_kernel.fused_silu_mul_dq_nomask_quant_nopack.default(
+                        output, scale, x.contiguous(), limit, None
+                    )
+                return output, scale
+            # A non-BF16 input can invalidate a clamp-only route selected at init.
+            # Let the linear method quantize the uncompressed activation.
+            if limit is not None:
+                from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+                    silu_and_mul_clamp,
+                )
+
+                out = x.new_empty((x.shape[0], x.shape[1] // 2))
+                if x.shape[0]:
+                    silu_and_mul_clamp(x.contiguous(), out, float(limit))
+                return out
+
+        d = x.shape[-1] // 2
+        output_shape = x.shape[:-1] + (d,)
+        out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
+        silu_and_mul(x, out)
+        return out
 
     def forward_aiter(self, x: torch.Tensor, limit: float = 0.0) -> torch.Tensor:
         d = x.shape[-1] // 2

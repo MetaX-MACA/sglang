@@ -82,7 +82,9 @@ class TestGlm5NextModelOpt(CustomTestCase):
             self._hf_config(), config
         )
 
-        self.assertIn("shared experts unquantized", reason)
+        self.assertTrue(config.is_layer_excluded("model.layers.11.mlp.shared_experts"))
+        self.assertFalse(config.is_layer_excluded("model.layers.11.mlp.experts"))
+        self.assertIn("shared experts at a higher precision", reason)
 
     def test_radixark_uniform_fp4_shared_experts_keep_fusion(self):
         config = self._config(RADIXARK_EXCLUDE_MODULES)

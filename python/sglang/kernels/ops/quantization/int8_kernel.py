@@ -1,6 +1,7 @@
 # 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 import logging
 import math
+from functools import partial
 from typing import Tuple
 
 import torch
@@ -212,26 +213,28 @@ def per_token_quant_int8(x, scale_dtype=torch.float32, cal_sum=False):
         return x_q, scales
 
 
-def has_fused_silu_mul_clamp_quant_int8() -> bool:
-    """Return whether a MACA fused SiLU-mul-clamp + INT8 quant backend is available."""
+def _resolve_fused_silu_mul_clamp_quant_int8():
+    """Resolve both the backend and its calling convention for MACA."""
     if not _is_maca:
-        return False
+        return None
     if envs.MX_ENABLE_DEEP_GEMM_OPS.get():
         try:
-            import deep_gemm
-
-            if hasattr(deep_gemm, "fused_silu_mul_clamp_quant_int8"):
-                return True
-        except ImportError:
+            from deep_gemm import fused_silu_mul_clamp_quant_int8 as deep_gemm_op
+        except (ImportError, OSError):
             pass
+        else:
+            if callable(deep_gemm_op):
+                return partial(deep_gemm_op, backend="maca_c")
     try:
-        from mcoplib import op as _mcoplib_op
+        from mcoplib.op import fused_silu_mul_clamp_quant_int8 as mcoplib_op
+    except (ImportError, OSError):
+        return None
+    return mcoplib_op if callable(mcoplib_op) else None
 
-        if hasattr(_mcoplib_op, "fused_silu_mul_clamp_quant_int8"):
-            return True
-    except ImportError:
-        pass
-    return False
+
+def has_fused_silu_mul_clamp_quant_int8() -> bool:
+    """Use the same backend selection as the execution path."""
+    return _resolve_fused_silu_mul_clamp_quant_int8() is not None
 
 
 def fused_silu_mul_clamp_quant_int8(
@@ -267,20 +270,10 @@ def fused_silu_mul_clamp_quant_int8(
             ),
         )
 
-    if envs.MX_ENABLE_DEEP_GEMM_OPS.get():
-        from deep_gemm import (
-            fused_silu_mul_clamp_quant_int8 as deep_gemm_fused_silu_quant,
-        )
-
-        quantized, scales = deep_gemm_fused_silu_quant(
-            gate_up, limit, backend="maca_c"
-        )
-    else:
-        from mcoplib.op import (
-            fused_silu_mul_clamp_quant_int8 as _mc_fused_silu_quant,
-        )
-
-        quantized, scales = _mc_fused_silu_quant(gate_up, limit)
+    op = _resolve_fused_silu_mul_clamp_quant_int8()
+    if op is None:
+        raise RuntimeError("No MACA fused SiLU-mul-clamp INT8 backend is available")
+    quantized, scales = op(gate_up, limit)
     if quantized.shape != (rows, output_width) or quantized.dtype != torch.int8:
         raise RuntimeError(
             "fused_silu_mul_clamp_quant_int8 returned an unexpected quantized "

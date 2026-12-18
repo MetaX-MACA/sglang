@@ -400,6 +400,7 @@ class TestMACAFlashMLACacheLayout(CustomTestCase):
         backend.dsa_kv_cache_store_fp8 = False
         backend.dsa_kv_cache_store_int8 = True
         backend.dsa_kv_cache_is_quantized = True
+        backend.dsa_index_kpool = 1
         backend.physical_page_size = 64
         backend.kv_cache_dim = 656
         layer = SimpleNamespace(tp_q_head_num=2, head_dim=576)
@@ -436,6 +437,7 @@ class TestMACAFlashMLACacheLayout(CustomTestCase):
             dsa_kv_cache_store_int8=False,
             flashmla_kv_num_q_heads=4,
             dsa_index_topk=4,
+            dsa_index_kpool=1,
         )
         layer = SimpleNamespace(tp_q_head_num=2, head_dim=3)
         q = torch.arange(12, dtype=torch.float32).view(2, 2, 3) / 10

@@ -277,6 +277,7 @@ class TestMacaMergeContracts(CustomTestCase):
             "python/sglang/srt/layers/quantization/w8a8_int8.py",
             "apply",
             {
+                "torch": NS(dtype=DType, bfloat16=DType.BF16),
                 "use_intel_amx_backend": lambda _: False,
                 "_is_cpu_arm64": False,
                 "int8_scaled_mm": gemm,
@@ -448,7 +449,7 @@ class TestMacaMergeContracts(CustomTestCase):
         gemm = Mock()
         triton_kernel = MagicMock()
         ns = {
-            "torch": NS(bfloat16=DType.BF16, float16=object()),
+            "torch": NS(bfloat16=DType.BF16, float16=object(), int8=DType.INT8),
             "tl": NS(bfloat16=object()),
             "triton": NS(cdiv=lambda a, b: (a + b - 1) // b),
             "_is_maca": True,
@@ -699,6 +700,8 @@ class TestMacaMergeContracts(CustomTestCase):
                         flashmla_kv_num_q_heads=64,
                         physical_page_size=64,
                         dsa_index_topk=64,
+                        dsa_index_kpool=1,
+                        _dequantize_flashmla_kpool_fp8=False,
                     )
                     metadata = NS(
                         dsa_cache_seqlens_int32=None,
@@ -1048,6 +1051,7 @@ class TestMacaMergeContracts(CustomTestCase):
                     swiglu_limit=1.0,
                     allow_fused_down=False,
                     use_fused_clamp_act_mul=False,
+                    _can_use_mcoplib_silu_fp8=lambda _: False,
                     fused_quant=False,
                     gate_up_proj=lambda x: (source, None),
                     down_proj=lambda x: (x, None),

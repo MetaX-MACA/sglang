@@ -131,7 +131,10 @@ class TestMacaDsaInt8KV(CustomTestCase):
 
         backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
         backend.device_sm_major = 8
-        prefill_indices = indices[:1, :, :2048].contiguous()
+        backend.dsa_index_kpool = getattr(pool, "index_kpool", 1)
+        backend.dsa_index_topk = 2048
+        width = backend.dsa_index_topk + backend.dsa_index_kpool - 1
+        prefill_indices = indices[:1, :, :width].contiguous()
         prefill_expected, _ = flash_mla_with_kvcache_torch(
             query[:1], paged, prefill_indices
         )
@@ -155,6 +158,7 @@ class TestMacaDsaInt8KV(CustomTestCase):
         routes = F.pad(routes, (0, 2044), value=-1)
         layer = SimpleNamespace(tp_q_head_num=16, head_dim=576)
         metadata = SimpleNamespace(
+            flashmla_sched_metadata=SimpleNamespace(tile_scheduler_metadata=None),
             dsa_cache_seqlens_int32=torch.tensor(
                 [4, 3], device="cuda", dtype=torch.int32
             )
@@ -166,6 +170,11 @@ class TestMacaDsaInt8KV(CustomTestCase):
         cache = pool.get_key_buffer(0)
         paged = cache.view(-1, 64, 1, 656)
         backend = SimpleNamespace(
+            dsa_kv_cache_store_fp8=True,
+            dsa_kv_cache_store_int8=False,
+            qk_rope_head_dim=64,
+            dsa_index_kpool=1,
+            _dequantize_flashmla_kpool_fp8=False,
             dsa_kv_cache_is_quantized=True,
             kv_lora_rank=512,
             flashmla_kv_num_q_heads=64,

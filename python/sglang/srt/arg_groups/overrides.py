@@ -2064,10 +2064,14 @@ def _dp_lm_head_validation(view: Any) -> dict:
         if view.attn_cp_size > 1:
             raise ValueError("--lm-head-tp-size cannot be used with --attn-cp-size > 1")
         hf_config = model_config_of(view).hf_config
-        if (
-            hf_config.architectures[0] != "GlmMoeDsaForCausalLM"
-            or getattr(hf_config, "tie_word_embeddings", False)
-        ):
+        arch = hf_config.architectures[0]
+        if arch == "GlmMoeDsaForCausalLM":
+            head_config = hf_config
+        elif arch == "Glm5NextForConditionalGeneration":
+            head_config = getattr(hf_config, "text_config", None)
+        else:
+            head_config = None
+        if head_config is None or getattr(head_config, "tie_word_embeddings", False):
             raise ValueError("--lm-head-tp-size requires an untied GLM DSA LM head")
         ranks_per_dp = view.tp_size // view.attn_dp_size
         if width % ranks_per_dp and ranks_per_dp % width:

@@ -47,9 +47,19 @@ class MHCState:
     h_res: Optional[torch.Tensor] = None
     h_post: Optional[torch.Tensor] = None
 
-    @staticmethod
-    def _resolve_out_norm(out_norm):
+    # Explicit model opt-in. Other MHC users retain their MACA norm policy.
+    allow_maca_norm: bool = False
+    hc_mlp_to_attn: Optional[Callable] = None
+    prepared_attention: Optional[tuple] = None
+
+    def _resolve_out_norm(self, out_norm):
         if out_norm is None:
+            return None, None
+        if is_maca() and (
+            not self.allow_maca_norm
+            or getattr(out_norm, "fused_quant", False)
+            or out_norm.weight.dtype != torch.bfloat16
+        ):
             return None, None
         return out_norm.weight.data, out_norm.variance_epsilon
 
@@ -57,10 +67,13 @@ class MHCState:
         self, hidden_states, out_norm: Optional[torch.nn.Module] = None
     ):
         residual = hidden_states
-        if not is_maca():
-            out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
-        else:
-            out_norm_weight, out_norm_eps = None, None
+        prepared = self.prepared_attention
+        self.prepared_attention = None
+        # Row transport can replace the residual. Never reuse another layout.
+        if prepared is not None and prepared[0] is residual:
+            _, layer_input, self.h_res, self.h_post = prepared
+            return layer_input, residual
+        out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
         hidden_states, self.h_res, self.h_post, norm_fused = self.hc_attn_pre(
             hidden_states, out_norm_weight, out_norm_eps
         )
@@ -71,10 +84,7 @@ class MHCState:
     def update_and_read_ffn_input(
         self, hidden_states, residual, out_norm: Optional[torch.nn.Module] = None
     ):
-        if not is_maca():
-            out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
-        else:
-            out_norm_weight, out_norm_eps = None, None
+        out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
         if self.hc_ffn_post_pre is not None and hidden_states.shape[0] != 0:
             # Returns None when it declines -- no fused kernel for this platform
             # or shape, or a shape the fusion is slower at -- and the chain runs.
@@ -243,7 +253,18 @@ class _FfnUpdate:
         self.state = state
 
     def update(self, hidden_states, residual):
-        hidden_states = self.state.apply_post(hidden_states, residual)
+        fused = None
+        if (
+            self.state.hc_mlp_to_attn is not None
+            and not self.state.is_last_layer
+            and hidden_states.shape[0] > 0
+        ):
+            fused = self.state.hc_mlp_to_attn(
+                hidden_states, residual, self.state.h_res, self.state.h_post
+            )
+        hidden_states = (
+            self.state.apply_post(hidden_states, residual) if fused is None else fused
+        )
         self.state.clear_coefficients()
         if self.state.is_last_layer:
             hidden_states = hc_contract(hidden_states, self.state.hc_mult)
