@@ -953,8 +953,9 @@ def _fused_moe_kernel_sequence(
         assert enable_mctlass_fused_moe_python_api, (
             "int4_w4a8 only support enable_mctlass_fused_moe_python_api now"
         )
-        K = w2.shape[1]
+        K = hidden_states.shape[1]
         w1_view = w1.view(dtype=torch.quint4x2)
+        # Reuse pre-quantized activations or query with a view and explicit K.
         hidden_states_int8 = (
             a1_q
             if (
@@ -962,29 +963,22 @@ def _fused_moe_kernel_sequence(
                 and a1_q.dtype == torch.int8
                 and a1_q.shape == hidden_states.shape
             )
-            else torch.empty_strided(
-                hidden_states.shape,
-                hidden_states.stride(),
-                dtype=torch.int8,
-                device=hidden_states.device,
-            )
+            else hidden_states.view(torch.int8)
         )
         kernel_m = gemm.get_kernel_m(
             hidden_states_int8,
             w1_view,
             intermediate_cache1,
-            w1_view.size(0),
-            hidden_states_int8.shape[0],
+            E,
+            num_tokens,
             N,
             K,
-            topk_ids.shape[1],
-            mul_weight=False,
+            topk,
+            mul_weight=apply_router_weight_on_input,
         )
-
         assert kernel_m > 0, (
-            "cutlass_fused_moe_w4a8 BLOCK_SIZE_M must greater than zero."
+            "FusedMoeGEMM.get_kernel_m must return a positive up tile"
         )
-        # override kernel_m to config["BLOCK_SIZE_M"]
         stage1_config["BLOCK_SIZE_M"] = kernel_m
         stage2_config["BLOCK_SIZE_M"] = kernel_m
 
@@ -1472,7 +1466,27 @@ def _fused_moe_kernel_sequence(
     )
 
     down_m = None
-    if (is_fp4_experts and not use_fp4_w4a8) or (
+    if use_int4_w4a8:
+        # Fused SiLU quantization returns (INT8 activations, scales).
+        down_input = (
+            intermediate_cache2[0]
+            if isinstance(intermediate_cache2, tuple)
+            else intermediate_cache2
+        )
+        down_m = gemm.get_kernel_m(
+            down_input.view(torch.int8),
+            w2.view(dtype=torch.quint4x2),
+            intermediate_cache3,
+            E,
+            down_input.shape[0],
+            w2.shape[1],
+            down_input.shape[1],
+            1,
+            mul_weight=not apply_router_weight_on_input
+            and (not no_combine or no_combine_keep_router_weight),
+        )
+        assert down_m > 0, "FusedMoeGEMM.get_kernel_m must return a positive down tile"
+    elif (is_fp4_experts and not use_fp4_w4a8) or (
         enable_mctlass_fused_moe_python_api
         and envs.ENABLE_MACA_SGLANG_FUSED_MOE_MCTLASS_W4A16.get()
         and use_int4_w4a16
