@@ -200,6 +200,13 @@ class SchedulerPPMixin:
                             next_batch_result,
                         )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+                if (
+                    self._pp_sync_before_send
+                    and cur_batch is not None
+                    and cur_batch.forward_mode == ForwardMode.EXTEND
+                    and self.launch_event is not None
+                ):
+                    self.launch_event.synchronize()
                 if not self.pp_group.is_last_rank:
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
@@ -580,6 +587,11 @@ class SchedulerPPMixin:
         self.send_output_work = []
         self.send_proxy_requires_forward_fence = False
         self.launch_event = None
+        self._pp_sync_before_send: bool = envs.SGLANG_PP_SYNC_BEFORE_SEND.get()
+        if self._pp_sync_before_send:
+            logger.info(
+                "[PP_SYNC_BEFORE_SEND] enabled (prefill-only): syncing launch_event before send_proxy"
+            )
         self.pp_proxy_recv_event = None
         self.pp_send_done_event = None
         # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
