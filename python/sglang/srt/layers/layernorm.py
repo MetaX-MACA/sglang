@@ -639,7 +639,10 @@ class RMSNorm(BaseFusedOp):
         self.packed_quant = packed_quant
         self.packed_size = packed_size
         self.return_quant_tuple = return_quant_tuple
-        self._use_int8_output_buffers = envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+        self._use_int8_output_buffers = (
+            envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+            or envs.MX_ENABLE_STRIDED_RMSNORM_INT8.get()
+        )
 
     @staticmethod
     def can_skip_int8_quant_zeroing(x: torch.Tensor) -> bool:
@@ -669,7 +672,12 @@ class RMSNorm(BaseFusedOp):
                 residual=kernel_residual,
             )
         else:
-            x = x.contiguous()
+            # Only some MACA kernels accept row strides. The fallback requires contiguous input.
+            if (
+                not envs.MX_ENABLE_STRIDED_RMSNORM_INT8.get()
+                or x.stride(-1) != 1
+            ):
+                x = x.contiguous()
 
             quant_out = torch.empty_like(
                 x, dtype=torch.int8, memory_format=torch.contiguous_format
