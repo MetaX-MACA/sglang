@@ -271,6 +271,9 @@ def encode_simple_chat(
             real_input = encoding_dsv41.encode_messages(
                 messages, thinking_mode=thinking_mode
             )
+            # Preserve the encoder's control-token boundaries: literal control
+            # spellings inside user text must not become control tokens.
+            return encoding_dsv41.tokenize_prompt(real_input, tokenizer)
         else:
             from sglang.srt.entrypoints.openai import encoding_dsv32
 

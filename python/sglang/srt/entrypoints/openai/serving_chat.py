@@ -464,8 +464,14 @@ class OpenAIServingChat(OpenAIServingBase):
         Returns:
             Updated prompt_ids with assistant prefix appended
         """
-        encoded = self.tokenizer_manager.tokenizer.encode(assistant_prefix)
-        if encoded and encoded[0] == self.tokenizer_manager.tokenizer.bos_token_id:
+        tokenizer = self.tokenizer_manager.tokenizer
+        if getattr(self, "chat_encoding_spec", None) == "dsv41":
+            encoded = encoding_dsv41.tokenize_prompt(
+                encoding_dsv41._assistant_content(assistant_prefix), tokenizer
+            )
+        else:
+            encoded = tokenizer.encode(assistant_prefix)
+        if encoded and encoded[0] == tokenizer.bos_token_id:
             encoded = encoded[1:]
         return prompt_ids + encoded
 
@@ -1542,7 +1548,11 @@ class OpenAIServingChat(OpenAIServingBase):
         messages = [msg.model_dump() for msg in request.messages]
         for message in messages:
             normalize_assistant_tool_call_arguments(
-                message, strict=self.chat_encoding_spec != "kimi_k3"
+                message,
+                # The V4.1 encoder decodes object arguments itself and also
+                # accepts JSON-encoded strings (including double-encoded ones),
+                # matching the reference/serving implementation.
+                strict=self.chat_encoding_spec not in ("kimi_k3", "dsv41"),
             )
 
         prompt_ids = self._encode_messages(
@@ -1600,11 +1610,15 @@ class OpenAIServingChat(OpenAIServingBase):
                 messages, request
             )
 
+            # The tools prompt is absent when no effective tools remain (no
+            # tools, tool_choice="none", ...), matching the reference encoder.
             request_tools = request.tools if tools else None
 
             # An empty system message hosts the request tools; dsv41 renders a
             # system token for it, so it only gets one when tools need the host.
-            if messages[0]["role"] != "system" and (request_tools or not is_dsv41):
+            if messages[0]["role"] != "system" and (
+                request_tools or not is_dsv41
+            ):
                 messages.insert(0, {"role": "system", "content": ""})
             if request_tools:
                 messages[0]["tools"] = [
@@ -1655,20 +1669,27 @@ class OpenAIServingChat(OpenAIServingBase):
                     ),
                     return_multi_modal_data=True,
                 )
+                if assistant_prefix:
+                    assistant_prefix = encoding_dsv41.escape_image_placeholder(
+                        assistant_prefix
+                    )
+                image_special_ids = None
                 if media["images"]:
                     if not is_multimodal:
                         raise ValueError("image input is not supported for this model")
                     image_data.extend(
                         ImageData(url=image["url"]) for image in media["images"]
                     )
-                    tokenizer = self.tokenizer_manager.tokenizer
-                    real_input = real_input.replace(
-                        encoding_dsv41.IMAGE_PLACEHOLDER,
-                        tokenizer.convert_ids_to_tokens(
-                            self.tokenizer_manager.image_token_id
-                        ),
-                    )
-                prompt_ids = self.tokenizer_manager.tokenizer.encode(real_input)
+                    image_token_id = self.tokenizer_manager.image_token_id
+                    if image_token_id is not None:
+                        image_special_ids = {
+                            encoding_dsv41.IMAGE_PLACEHOLDER: image_token_id
+                        }
+                prompt_ids = encoding_dsv41.tokenize_prompt(
+                    real_input,
+                    self.tokenizer_manager.tokenizer,
+                    special_token_ids=image_special_ids,
+                )
             else:
                 real_input = encoding_dsv32.encode_messages(
                     messages, thinking_mode=thinking_mode
