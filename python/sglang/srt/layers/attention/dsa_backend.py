@@ -4352,7 +4352,24 @@ class DeepseekSparseAttnBackend(
         )
 
     @property
+    def _dequantize_flashmla_glm53_int8(self) -> bool:
+        # GLM-5.3-Flash stores 528-byte NoPE INT8 rows. The MACA FlashMLA
+        # vendor path gathers top-k rows, dequantizes them to BF16, and uses
+        # the ordinary BF16 FlashMLA kernel.
+        return (
+            is_maca()
+            and self.glm53_flash_int8
+            and self.dsa_kv_cache_store_int8
+            and self.qk_rope_head_dim == 0
+            and envs.MX_ENABLE_GLM53_INT8_KV_FLASHMLA.get()
+        )
+
+    @property
     def _use_triton_flashmla_kv(self) -> bool:
+        # GLM-5.3 INT8 uses the MACA vendor FlashMLA path after selected-row
+        # BF16 dequantization, even when the Triton fallback is enabled.
+        if self._dequantize_flashmla_glm53_int8:
+            return False
         # The upstream FP8 FlashMLA ABI does not interpret INT8 packed values.
         # MACA keeps its vendor path unless the correctness fallback is enabled.
         return (self.dsa_kv_cache_store_int8 and not is_maca()) or (

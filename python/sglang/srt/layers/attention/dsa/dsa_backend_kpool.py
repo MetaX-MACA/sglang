@@ -61,6 +61,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
                 and is_maca()
                 and (
                     self._dequantize_flashmla_kpool_fp8
+                    or self._dequantize_flashmla_glm53_int8
                     or (
                         not self.dsa_kv_cache_is_quantized
                         and self.token_to_kv_pool.dtype == torch.bfloat16

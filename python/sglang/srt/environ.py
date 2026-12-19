@@ -979,6 +979,10 @@ class Envs:
     # Dequantize FP8 KV rows selected by top-k before the TileLang decode/verify
     # kernel on platforms without a native-FP8 TileLang build (e.g. MACA C550).
     MX_ENABLE_NSA_FP8_DEQUANT_TILELANG = EnvBool(False)
+    # GLM-5.3-Flash INT8 packed KV master switch:
+    # 1 = flashmla_sparse prefill + selected-row dequant FlashMLA decode
+    # 0 = TileLang prefill + TileLang decode.
+    MX_ENABLE_GLM53_INT8_KV_FLASHMLA = EnvBool(False)
     # Use the one-program-per-token optimized FP8 KV quant/dequant Triton
     # kernels in place of the grid-per-block originals.
     MX_ENABLE_NSA_FP8_KV_STORE = EnvBool(False)

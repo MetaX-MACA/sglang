@@ -812,7 +812,14 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     model_arch = hf_config.architectures[0]
     glm53_flash_int8 = (
         view.kv_cache_dtype == "int8"
-        and model_arch == "Glm5NextForConditionalGeneration"
+        and model_arch
+        in (
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForConditionalGenerationNextN",
+        )
+    )
+    glm53_flash_int8_flashmla = (
+        glm53_flash_int8 and envs.MX_ENABLE_GLM53_INT8_KV_FLASHMLA.get()
     )
 
     kimi_k31 = is_kimi_k31(hf_config)
@@ -914,9 +921,13 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             declared["dsa_decode_backend"] = "triton"
     elif glm53_flash_int8:
         if not user_set_prefill:
-            declared["dsa_prefill_backend"] = "tilelang"
+            declared["dsa_prefill_backend"] = (
+                "flashmla_sparse" if glm53_flash_int8_flashmla else "tilelang"
+            )
         if not user_set_decode:
-            declared["dsa_decode_backend"] = "tilelang"
+            declared["dsa_decode_backend"] = (
+                "flashmla_kv" if glm53_flash_int8_flashmla else "tilelang"
+            )
     elif kv_cache_dtype == "int8":
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = "flashmla_sparse"
@@ -1697,14 +1708,22 @@ def _mla_kv_cache_dtype_checks(view: Any) -> dict:
     if (
         view.kv_cache_dtype == "int8"
         and model_config_of(view).hf_config.architectures[0]
-        == "Glm5NextForConditionalGeneration"
+        in (
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForConditionalGenerationNextN",
+        )
     ):
-        if (view.dsa_prefill_backend, view.dsa_decode_backend) != (
-            "tilelang",
-            "tilelang",
-        ):
+        backends = (view.dsa_prefill_backend, view.dsa_decode_backend)
+        tilelang_path = backends == ("tilelang", "tilelang")
+        flashmla_path = (
+            envs.MX_ENABLE_GLM53_INT8_KV_FLASHMLA.get()
+            and backends == ("flashmla_sparse", "flashmla_kv")
+        )
+        if not (tilelang_path or flashmla_path):
             raise ValueError(
-                "GLM-5.3-Flash INT8 KV requires TileLang prefill and decode"
+                "GLM-5.3-Flash INT8 KV requires either TileLang prefill/decode "
+                "or flashmla_sparse prefill + FlashMLA decode with "
+                "MX_ENABLE_GLM53_INT8_KV_FLASHMLA=1"
             )
 
     if (
