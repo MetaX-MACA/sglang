@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 register_dspark_dp_a2a_backends(
     "KimiK3ForConditionalGeneration", ("none", "deepep", "megamoe", "mori")
 )
+register_dspark_dp_a2a_backends(
+    "KimiK31ForConditionalGeneration", ("none", "deepep", "megamoe", "mori")
+)
 
 
 def _require_kimi_k3_cutedsl_dcp_support() -> None:
