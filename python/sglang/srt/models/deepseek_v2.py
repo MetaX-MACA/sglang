@@ -1803,9 +1803,12 @@ class DeepseekV2MoE(nn.Module):
         shared_output = None
         shared_event = None
         sbo_fusion_enabled = self._fuse_shared_experts_inside_sbo and not self.is_nextn
-        sbo_overlap_dispatch_flag = not self.is_nextn and (
-            SboFlags.enable_dispatch_shared_one_stream_overlap()
-            or envs.MX_ENABLE_SBO_OVERLAP_DISPATCH.get()
+        sbo_overlap_dispatch_flag = (
+            not self.is_nextn and SboFlags.enable_dispatch_shared_one_stream_overlap()
+        ) or (
+            envs.MX_ENABLE_SBO_OVERLAP_DISPATCH.get()
+            and self.num_fused_shared_experts == 0
+            and isinstance(self.experts.dispatcher, MaybeTboDeepEPDispatcher)
         )
         sbo_overlap_combine_flag = (
             sbo_fusion_enabled and SboFlags.enable_combine_shared_two_stream_overlap()
