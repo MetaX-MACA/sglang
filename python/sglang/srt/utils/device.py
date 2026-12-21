@@ -619,7 +619,9 @@ def is_pin_memory_available(device=None) -> bool:
     return current_platform.is_pin_memory_available(device)
 
 
-_ASYNC_H2D_RING_SLOTS = 64
+_ASYNC_H2D_CHUNK_SLOTS = 16
+_ASYNC_H2D_NUM_CHUNKS = 4
+_ASYNC_H2D_RING_SLOTS = _ASYNC_H2D_CHUNK_SLOTS * _ASYNC_H2D_NUM_CHUNKS
 _ASYNC_H2D_MAX_ELEMS = 4096
 _ASYNC_H2D_TLS = threading.local()
 
@@ -649,35 +651,40 @@ def async_h2d(args: List, *, dtype: torch.dtype, device: torch.device) -> torch.
         _ASYNC_H2D_TLS.rings = rings
 
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    key = (dev_idx, dtype)
+    stream = torch.cuda.current_stream(dev_idx)
+    # Key by stream so chunk-boundary event ordering holds strictly per stream.
+    key = (dev_idx, stream.cuda_stream, dtype)
     entry = rings.get(key)
     if entry is None:
-        ring = [
-            (
-                torch.empty((_ASYNC_H2D_MAX_ELEMS,), dtype=dtype, pin_memory=True),
-                None,
-            )
+        bufs = [
+            torch.empty((_ASYNC_H2D_MAX_ELEMS,), dtype=dtype, pin_memory=True)
             for _ in range(_ASYNC_H2D_RING_SLOTS)
         ]
-        entry = [ring, 0]
+        events: List[Optional[torch.cuda.Event]] = [None] * _ASYNC_H2D_NUM_CHUNKS
+        entry = [bufs, events, 0]
         rings[key] = entry
 
-    ring, idx = entry
-    slot_buf, slot_ev = ring[idx]
-    if slot_ev is not None and not slot_ev.query():
-        slot_ev.synchronize()
+    bufs, events, idx = entry
+    chunk = idx // _ASYNC_H2D_CHUNK_SLOTS
+    in_chunk = idx % _ASYNC_H2D_CHUNK_SLOTS
+    if in_chunk == 0:
+        ev = events[chunk]
+        if ev is not None and not ev.query():
+            ev.synchronize()
 
-    staged = slot_buf[:numel].view(cpu_tmp.shape)
+    staged = bufs[idx][:numel].view(cpu_tmp.shape)
     staged.copy_(cpu_tmp)
 
     dst = torch.empty(cpu_tmp.shape, dtype=dtype, device=dev)
     dst.copy_(staged, non_blocking=True)
 
-    if slot_ev is None:
-        slot_ev = torch.cuda.Event()
-    slot_ev.record(torch.cuda.current_stream(dev_idx))
-    ring[idx] = (slot_buf, slot_ev)
-    entry[1] = (idx + 1) % _ASYNC_H2D_RING_SLOTS
+    if in_chunk == _ASYNC_H2D_CHUNK_SLOTS - 1:
+        ev = events[chunk]
+        if ev is None:
+            ev = torch.cuda.Event()
+            events[chunk] = ev
+        ev.record(stream)
+    entry[2] = (idx + 1) % _ASYNC_H2D_RING_SLOTS
     return dst
 
 
