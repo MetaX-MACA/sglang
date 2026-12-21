@@ -3898,6 +3898,7 @@ class KimiK3LinearForCausalLM(nn.Module):
     # q_proj scheme while the weight loader packs q/k/v/g into its shards.
     packed_modules_mapping = {
         "fused_qkvg_proj": ["q_proj", "k_proj", "v_proj", "g_proj"],
+        "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],
     }
 
     def __init__(
@@ -4444,6 +4445,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "qkv_conv1d": ["q_conv1d", "k_conv1d", "v_conv1d"],
         "fused_qkvg_proj": ["q_proj", "k_proj", "v_proj", "g_proj"],
+        "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],
         "fused_qkvbfg_a_proj": [
             "q_proj",
             "k_proj",
