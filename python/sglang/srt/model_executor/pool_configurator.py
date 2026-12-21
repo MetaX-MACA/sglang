@@ -1098,6 +1098,13 @@ def compute_swa_request_cap(
     """Worst-case SWA slots the scheduler holds live at max_running_requests."""
     draft_tokens = get_spec().speculative_num_draft_tokens or 1
     eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
+    pd_decode = get_disagg().disaggregation_mode == "decode"
+    if pd_decode:
+        from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
+
+        if not windows_retire_by_forward():
+            # Token-cadence eviction bounds the retired-but-live window in rows.
+            draft_tokens = 1
 
     # __________[padding][eviction_interval][window]
     # Padding to make sure eviction point is page-aligned.
@@ -1111,9 +1118,9 @@ def compute_swa_request_cap(
     if max_running_requests is None:
         max_running_requests = get_schedule().max_running_requests
     num_reqs = max(1, max_running_requests // attn_dp_size)
-    if get_disagg().disaggregation_mode == "decode":
+    if pd_decode:
         return (
-            per_request * num_reqs
+            ceil_align(per_request, page_size) * num_reqs
             + (window + page_size) * get_disagg().disaggregation_decode_extra_slots
         )
     else:
