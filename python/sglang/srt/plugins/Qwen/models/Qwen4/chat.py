@@ -69,6 +69,11 @@ def process(original, service, request, *args, **kwargs):
             opts.update(
                 reasoning_effort=effort, enable_thinking=effort not in ("off", 0)
             )
+        # Keep Qwen4's special </think> token until the parser splits off the
+        # answer. Apply the upstream fix here only for separate reasoning.
+        # https://github.com/sgl-project/sglang/pull/56457
+        if service.reasoning_parser == "qwen4" and request.separate_reasoning:
+            request.skip_special_tokens = False
         request.chat_template_kwargs = opts
         request.reasoning_effort = None
     return original(service, request, *args, **kwargs)
