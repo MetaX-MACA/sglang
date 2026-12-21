@@ -414,6 +414,7 @@ class EagerRunner(BaseRunner):
         )
 
         input_ids = forward_batch.input_ids
+        local_input_embeds = None
         if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
             input_embeds, positions, model_kwargs = prepare_inputs(
                 forward_batch, **kwargs
@@ -425,7 +426,10 @@ class EagerRunner(BaseRunner):
                 model, input_ids, forward_batch, input_embeds
             )
             if input_embeds is None:
-                input_embeds = model.get_input_embeddings()(input_ids)
+                if embed_cp_input_ids := getattr(text_model, "embed_cp_input_ids", None):
+                    local_input_embeds = embed_cp_input_ids(input_ids, forward_batch)
+                if local_input_embeds is None:
+                    input_embeds = model.get_input_embeddings()(input_ids)
             positions = forward_batch.positions
             model_kwargs = {}
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
@@ -437,7 +441,9 @@ class EagerRunner(BaseRunner):
             forward_batch,
             input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
-            model_kwargs["input_embeds"] = sharded_input_embeds
+            model_kwargs["input_embeds"] = (
+                sharded_input_embeds if local_input_embeds is None else local_input_embeds
+            )
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
                 model_kwargs.setdefault("pp_proxy_tensors", pp_proxy_tensors)
             body = getattr(model, "model", text_model.model)

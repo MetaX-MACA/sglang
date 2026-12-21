@@ -82,6 +82,7 @@ from sglang.srt.layers.attention.graph_utils import (
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
@@ -5280,6 +5281,30 @@ class DeepseekV4ForCausalLM(
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.get_input_embeddings()
+
+    def embed_cp_input_ids(
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        metadata = forward_batch.attn_cp_metadata
+        forward_cp = getattr(self.model.embed_tokens, "forward_cp_interleave", None)
+        if (
+            not is_maca()
+            or forward_cp is None
+            or self.pp_group.world_size != 1
+            or input_ids.ndim != 1
+            or not isinstance(metadata, InterleaveContextParallelMetadata)
+            or not metadata.per_rank_actual_token
+            or len(set(metadata.per_rank_actual_token)) != 1
+            or getattr(forward_batch.spec_info, "hidden_states", None) is not None
+        ):
+            return None
+        rank = get_parallel().attn_cp_rank
+        logical_rows = metadata.per_rank_logical_token or metadata.per_rank_actual_token
+        return forward_cp(
+            input_ids[: metadata.total_seq_lens],
+            rank_rows=metadata.per_rank_actual_token[rank],
+            logical_rows=logical_rows[rank],
+        )
 
     def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
         if not self.pp_group.is_last_rank:
