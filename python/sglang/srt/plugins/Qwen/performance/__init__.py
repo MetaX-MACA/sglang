@@ -7,6 +7,7 @@ from . import (
     pp_extend_sync,
     qsa_mqa_decode,
 )
+from .qwen4 import prefill
 
 PATCH_MODULES = (
     fa3_fp8_cast,
@@ -14,4 +15,5 @@ PATCH_MODULES = (
     masked_int8,
     flashinfer_workspace,
     pp_extend_sync,
+    *prefill.PATCH_MODULES,
 )
