@@ -1,5 +1,17 @@
 """MetaX performance optimizations registered by the runtime patch package."""
 
-from . import fa3_fp8_cast, masked_int8, qsa_mqa_decode
+from . import (
+    fa3_fp8_cast,
+    flashinfer_workspace,
+    masked_int8,
+    pp_extend_sync,
+    qsa_mqa_decode,
+)
 
-PATCH_MODULES = (fa3_fp8_cast, qsa_mqa_decode, masked_int8)
+PATCH_MODULES = (
+    fa3_fp8_cast,
+    qsa_mqa_decode,
+    masked_int8,
+    flashinfer_workspace,
+    pp_extend_sync,
+)
