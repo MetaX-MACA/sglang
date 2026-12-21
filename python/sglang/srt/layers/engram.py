@@ -783,12 +783,6 @@ class _HostTable:
                 )
             self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
             if not per_node:
-                # Cached checkpoint pages, left by a previous server or by the loader,
-                # make the 512 MiB huge-page faults fall back, so empty them first.
-                # Page cache is node-wide: only the node leader drops it, others wait.
-                if self.group.local_rank == 0:
-                    _drop_page_cache_once("before pre-faulting the per-rank shard")
-                self.group.barrier()
                 np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
             err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
             if int(err) != 0:
@@ -1251,6 +1245,7 @@ def resolve_engram_config(columns: int) -> EngramConfig:
     elif (
         is_cuda()
         and tp > 1
+        and not config.lookup_ranks
         and parallel.attn_dp_size == tp
         and parallel.attn_cp_size == 1
         and cols_per_rank(columns, tp) is not None
@@ -1372,17 +1367,24 @@ class EngramEmbedding(nn.Module):
         self.use_int8 = use_int8
         self.quant_block_size, self.scale_dtype = _table_scale_format(use_int8)
         self.row_bytes = _table_row_bytes(dim, mxfp4)
-        self.tp_size = get_parallel().tp_size
-        tp_rank = get_parallel().tp_rank
-        self.row_start, row_end = shard_range(
-            num_embeddings, column_bounds, tp_rank, self.tp_size
-        )
+        parallel = get_parallel()
+        self.tp_size = parallel.tp_size
+        tp_rank = parallel.tp_rank
+        config = resolve_engram_config(len(column_bounds) - 1)
+        lookup_ranks = config.lookup_ranks
+        self.lookup_enabled = not lookup_ranks or tp_rank in lookup_ranks
+        if self.lookup_enabled:
+            shard = lookup_ranks.index(tp_rank) if lookup_ranks else tp_rank
+            self.row_start, row_end = shard_range(
+                num_embeddings, column_bounds, shard, len(lookup_ranks) or self.tp_size
+            )
+        else:
+            self.row_start = row_end = 0
         self.rows = row_end - self.row_start
         self.host_table: Optional[_HostTable] = None
         self._sort_host_reads = False
         self.staged_by_scheduler = False
         self.peer: Optional[_PeerShards] = None
-        config = resolve_engram_config(len(column_bounds) - 1)
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
         if config.replication == EngramReplication.GROUP_SHARDS:
@@ -1412,7 +1414,19 @@ class EngramEmbedding(nn.Module):
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
         elif config.placement == EngramPlacement.CPU:
-            self._init_host_table(num_embeddings, dim, layer_id, config.replication)
+            if (
+                config.replication == EngramReplication.NONE
+                and not envs.SGLANG_DEBUG_ENGRAM_USE_PIN_MEM.get()
+            ):
+                # Every TP rank joins before its owners start faulting host pages.
+                group = parallel.tp_group
+                if group.local_rank == 0:
+                    _drop_page_cache_once("before pre-faulting the per-rank shard")
+                group.barrier()
+            if self.lookup_enabled:
+                self._init_host_table(num_embeddings, dim, layer_id, config.replication)
+            else:
+                self._init_empty_host_shard()
         else:
             self.weight = nn.Parameter(
                 torch.empty(
@@ -1428,6 +1442,24 @@ class EngramEmbedding(nn.Module):
             )
         self.weight.weight_loader = self._load_rows
         self.scale.weight_loader = self._load_rows
+
+    def _init_empty_host_shard(self) -> None:
+        self.weight = nn.Parameter(
+            torch.empty(
+                (0, self.row_bytes),
+                dtype=_table_dtype(self.mxfp4, self.use_int8),
+                device="cpu",
+            ),
+            requires_grad=False,
+        )
+        self.scale = nn.Parameter(
+            torch.empty(
+                (0, self.dim // self.quant_block_size),
+                dtype=self.scale_dtype,
+                device="cpu",
+            ),
+            requires_grad=False,
+        )
 
     def _init_host_table(
         self, num_embeddings: int, dim: int, layer_id: int, replication: str
@@ -1475,6 +1507,8 @@ class EngramEmbedding(nn.Module):
         return self._host_table_ptrs
 
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
+        if not self.lookup_enabled:
+            return
         rows = slice(self.row_start, self.row_start + self.rows)
         dst = param.data[rows] if self._shared else param.data
         src = loaded_weight[rows]
@@ -1538,15 +1572,20 @@ class EngramEmbedding(nn.Module):
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
             values = self._owned_rows(all_indices)
             if parallel.attn_cp_size == self.tp_size:
-                out = values.new_empty((local_rows, *indices.shape[1:], self.dim))
-                parallel.attn_cp_group.reduce_scatter_tensor(out, values)
-                return out
+                return self.reduce_scatter_cp_rows(values, local_rows)
             values = self._reduce_owned_rows(values)
             start = parallel.attn_cp_rank * local_rows
             return values[start : start + local_rows]
         if self.tp_size > 1 and get_parallel().attn_dp_size > 1:
             return self._dp_sharded_lookup(indices, forward_batch)
         return self._lookup(indices)
+
+    def reduce_scatter_cp_rows(
+        self, values: torch.Tensor, local_rows: int
+    ) -> torch.Tensor:
+        out = values.new_empty((local_rows, *values.shape[1:]))
+        get_parallel().attn_cp_group.reduce_scatter_tensor(out, values)
+        return out
 
     def dequant_staged(
         self,
@@ -1896,12 +1935,15 @@ class Engram(nn.Module):
         *,
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
+        prefetched_cp_rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
         layer."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
-        if (
+        if prefetched_cp_rows is not None:
+            emb = self.embed.reduce_scatter_cp_rows(prefetched_cp_rows, x.shape[0])
+        elif (
             self.embed.staged_by_scheduler
             and forward_batch is not None
             and forward_batch.forward_mode.is_extend_without_speculative()

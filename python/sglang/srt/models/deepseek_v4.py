@@ -82,7 +82,10 @@ from sglang.srt.layers.attention.graph_utils import (
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
-from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
+from sglang.srt.layers.cp.interleave import (
+    InterleaveContextParallelMetadata,
+    cp_sequence_to_interleave_order,
+)
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
@@ -174,6 +177,10 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
+    is_in_tc_piecewise_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
 )
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
 from sglang.srt.model_loader.weight_utils import (
@@ -231,6 +238,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
     get_platform,
+    get_stream,
 )
 from sglang.srt.utils import (
     LazyValue,
@@ -4176,6 +4184,16 @@ class DeepseekV4Model(nn.Module):
                 self.engram_layout,
                 image_token_id=_engram_image_token_id(config),
             )
+        engram_config = (
+            get_exec().offload.engram_config if self.engram_hasher is not None else None
+        )
+        self.engram_prefetch_stream = (
+            get_stream("deepseek_v41_engram_prefetch")
+            if engram_config is not None
+            and engram_config.prefetch
+            and get_parallel().attn_cp_size > 1
+            else None
+        )
 
         if not _is_cuda:
             self.use_fused_mhc_post_pre = (
@@ -4307,6 +4325,9 @@ class DeepseekV4Model(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
         assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
+        rank_major_hash_ids = None
+        prefetch_layers = ()
+        prefetch_stream = getattr(self, "engram_prefetch_stream", None)
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
@@ -4325,6 +4346,35 @@ class DeepseekV4Model(nn.Module):
                 else:
                     hash_ids = self.engram_hasher(global_input_ids, forward_batch)
                 parallel = get_parallel()
+                if (
+                    prefetch_stream is not None
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                    and not get_is_capture_mode()
+                    and not is_in_breakable_cuda_graph()
+                    and not is_in_tc_piecewise_cuda_graph()
+                    and not is_in_prefill_graph_scope()
+                    and isinstance(
+                        forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata
+                    )
+                    and parallel.tp_group.ranks == parallel.attn_cp_group.ranks
+                ):
+                    # The late-layer tail changes the compact row layout. Leave
+                    # lookups at or after that boundary on their normal path.
+                    prefetch_layers = tuple(
+                        i
+                        for i in sorted(self.engram_layout.layer_ids)
+                        if self.start_layer <= i < self.end_layer
+                        and (self.late_layer_start is None or i < self.late_layer_start)
+                        and self.layers[i].engram is not None
+                        and not self.layers[i].engram.embed._shared
+                        and self.layers[i].engram.embed.peer is None
+                    )
+                    if prefetch_layers:
+                        rank_major_hash_ids = cp_sequence_to_interleave_order(
+                            hash_ids,
+                            forward_batch,
+                            hidden_states.shape[0] * parallel.attn_cp_size,
+                        )
                 hash_ids = hash_ids[parallel.attn_cp_rank :: parallel.attn_cp_size]
                 pad_rows = hidden_states.shape[0] - hash_ids.shape[0]
                 if pad_rows > 0:
@@ -4406,7 +4456,27 @@ class DeepseekV4Model(nn.Module):
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
+        prefetch_idx = 0
+        target_layer = prefetch_layers[0] if prefetch_layers else None
+        prefetched_rows = None
         for i in range(self.start_layer, self.end_layer):
+            # Launch 2 layers ahead: hides host PCIe gather latency while avoiding
+            # pinning the ~384 MiB prefetch buffer across a dozen peak-memory layers.
+            if (
+                target_layer is not None
+                and prefetched_rows is None
+                and i >= target_layer - 2
+            ):
+                embed = self.layers[target_layer].engram.embed
+                hash_col = self.layers[target_layer].engram.layer_hash_index
+                prefetch_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(prefetch_stream):
+                    prefetched_rows = embed._owned_rows(
+                        rank_major_hash_ids[:, hash_col]
+                    )
+                rank_major_hash_ids.record_stream(prefetch_stream)
+                if prefetch_idx + 1 >= len(prefetch_layers):
+                    rank_major_hash_ids = None
             if _is_cuda:
                 layer = self.layers[i]
                 if (
@@ -4574,6 +4644,18 @@ class DeepseekV4Model(nn.Module):
                     )
             engram = self.layers[i].engram
             if engram is not None:
+                prefetched_cp_rows = None
+                if i == target_layer:
+                    stream = torch.cuda.current_stream()
+                    stream.wait_stream(prefetch_stream)
+                    prefetched_rows.record_stream(stream)
+                    prefetched_cp_rows, prefetched_rows = prefetched_rows, None
+                    prefetch_idx += 1
+                    target_layer = (
+                        prefetch_layers[prefetch_idx]
+                        if prefetch_idx < len(prefetch_layers)
+                        else None
+                    )
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
                 hidden_states = engram(
@@ -4582,7 +4664,9 @@ class DeepseekV4Model(nn.Module):
                     forward_batch,
                     input_ids=input_ids,
                     cp_all_tokens=cp_extend,
+                    prefetched_cp_rows=prefetched_cp_rows,
                 )
+                del prefetched_cp_rows
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
@@ -4604,35 +4688,40 @@ class DeepseekV4Model(nn.Module):
                 if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
                 else get_global_expert_distribution_recorder().with_current_layer(i)
             )
-            with ctx:
-                if _is_cuda:
-                    hidden_states = self.layers[i](
-                        positions=positions,
-                        hidden_states=hidden_states,
-                        input_ids=input_ids,
-                        forward_batch=forward_batch,
-                        input_ids_global=input_ids_global,
-                    )
-                else:
-                    if _is_hip and self.layers[i].hc_boundary_fused:
-                        state = forward_layer_fused_boundary(
-                            self,
-                            i,
-                            state,
+            try:
+                with ctx:
+                    if _is_cuda:
+                        hidden_states = self.layers[i](
                             positions=positions,
+                            hidden_states=hidden_states,
                             input_ids=input_ids,
                             forward_batch=forward_batch,
                             input_ids_global=input_ids_global,
-                            capture_dspark=capture_dspark,
                         )
-                        continue
-                    state = self.layers[i].forward_hc_pre_from_prev(
-                        positions=positions,
-                        state=state,
-                        input_ids=input_ids,
-                        forward_batch=forward_batch,
-                        input_ids_global=input_ids_global,
-                    )
+                    else:
+                        if _is_hip and self.layers[i].hc_boundary_fused:
+                            state = forward_layer_fused_boundary(
+                                self,
+                                i,
+                                state,
+                                positions=positions,
+                                input_ids=input_ids,
+                                forward_batch=forward_batch,
+                                input_ids_global=input_ids_global,
+                                capture_dspark=capture_dspark,
+                            )
+                            continue
+                        state = self.layers[i].forward_hc_pre_from_prev(
+                            positions=positions,
+                            state=state,
+                            input_ids=input_ids,
+                            forward_batch=forward_batch,
+                            input_ids_global=input_ids_global,
+                        )
+            except BaseException:
+                if prefetched_rows is not None and prefetch_stream is not None:
+                    torch.cuda.current_stream().wait_stream(prefetch_stream)
+                raise
         if _is_cuda:
             state = residual_batch.read_output(
                 hidden_states, forward_batch, hc_boundary.FinalRead(), None
