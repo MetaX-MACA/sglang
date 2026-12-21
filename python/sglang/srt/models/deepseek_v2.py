@@ -360,10 +360,21 @@ class DeepseekV2MLP(nn.Module):
             )
         self.fused_quant = False
         if _is_maca and envs.MX_ENABLE_FUSE_SILUMUL_QUANT.get():
+            from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+                CompressedTensorsW8A8Int8,
+            )
             from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8LinearMethod
 
+            down_scheme = getattr(self.down_proj, "scheme", None)
+            is_dynamic_sym_int8 = isinstance(
+                self.down_proj.quant_method, W8A8Int8LinearMethod
+            ) or (
+                isinstance(down_scheme, CompressedTensorsW8A8Int8)
+                and not down_scheme.is_static_input_scheme
+                and down_scheme.input_symmetric
+            )
             self.fused_quant = (
-                isinstance(self.down_proj.quant_method, W8A8Int8LinearMethod)
+                is_dynamic_sym_int8
                 and resolve_silu_mul_int8_backend(self.swiglu_limit, torch.bfloat16)
                 is not None
             )
