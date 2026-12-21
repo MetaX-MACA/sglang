@@ -1964,6 +1964,13 @@ class DeepseekV4AttnBackend(
                 )
         self._q8kv8_qpad_buf = None
         self._q8kv8_attn_sink_pad = None
+        # Pre-allocated read-only False mask for MACA flash_mla_with_kvcache to
+        # avoid launching torch.full(..., False, dtype=torch.bool) on every layer.
+        self._maca_indices_all_valid_false: Optional[torch.Tensor] = (
+            torch.zeros((2048, 1, 1), dtype=torch.bool, device=self.device)
+            if _is_maca
+            else None
+        )
         self._q8kv8_identity_scale = None
         self.topk = get_spec().speculative_eagle_topk or 0
         assert self.topk in [0, 1], "MTP Topk > 1 not supported for DeepSeek V4"
@@ -5514,6 +5521,17 @@ class DeepseekV4AttnBackend(
                         extra_indices=extra_indices,
                         extra_topk_length=extra_topk_lengths,
                     )
+                maca_valid_kwargs = {}
+                if (
+                    _is_maca
+                    and self._maca_indices_all_valid_false is not None
+                    and q.shape[1] == 1
+                    and q.shape[0] <= self._maca_indices_all_valid_false.shape[0]
+                    and q.device == self._maca_indices_all_valid_false.device
+                ):
+                    maca_valid_kwargs["indices_all_valid_per_q"] = (
+                        self._maca_indices_all_valid_false[: q.shape[0]]
+                    )
                 o = flash_mla_with_kvcache(
                     q=q,
                     k_cache=swa_k_cache,
@@ -5535,6 +5553,7 @@ class DeepseekV4AttnBackend(
                     extra_k_cache=extra_k_cache,
                     extra_indices_in_kvcache=extra_indices,
                     extra_topk_length=extra_topk_lengths,
+                    **maca_valid_kwargs,
                 )[0]
 
             o = o.squeeze(1)

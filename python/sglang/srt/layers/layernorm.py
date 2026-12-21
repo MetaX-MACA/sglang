@@ -640,7 +640,8 @@ class RMSNorm(BaseFusedOp):
         self.packed_size = packed_size
         self.return_quant_tuple = return_quant_tuple
         self._use_int8_output_buffers = (
-            envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+            self.fused_quant
+            or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
             or envs.MX_ENABLE_STRIDED_RMSNORM_INT8.get()
         )
 
