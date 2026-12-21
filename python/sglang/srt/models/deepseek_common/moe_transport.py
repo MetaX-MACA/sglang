@@ -36,7 +36,7 @@ from sglang.srt.layers.moe import (
     should_use_dp_reduce_scatterv,
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
-from sglang.srt.utils import get_bool_env_var, is_hip
+from sglang.srt.utils import get_bool_env_var, is_hip, is_maca
 
 _is_hip = is_hip()
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
@@ -109,6 +109,23 @@ def _attn_tp_all_gather_chunks(
 
 
 _CP_PRE_QUANT_BUF_CACHE: dict = {}
+# Limit packing to the 64K trace's small tail payload. At the larger 3K
+# tail size the extra local copies cost more than the saved collective.
+_CP_TAIL_PACK_MAX_ACTIVATION_BYTES = 80 * 1024
+
+
+def _gather_cp_moe_tail(x_local, meta_parts, x_global):
+    """Exchange INT8 activations and FP32/INT32 routing words in one collective."""
+    x_words = x_local.contiguous().view(torch.int32)
+    payload = torch.cat(
+        (x_words, *(part.contiguous().view(torch.int32) for part in meta_parts)),
+        dim=-1,
+    )
+    gathered = attn_cp_interleave_gather(payload)
+    width = x_words.shape[1]
+    # Keep the expert GEMM's original contiguous INT8 row layout.
+    x_global.view(torch.int32).copy_(gathered[:, :width])
+    return gathered[:, width:].view(torch.float32)
 
 
 class MoeRowTransport(ComputeTransport):
@@ -260,14 +277,11 @@ class MoeRowTransport(ComputeTransport):
                     ):
                         topk_k = topk_local.topk_weights.shape[1]
                         ids_dtype = topk_local.topk_ids.dtype
-                        meta_local = torch.cat(
-                            (
-                                x_scale_local,
-                                topk_local.topk_weights,
-                                topk_local.topk_ids.view(torch.float32),
-                            ),
-                            dim=-1,
-                        ).contiguous()
+                        meta_parts = (
+                            x_scale_local,
+                            topk_local.topk_weights,
+                            topk_local.topk_ids.view(torch.float32),
+                        )
                         _meta_cols = 1 + 2 * topk_k
                         _buf_key = (
                             hidden_states.device,
@@ -296,12 +310,26 @@ class MoeRowTransport(ComputeTransport):
                             )
                             _CP_PRE_QUANT_BUF_CACHE[_buf_key] = _cached
                         x_q_global = _cached[0][:global_m]
-                        meta_global = _cached[1][:global_m]
                         out_bf16_global = _cached[2][:global_m]
-                        attn_cp_all_gather_into_tensor(
-                            x_q_global, x_q_local.contiguous()
-                        )
-                        attn_cp_all_gather_into_tensor(meta_global, meta_local)
+                        cp_metadata = getattr(forward_batch, "attn_cp_metadata", None)
+                        if (
+                            x_q_local.numel() <= _CP_TAIL_PACK_MAX_ACTIVATION_BYTES
+                            and x_q_local.dtype == torch.int8
+                            and hidden_dim % 4 == 0
+                            and x_scale_local.dtype == torch.float32
+                            and getattr(cp_metadata, "gather_index", None) is not None
+                            and is_maca()
+                        ):
+                            meta_global = _gather_cp_moe_tail(
+                                x_q_local, meta_parts, x_q_global
+                            )
+                        else:
+                            meta_local = torch.cat(meta_parts, dim=-1)
+                            meta_global = _cached[1][:global_m]
+                            attn_cp_all_gather_into_tensor(
+                                x_q_global, x_q_local.contiguous()
+                            )
+                            attn_cp_all_gather_into_tensor(meta_global, meta_local)
                         x_scale_global = meta_global[:, :1].contiguous()
                         topk_weights_global = meta_global[
                             :, 1 : 1 + topk_k

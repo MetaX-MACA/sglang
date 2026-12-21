@@ -2653,7 +2653,7 @@ class DeepseekV4AttnBackend(
             )
         tail_lens = async_h2d(tail_lens_cpu, dtype=torch.int32, device=device)
         cp_tail = (
-            self._late_layer_tail_cp_layout(forward_batch, token_indices, tail_lens)
+            self._late_layer_tail_cp_layout(forward_batch, token_indices, tail_lens_cpu)
             if is_cp_active(forward_batch)
             else None
         )
@@ -2758,18 +2758,33 @@ class DeepseekV4AttnBackend(
         self,
         forward_batch: ForwardBatch,
         token_indices: torch.Tensor,
-        tail_lens: torch.Tensor,
+        tail_lens_cpu: list[int],
     ) -> dict:
         cp_rank = get_parallel().attn_cp_rank
         cp_size = get_parallel().attn_cp_size
         device = token_indices.device
         total = token_indices.shape[0]
-        owner_rank = token_indices % cp_size
-        counts = torch.bincount(owner_rank, minlength=cp_size).tolist()
+        # Each request contributes a contiguous suffix of its extend. Derive
+        # the interleave counts from these host lengths, before touching indices.
+        counts = [0] * cp_size
+        local_lens_cpu = []
+        extend_end = 0
+        for extend_len, tail_len in zip(
+            forward_batch.extend_seq_lens_cpu, tail_lens_cpu
+        ):
+            extend_end += extend_len
+            first_rank = (extend_end - tail_len) % cp_size
+            base, extra = divmod(tail_len, cp_size)
+            local_lens_cpu.append(base + ((cp_rank - first_rank) % cp_size < extra))
+            for rank in range(cp_size):
+                counts[rank] += base + ((rank - first_rank) % cp_size < extra)
+
         max_local = max(counts)
+        owner_rank = token_indices % cp_size
         order = torch.argsort(owner_rank, stable=True)
-        rank_starts = torch.tensor(
-            [sum(counts[:r]) for r in range(cp_size)],
+        starts = [sum(counts[:r]) for r in range(cp_size)]
+        rank_starts = async_h2d(
+            starts,
             dtype=torch.int64,
             device=device,
         )
@@ -2779,20 +2794,15 @@ class DeepseekV4AttnBackend(
         )
         gather_index = owner_rank * max_local + slot
 
-        local_tail_rows = (owner_rank == cp_rank).nonzero().squeeze(1)
+        local_tail_rows = order.narrow(0, starts[cp_rank], counts[cp_rank])
         pad_rows = max_local - counts[cp_rank]
         # Give each rank distinct padding rows in the compact tail metadata.
-        pad_start = total + sum(max_local - c for c in counts[:cp_rank])
+        pad_start = total + cp_rank * max_local - starts[cp_rank]
         local_metadata_rows = torch.cat(
             [
                 local_tail_rows,
                 torch.arange(pad_start, pad_start + pad_rows, device=device),
             ]
-        )
-        tail_request_ids = torch.repeat_interleave(
-            torch.arange(forward_batch.batch_size, device=device),
-            tail_lens.to(torch.int64),
-            output_size=total,
         )
         local_positions = torch.cat(
             [
@@ -2813,9 +2823,7 @@ class DeepseekV4AttnBackend(
             cp_metadata=cp_metadata,
             local_token_indices=(token_indices[local_tail_rows] - cp_rank) // cp_size,
             local_positions=local_positions,
-            local_lens_cpu=torch.bincount(
-                tail_request_ids[local_tail_rows], minlength=forward_batch.batch_size
-            ).tolist(),
+            local_lens_cpu=local_lens_cpu,
             pad_rows=pad_rows,
             # A per-token tensor the late MoE reads must follow the all-gather
             # layout: one max_local-row chunk per rank, indexed this way.

@@ -5541,13 +5541,45 @@ class DeepseekV4ForCausalLM(
             if self.capture_aux_hidden_states:
                 hidden_states, aux_hidden_states = hidden_states
             stream = torch.cuda.current_stream()
-            hidden_states = cp_gather_after_forward(
-                hidden_states, forward_batch, stream
-            )
-            if aux_hidden_states is not None:
-                aux_hidden_states = cp_gather_after_forward(
-                    aux_hidden_states, forward_batch, stream
+            main, pre_head = hidden_states
+            extra = aux_hidden_states if aux_hidden_states is not None else pre_head
+            if (
+                tail is not None
+                and main.is_cuda
+                and is_maca()
+                and extra is not None
+                and extra.dtype == main.dtype
+                and extra.shape[0] == main.shape[0]
+                and main.ndim >= 2
+                and extra.ndim >= 2
+            ):
+                # The DSpark path consumes aux states in place of pre-head states.
+                flat_main, flat_extra = main.flatten(1), extra.flatten(1)
+                packed = cp_gather_after_forward(
+                    torch.cat((flat_main, flat_extra), dim=1), forward_batch, stream
                 )
+                main_rows, extra_rows = packed.split(
+                    (flat_main.shape[1], flat_extra.shape[1]), dim=1
+                )
+                main = main_rows.unflatten(1, main.shape[1:]).contiguous()
+                extra = extra_rows.unflatten(1, extra.shape[1:]).contiguous()
+                if aux_hidden_states is not None:
+                    aux_hidden_states, pre_head = extra, None
+                else:
+                    pre_head = extra
+                hidden_states = (main, pre_head)
+            else:
+                if aux_hidden_states is not None:
+                    # _postprocess_output ignores pre_hc_head whenever aux states exist.
+                    main = cp_gather_after_forward(main, forward_batch, stream)
+                    hidden_states = (main, None)
+                    aux_hidden_states = cp_gather_after_forward(
+                        aux_hidden_states, forward_batch, stream
+                    )
+                else:
+                    hidden_states = cp_gather_after_forward(
+                        hidden_states, forward_batch, stream
+                    )
         finally:
             forward_batch.attn_cp_metadata = full_cp_metadata
         if self.capture_aux_hidden_states:
@@ -5590,7 +5622,8 @@ class DeepseekV4ForCausalLM(
                 n = tail.real_rows_count
                 input_ids = input_ids[:n]
                 hidden_states = hidden_states[:n]
-                pre_hc_head = pre_hc_head[:n]
+                if pre_hc_head is not None:
+                    pre_hc_head = pre_hc_head[:n]
                 token_indices = token_indices[:n]
                 if aux_hidden_states is not None:
                     aux_hidden_states = aux_hidden_states[:n]
