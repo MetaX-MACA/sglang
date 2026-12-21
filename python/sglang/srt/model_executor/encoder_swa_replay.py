@@ -1,10 +1,17 @@
+import logging
 from copy import copy
 from typing import Any, Optional
 
 import msgspec
 import torch
 
-from sglang.srt.utils.device import async_h2d, is_pin_memory_available
+from sglang.srt.environ import envs
+from sglang.srt.layers.cp.base import get_cp_strategy, is_zigzag
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import async_h2d, is_maca, is_pin_memory_available
+
+logger = logging.getLogger(__name__)
+_is_maca = is_maca()
 
 
 class FoldedExtend(msgspec.Struct, frozen=True):
@@ -24,10 +31,41 @@ def fold_encoder_swa_replay(worker, batch) -> Optional[FoldedExtend]:
     window = runner.token_to_kv_pool.request_window
     if window is None or not batch.forward_mode.is_extend_without_speculative():
         return None
+    # The fold's tail hand-off is interleave-shaped: a tail row maps to its owner
+    # rank by row % cp_size (LateLayerTail.cp_extend_indices / gather_index), while
+    # zigzag owns contiguous chunks. Checked here, not only in the backend init,
+    # because the parallel state is published later than the backend is built.
+    if get_parallel().attn_cp_size > 1 and is_zigzag():
+        if _is_maca:
+            raise ValueError(
+                "encoder SWA bounded replay does not support zigzag prefill CP "
+                "on MACA; use --cp-strategy interleave."
+            )
+        # The caller only knows "the fold declined", not why, so run the two-pass
+        # replay here -- otherwise a zigzag batch would skip the replay entirely.
+        run_encoder_swa_replay(worker, batch)
+        return None
     rows = _reset_windows_and_collect_hits(batch=batch, window=window)
     if not rows:
         return None
-    return _fold_batch(batch=batch, runner=runner, rows=rows)
+    folded = _fold_batch(batch=batch, runner=runner, rows=rows)
+    if envs.SGLANG_DEBUG_DSV41_CP_FOLD_ENCODER_SWA.get():
+        parallel = get_parallel()
+        strategy = None
+        if parallel.attn_cp_size > 1:
+            strategy = getattr(get_cp_strategy(), "name", None)
+        logger.info(
+            "encoder SWA bounded replay: folded %d hit request(s), %d replay row(s) "
+            "into a %d-row prefill extend (rows before: %d; attn_cp_size=%d, "
+            "cp_strategy=%s)",
+            len(rows),
+            sum(e - s for _, s, e in rows),
+            folded.num_rows,
+            batch.extend_num_tokens,
+            parallel.attn_cp_size,
+            strategy or "none",
+        )
+    return folded
 
 
 def resets_swa_window(req) -> bool:

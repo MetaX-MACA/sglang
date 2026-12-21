@@ -2322,6 +2322,12 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    # Encoder SWA bounded replay under prefill CP: fold the replay rows into the
+    # prefill extend (one forward) instead of the separate replay forward.
+    # 0 restores the two-pass path for a deployment that needs it.
+    SGLANG_OPT_DSV41_CP_FOLD_ENCODER_SWA = EnvBool(True)
+    # Print every folded encoder SWA replay batch (debug only).
+    SGLANG_DEBUG_DSV41_CP_FOLD_ENCODER_SWA = EnvBool(False)
     # engram debug env, make server start up faster, just for debug
     SGLANG_DEBUG_ENGRAM_USE_PIN_MEM = EnvBool(False)
 

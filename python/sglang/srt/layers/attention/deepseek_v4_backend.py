@@ -114,6 +114,7 @@ from sglang.srt.layers.attention.verify_mask import (
     VerifyMask,
     maybe_create_verify_mask,
 )
+from sglang.srt.layers.cp.base import is_zigzag
 from sglang.srt.layers.cp.interleave import (
     InterleaveContextParallelMetadata,
     interleave_rows_per_request,
@@ -1993,18 +1994,38 @@ class DeepseekV4AttnBackend(
         self.shared_compressed_prefill_workspaces = {
             ratio: SparsePrefillKVBuffer(self.device) for ratio in (1, 2)
         }
-        # The fold rewrites the extend in global row order and maps the late-layer
-        # tail back through that order (drop_folded_rows); neither the fold nor that
-        # mapping has a CP layout, and the CP tail hands back only this rank's rows
-        # (LateLayerTail.local_lens_cpu), so the two disagree at the first hit.
-        # Prefill CP also skips host engram staging for the same reason (see
-        # EngramRowStager.from_model), so fall back to the separate replay forward,
-        # which runs through CP like any other extend.
-        if get_parallel().attn_cp_size > 1:
+        # Prefill CP: the fold rewrites the extend in folded (global) row order and
+        # the CP tail publishes that same order through LateLayerTail
+        # .global_token_indices, so drop_folded_rows maps the tail back to
+        # scheduled rows without a per-rank translation. The fold therefore stays
+        # on under CP; SGLANG_OPT_DSV41_CP_FOLD_ENCODER_SWA=0 restores the older
+        # separate replay forward for a deployment that cannot take the fold.
+        if not envs.SGLANG_OPT_DSV41_CP_FOLD_ENCODER_SWA.get():
             self.folds_encoder_swa_replay = False
             logger.info(
-                "encoder SWA bounded replay: folding is disabled under prefill CP; "
-                "using the separate replay forward"
+                "encoder SWA bounded replay: folding is disabled by "
+                "SGLANG_OPT_DSV41_CP_FOLD_ENCODER_SWA=0; using the separate "
+                "replay forward"
+            )
+        elif get_parallel().attn_cp_size > 1 and is_zigzag():
+            if _is_maca:
+                raise ValueError(
+                    "encoder SWA bounded replay does not support zigzag prefill CP "
+                    "on MACA; use --cp-strategy interleave."
+                )
+            # The fold's tail hand-off is interleave-shaped: it maps a tail row
+            # to its owner rank by row % cp_size (LateLayerTail.cp_extend_indices
+            # / gather_index). Zigzag owns contiguous chunks, so keep the
+            # separate replay forward there until it has its own mapping.
+            self.folds_encoder_swa_replay = False
+            logger.info(
+                "encoder SWA bounded replay: folding is interleave-only and stays "
+                "off under zigzag prefill CP; using the separate replay forward"
+            )
+        elif get_parallel().attn_cp_size > 1:
+            logger.info(
+                "encoder SWA bounded replay: folding the replay into the prefill "
+                "extend under prefill CP"
             )
         self._online_c128_metadata_keep_alive = []
         spec_alg = model_runner.spec_algorithm
