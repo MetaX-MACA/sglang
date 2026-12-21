@@ -11,9 +11,11 @@ from torch.nn import functional as F
 
 from sglang.kernels.ops.attention import kda_fused_decode
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
+from sglang.kernels.ops.gemm import kda_fp8_scaled_mm
 from sglang.kernels.ops.layernorm.mhc import hc_contract
 from sglang.kernels.ops.layernorm.mhc import hc_post as _hc_post_fn
 from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
+from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
 from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
@@ -60,6 +62,8 @@ from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.fp8_utils import to_column_major_scale_layout
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -126,8 +130,11 @@ from sglang.srt.multimodal.mm_utils import (
     run_dp_sharded_mrope_vision_model,
 )
 from sglang.srt.runtime_context import (
+    get_exec,
+    get_forward,
     get_lora,
     get_mm,
+    get_model,
     get_parallel,
     get_spec,
     linear_attn_parallel_group,
@@ -136,7 +143,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_maca, is_npu
 from sglang.srt.utils.common import BumpAllocator, LazyValue, align_packed_tensor_size
-from sglang.srt.utils.log_utils import log_info_on_rank0
+from sglang.srt.utils.log_utils import log_info_on_rank0, print_warning_once
 
 if _use_aiter_gfx95:
     from sglang.srt.layers.rocm_linear_utils import (
@@ -158,6 +165,149 @@ _MHC_FUSED_BOUNDARY_MAX_TOKENS = 16
 # below this many (token, head) blocks and the unfused packed chain streams the
 # fp32 state faster from here on; on B200 the fused kernel wins up to 256 tokens.
 _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 = 2048
+
+
+# The fused input projection runs qkv_proj, f_a_proj and g_a_proj (with b_proj) as
+# one GEMM, so they switch to FP8 together.
+_KDA_FP8_INPUT_MODULES = frozenset({"qkv_proj", "f_a_proj", "g_a_proj"})
+_KDA_FP8_MODULES = _KDA_FP8_INPUT_MODULES | {"o_proj"}
+_KDA_FP8_UNSUPPORTED_LOAD_FORMATS = (
+    "remote_instance",
+    "sharded_state",
+    "presharded",
+    "remote",
+)
+
+
+def _kda_fp8_modules() -> frozenset:
+    modules = frozenset(envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.get())
+    if not modules:
+        return modules
+    if unknown := modules - _KDA_FP8_MODULES:
+        raise ValueError(
+            f"Unknown SGLANG_OPT_GLM53_KDA_PTPC_MODULES modules {sorted(unknown)}; "
+            f"supported: {sorted(_KDA_FP8_MODULES)}"
+        )
+    if modules & _KDA_FP8_INPUT_MODULES not in (frozenset(), _KDA_FP8_INPUT_MODULES):
+        raise ValueError(
+            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES must select qkv_proj, f_a_proj "
+            "and g_a_proj together"
+        )
+    # LoRA wraps the projections in layers this path is not tested with.
+    if get_lora().enable_lora or get_lora().lora_paths:
+        raise ValueError("SGLANG_OPT_GLM53_KDA_PTPC_MODULES is not supported with LoRA")
+    # These formats copy a seed's or a saved model's processed tensors into parameters
+    # built from the checkpoint; a transfer-engine seed serves its FP8 tensors to them.
+    load_format = get_model().load_format
+    if load_format in _KDA_FP8_UNSUPPORTED_LOAD_FORMATS:
+        raise ValueError(
+            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES is not supported with "
+            f"--load-format {load_format}: the KDA projections are quantized at load"
+        )
+    if get_model().remote_instance_weight_loader_start_seed_via_transfer_engine:
+        raise ValueError(
+            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES is not supported with "
+            "--remote-instance-weight-loader-start-seed-via-transfer-engine: "
+            "the KDA projections are quantized at load"
+        )
+    # Without an expert backup, elastic EP reloads lost experts with
+    # update_weights_from_disk, which these projections refuse, and it does not check
+    # the refusal.
+    if get_exec().moe.elastic_ep_backend is not None:
+        raise ValueError(
+            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES is not supported with "
+            "--elastic-ep-backend: the KDA projections are quantized at load"
+        )
+    # DeepGEMM can pick different kernels for different token counts.
+    if get_exec().deterministic.enable_deterministic_inference:
+        raise ValueError(
+            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES is not supported with "
+            "--enable-deterministic-inference: the FP8 kernel depends on the batch size"
+        )
+    print_warning_once(
+        "SGLANG_OPT_GLM53_KDA_PTPC_MODULES is experimental: "
+        "accuracy is not validated across workloads."
+    )
+    return modules
+
+
+class _KdaFp8Config(Fp8Config):
+    def get_quant_method(self, layer: nn.Module, prefix: str) -> Fp8LinearMethod:
+        return _KdaFp8LinearMethod(self)
+
+
+class _KdaFp8LinearMethod(Fp8LinearMethod):
+    """Online FP8 for a BF16 KDA projection."""
+
+    def create_weights(self, layer: nn.Module, *args, **kwargs) -> None:
+        # The BF16 weight gets a pool of its own: a tensor sharing its allocator
+        # segment would keep the segment from being released after quantization.
+        self._bf16_pool = torch.cuda.MemPool() if torch.cuda.is_available() else None
+        self._quantized = False
+        with self._use_bf16_pool():
+            super().create_weights(layer, *args, **kwargs)
+
+    def _use_bf16_pool(self):
+        if self._bf16_pool is None:
+            return nullcontext()
+        return torch.cuda.use_mem_pool(self._bf16_pool)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        # end_weight_update may visit the same projection twice.
+        if self._quantized:
+            return
+        if layer.weight.dtype != torch.bfloat16:
+            raise ValueError("KDA online FP8 requires BF16 projection weights")
+
+        # Quantize each output channel explicitly. The generic FP8 method
+        # can fall back to one scale for the entire matrix on MACA.
+        weight, scale = sglang_per_token_quant_fp8(layer.weight.detach().contiguous())
+        n, k = weight.shape
+        scale = scale.reshape(n, 1).expand(n, (k + 127) // 128)
+        if envs.MX_TRANS_FP8_SCALE_LAYOUT.get():
+            scale = to_column_major_scale_layout(scale)
+        else:
+            scale = scale.contiguous()
+        # Keep the checkpoint's [N, K] layout for DeepGEMM NT.
+        layer.weight = nn.Parameter(weight, requires_grad=False)
+        layer.weight_scale = nn.Parameter(scale, requires_grad=False)
+        layer.input_scale = None
+        self._bf16_pool = None
+        layer._derived_weight_cache_error = (
+            "Online weight updates are not supported with "
+            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES: the KDA projections are quantized at load. "
+            "Unset it and restart to update weights."
+        )
+        layer._weight_export_error = (
+            "Weight export is not supported with "
+            "SGLANG_OPT_GLM53_KDA_PTPC_MODULES: the KDA projections are quantized at load. "
+            "Unset it and restart to export weights."
+        )
+
+        self._quantized = True
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if isinstance(x, tuple):
+            x_q, x_scale = x
+            output_shape = x_q.shape[:-1]
+            out_dtype = torch.bfloat16
+        else:
+            output_shape = x.shape[:-1]
+            if x.numel() == 0:
+                return x.new_empty((*output_shape, layer.weight.shape[0]))
+            x_q, x_scale = sglang_per_token_quant_fp8(
+                x.reshape(-1, x.shape[-1]).contiguous()
+            )
+            out_dtype = x.dtype
+        out = kda_fp8_scaled_mm(
+            x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=out_dtype
+        ).view(*output_shape, layer.weight.shape[0])
+        return out if bias is None else out + bias
 
 
 @torch.compile
@@ -477,6 +627,38 @@ class Glm5NextLinearAttention(nn.Module):
         self.fuse_bfg = not self.do_fuse_qkvbfg and self._can_fuse_proj(
             quant_config, prefix, "fused_bfg_a_proj", "fused_fg_b_proj"
         )
+        fp8_modules = _kda_fp8_modules()
+        fp8_input_proj = _KDA_FP8_INPUT_MODULES <= fp8_modules
+        if fp8_input_proj and fuse_w8a8:
+            print_warning_once(
+                "Keeping the checkpoint's W8A8 KDA inputs. Only BF16 projections "
+                "can be converted by SGLANG_OPT_GLM53_KDA_PTPC_MODULES."
+            )
+            fp8_input_proj = False
+        if fp8_input_proj and not self.do_fuse_qkvbfg:
+            raise ValueError(
+                "KDA FP8 inputs require the fused BF16 qkv/b/f_a/g_a projection"
+            )
+        if (
+            "o_proj" in fp8_modules
+            and quant_config is not None
+            and not quant_config.is_linear_unquantized(f"{prefix}.o_proj")
+        ):
+            raise ValueError("KDA online FP8 requires a BF16 o_proj in the checkpoint")
+        fp8_config = (
+            _KdaFp8Config() if fp8_input_proj or "o_proj" in fp8_modules else None
+        )
+        self.use_group_fp8_norm = (
+            fp8_input_proj and is_maca() and hidden_size % 128 == 0
+        )
+        if self.use_group_fp8_norm and not hasattr(
+            torch.ops.sgl_kernel, "rms_norm_dynamic_per_group_quant"
+        ):
+            print_warning_once(
+                "KDA group FP8 RMSNorm is unavailable. Falling back to BF16 "
+                "communication and per-token FP8 quantization before GEMM."
+            )
+            self.use_group_fp8_norm = False
         if self.do_fuse_qkvbfg:
             self.qkvb_sizes = [
                 projection_size,
@@ -493,13 +675,16 @@ class Glm5NextLinearAttention(nn.Module):
                 self.fg_sizes
             )
             pad_n = (-local_n) % 128
+            fused_quant_config = quant_config if fuse_w8a8 else None
+            if fp8_input_proj:
+                fused_quant_config = fp8_config
             self._fused_qkvbfg_original_n = local_n if pad_n else None
             self.fused_qkvbfg_a_proj = MergedColumnParallelRepeatedLinear(
                 self.hidden_size,
                 self.qkvb_sizes,
                 self.fg_sizes + ([pad_n] if pad_n else []),
                 # Eligibility is resolved using the original projection names.
-                quant_config=quant_config if fuse_w8a8 else None,
+                quant_config=fused_quant_config,
                 prefix=f"{prefix}.fused_qkvbfg_a_proj",
                 parallel_group=head_parallel_group,
             )
@@ -638,7 +823,7 @@ class Glm5NextLinearAttention(nn.Module):
             projection_size,
             self.hidden_size,
             bias=False,
-            quant_config=quant_config,
+            quant_config=fp8_config if "o_proj" in fp8_modules else quant_config,
             prefix=f"{prefix}.o_proj",
             reduce_results=reduce_results,
             parallel_group=head_parallel_group,
@@ -783,10 +968,25 @@ class Glm5NextLinearAttention(nn.Module):
         from sglang.srt.layers.cp.interleave import (
             cp_interleave_to_sequence_order,
             cp_sequence_to_interleave_order,
+            unpack_kda_fp8_interleave,
         )
 
-        gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        if self.use_group_fp8_norm and isinstance(hidden_states, tuple):
+            # Non-CP mHC supplied the GEMM operands directly.
+            gathered_rows = hidden_states[0].shape[0]
+        else:
+            gathered_rows = hidden_states.shape[0]
+            if self.use_group_fp8_norm and hidden_states.dtype == torch.int32:
+                hidden_states = unpack_kda_fp8_interleave(
+                    hidden_states,
+                    self.hidden_size,
+                    forward_batch,
+                    column_major=envs.MX_TRANS_FP8_SCALE_LAYOUT.get(),
+                )
+            else:
+                hidden_states = cp_interleave_to_sequence_order(
+                    hidden_states, forward_batch
+                )
 
         if self.do_fuse_qkvbfg:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
@@ -938,6 +1138,9 @@ class Glm5NextDecoderLayer(nn.Module):
             config.hidden_size,
             eps=config.rms_norm_eps,
             fused_quant=input_fused_quant,
+        )
+        self.use_kda_group_fp8_norm = (
+            self.config.mhc and self.is_linear_attn and self.self_attn.use_group_fp8_norm
         )
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size,
@@ -1129,6 +1332,9 @@ class Glm5NextDecoderLayer(nn.Module):
         return fused
 
     def _mega_mhc_mlp_to_attn(self, hidden_states, residual, h_res, h_post):
+        if self.use_kda_group_fp8_norm:
+            # The KDA input read fuses RMSNorm with local FP8 quantization.
+            return None
         fused = self._mega_mhc_boundary(
             hidden_states, residual, h_res, h_post, attention_input=True
         )
@@ -1220,6 +1426,22 @@ class Glm5NextDecoderLayer(nn.Module):
             and layer_id % config.moe_layer_freq == 0
         )
 
+    def _kda_quant_format(self, forward_batch):
+        from sglang.srt.layers.cp.interleave import is_interleave_extend
+
+        if (
+            forward_batch.forward_mode.is_idle()
+            or get_attn_tp_context().input_scattered
+            or get_forward().sp_active
+            or self.attn_boundary.entry(forward_batch).input_move is not None
+        ):
+            return ""
+        if is_interleave_extend(forward_batch):
+            # Only shared TP/CP KDA gathers full, padded rank blocks. Its
+            # output already returns to the residual via boundary reduce-scatter.
+            return "kda_fp8_cp" if get_parallel().enable_cp_tp_group_sharing else ""
+        return "kda_fp8" if self.attn_boundary.reads_quantized(forward_batch) else ""
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1234,7 +1456,14 @@ class Glm5NextDecoderLayer(nn.Module):
         hidden_states_orig = residual_access.buffer(hidden_states)
 
         hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
+            hidden_states,
+            forward_batch,
+            capture=capture_output,
+            quant_format=(
+                self._kda_quant_format(forward_batch)
+                if self.use_kda_group_fp8_norm
+                else ""
+            ),
         )
 
         hidden_states = self.self_attn(

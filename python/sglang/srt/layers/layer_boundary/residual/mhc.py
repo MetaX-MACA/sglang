@@ -64,7 +64,7 @@ class MHCState:
         return out_norm.weight.data, out_norm.variance_epsilon
 
     def read_attn_input(
-        self, hidden_states, out_norm: Optional[torch.nn.Module] = None
+        self, hidden_states, out_norm: Optional[torch.nn.Module] = None, *, quant_format=""
     ):
         residual = hidden_states
         prepared = self.prepared_attention
@@ -73,10 +73,37 @@ class MHCState:
         if prepared is not None and prepared[0] is residual:
             _, layer_input, self.h_res, self.h_post = prepared
             return layer_input, residual
-        out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
+        # KDA's group quantizer must see the unnormalized mHC readout.
+        group_fp8 = (
+            quant_format in ("kda_fp8", "kda_fp8_cp")
+            and out_norm is not None
+            and out_norm.weight.dtype == torch.bfloat16
+            and hidden_states.dtype == torch.bfloat16
+        )
+        out_norm_weight, out_norm_eps = self._resolve_out_norm(
+            None if group_fp8 else out_norm
+        )
         hidden_states, self.h_res, self.h_post, norm_fused = self.hc_attn_pre(
             hidden_states, out_norm_weight, out_norm_eps
         )
+        if group_fp8:
+            from sglang.srt.layers.layernorm import _mx_rms_norm_group_fp8
+
+            words = None
+            if quant_format == "kda_fp8_cp":
+                # One contiguous [all FP8 values | all FP32 scales] block per
+                # rank. The boundary gathers physical rows, including padding.
+                rows, hidden = hidden_states.shape
+                words = hidden_states.new_empty(
+                    (rows, hidden // 4 + hidden // 128), dtype=torch.int32
+                )
+            q, _, scale = _mx_rms_norm_group_fp8(
+                hidden_states,
+                out_norm.weight,
+                out_norm.variance_epsilon,
+                output_words=words.flatten() if words is not None else None,
+            )
+            return (words if words is not None else (q, scale)), residual
         if out_norm is not None and not norm_fused and hidden_states.shape[0] != 0:
             hidden_states = out_norm(hidden_states)
         return hidden_states, residual
@@ -172,9 +199,11 @@ class _AttnReadout:
         return hc_expand(hidden_states, self.state.hc_mult)
 
     def read(self, residual, norm, quant_format="", post_residual_addition=None):
-        if quant_format:
+        if quant_format not in ("", "kda_fp8", "kda_fp8_cp"):
             raise NotImplementedError(f"an MHC attention input in {quant_format=}")
-        return self.state.read_attn_input(residual, out_norm=norm)
+        return self.state.read_attn_input(
+            residual, out_norm=norm, quant_format=quant_format
+        )
 
     def update_and_read(self, update, hidden_states, residual, norm, **kwargs):
         raise NotImplementedError("an MHC layer takes its input written back")

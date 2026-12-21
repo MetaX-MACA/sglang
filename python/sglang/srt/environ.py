@@ -1511,6 +1511,9 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
+    # GLM-5.3 Flash: quantize BF16 KDA projections on load. The fused input
+    # requires qkv_proj,f_a_proj,g_a_proj together. o_proj is independent.
+    SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(())
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
     # since the block-scale MoE kernel lacks SwiGLU-OAI

@@ -114,6 +114,42 @@ def is_interleave_extend(forward_batch):
     )
 
 
+def unpack_kda_fp8_interleave(packed, hidden, forward_batch, *, column_major):
+    """Unpack the boundary's single rank-major gather into KDA GEMM inputs."""
+    metadata = forward_batch.attn_cp_metadata
+    size = get_parallel().attn_cp_size
+    rows = packed.shape[0] // size
+    words, groups = hidden // 4, hidden // 128
+    # The RMSNorm kernel writes dense values followed by dense scales.
+    values, scales = packed.view(size, rows * (words + groups)).split(
+        (rows * words, rows * groups), dim=1
+    )
+    values = values.view(size, rows, words)
+    if column_major:
+        scales = scales.view(size, groups, rows).transpose(1, 2)
+    else:
+        scales = scales.view(size, rows, groups)
+
+    if metadata.gather_index is not None:
+        # Tail batches can have a nontrivial mapping into the padded shards.
+        index = metadata.gather_index
+        values = values.flatten(0, 1).index_select(0, index)
+        scales = scales.flatten(0, 1).index_select(0, index)
+        if column_major:
+            scales = scales.T.contiguous().T
+    else:
+        tokens = metadata.graph_num_tokens
+        if tokens is None:
+            tokens = metadata.total_seq_lens
+        values = values.transpose(0, 1).contiguous().view(-1, words)[:tokens]
+        if column_major:
+            scales = scales.permute(2, 1, 0).contiguous().view(groups, -1)[:, :tokens]
+            scales = scales.contiguous().T
+        else:
+            scales = scales.transpose(0, 1).contiguous().view(-1, groups)[:tokens]
+    return values.view(torch.float8_e4m3fn), scales.view(torch.float32)
+
+
 def cp_interleave_to_sequence_order(hidden_states, forward_batch):
     """Restore sequence order after CP attention and before linear attention.
 

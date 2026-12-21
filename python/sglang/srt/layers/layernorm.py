@@ -538,22 +538,28 @@ def mx_can_use_group_fp8_quant(quant_config) -> bool:
     )
 
 
-def _mx_rms_norm_group_fp8(input, weight, eps, residual=None):
+def _mx_rms_norm_group_fp8(input, weight, eps, residual=None, *, output_words=None):
     """Call the registered op directly; column scales require trans_scale support."""
     hidden = input.shape[-1]
     x = input.contiguous().reshape(-1, hidden)
     r = residual.reshape(-1, hidden) if residual is not None else None
-    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
     bf16 = torch.empty_like(x)
     groups = hidden // 128
     column = envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
-    op = torch.ops.sgl_kernel.rms_norm_dynamic_per_group_quant.default
-    scale = torch.empty(
-        (groups, x.shape[0]) if column else (x.shape[0], groups),
-        device=input.device, dtype=torch.float32,
-    )
+    scale_shape = (groups, x.shape[0]) if column else (x.shape[0], groups)
+    if output_words is None:
+        q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        scale = torch.empty(scale_shape, device=input.device, dtype=torch.float32)
+    else:
+        # Preserve the native kernel's dense output strides for both tensors.
+        q_words, scale_words = output_words.split((x.numel() // 4, x.shape[0] * groups))
+        q = q_words.view(torch.float8_e4m3fn).view_as(x)
+        scale = scale_words.view(torch.float32).view(scale_shape)
     if column:
         scale = scale.transpose(-1, -2)
+    if x.shape[0] == 0:
+        return q, bf16, scale
+    op = torch.ops.sgl_kernel.rms_norm_dynamic_per_group_quant.default
     op(
         q, bf16, x, weight, scale, 128, eps, None, r,
         *([True] if column else []),
