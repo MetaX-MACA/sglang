@@ -606,12 +606,20 @@ def _apply_wo_a_bf16_matmul(
     if (
         fast_path
         and _is_cuda
-        and is_target_verify
         and o.shape[0] > 0
-        and get_platform().is_blackwell
+        and o.ndim == 3
+        and wo_a.ndim == 3
         and o.dtype == wo_a.dtype == torch.bfloat16
         and o.stride(2) == 1
         and wo_a.is_contiguous()
+        and (
+            (is_target_verify and get_platform().is_blackwell)
+            or (
+                get_platform().is_maca
+                and o.stride(1) >= o.shape[2]
+                and o.stride(0) >= o.shape[2]
+            )
+        )
     ):
         return _wo_a_bf16_bmm_token_major(o, wo_a)
     # the 16-row decode kernels also serve V4.1's target-verify rows
