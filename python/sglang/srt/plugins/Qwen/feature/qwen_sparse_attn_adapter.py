@@ -95,8 +95,19 @@ class QSAPagedAttention:
 
     def __init__(self):
         from qwen_sparse_attn import qsa_sparse_paged_attention
+        from sglang.srt.runtime_context import get_context, get_spec
 
         self.kernel = qsa_sparse_paged_attention
+        self._graph_pages = None
+        # Standalone adapters may have no runtime config. Only speculative
+        # request rows reserve enough space for full-page graph mappings.
+        if (
+            get_context().is_config_namespace_published("spec")
+            and get_spec().speculative_algorithm is not None
+        ):
+            from ..performance.qwen4.decode.qsa_graph_pages import GraphPageLookup
+
+            self._graph_pages = GraphPageLookup()
 
     def __call__(
         self,
@@ -147,25 +158,31 @@ class QSAPagedAttention:
             RENUMBER=int8_kv and not use_prefill_config,
             num_warps=8,
         )
-        if metadata.is_cuda_graph:
-            # Graph metadata's token_slot_table is a dummy; use the live request
-            # map. These GPU operations are recorded and refreshed on replay.
-            slots = req_to_token
-            token_to_req = (
-                metadata.row_req_pool_indices.index_select(0, row_to_sequence.long())
+        block_table = None
+        if (
+            self._graph_pages is not None
+            and metadata.is_cuda_graph
+            and not (int8_kv or use_prefill_config)
+        ):
+            block_table = self._graph_pages(metadata, req_to_token, page_size)
+        token_to_req = row_to_sequence
+        if block_table is None:
+            if metadata.is_cuda_graph:
+                slots = req_to_token
+                token_to_req = (
+                    metadata.row_req_pool_indices.index_select(
+                        0, row_to_sequence.long()
+                    )
+                    .to(torch.int32)
+                    .contiguous()
+                )
+            else:
+                slots = metadata.token_slot_table
+            block_table = (
+                torch.div(slots[:, ::page_size], page_size, rounding_mode="floor")
                 .to(torch.int32)
                 .contiguous()
             )
-        else:
-            # Eager metadata already contains the batch-local slot table.
-            slots = metadata.token_slot_table
-            token_to_req = row_to_sequence
-        # Convert physical token slots to the page IDs expected by the wheel.
-        block_table = (
-            torch.div(slots[:, ::page_size], page_size, rounding_mode="floor")
-            .to(torch.int32)
-            .contiguous()
-        )
         if int8_kv:
             k, v, block_table, token_to_req = _stage_int8_pages(
                 k,
