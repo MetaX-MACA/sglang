@@ -751,7 +751,11 @@ def _target_checkpoint_dspark_subfolder(
     return os.path.join(snapshot, _DSPARK_DRAFT_SUBFOLDER)
 
 
-_DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {"fp8": "is_gfx95", "mxfp8": "is_blackwell"}
+_DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {
+    "fp8": "is_gfx95",
+    "mxfp8": "is_blackwell",
+    "int8": "is_maca",
+}
 
 
 def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
