@@ -1752,21 +1752,28 @@ class TestLoadBalanceMethod(unittest.TestCase):
             str(context.exception),
         )
 
-    def test_pd_decode_radix_cache_rejects_fake_backend(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            disaggregation_mode="decode",
-            disaggregation_decode_enable_radix_cache=True,
-            disaggregation_transfer_backend="fake",
-        )
-        with self.assertRaises(ValueError) as context:
-            handle_pd_disaggregation(server_args)
-
-        self.assertIn(
-            "--disaggregation-decode-enable-radix-cache is incompatible "
-            "with --disaggregation-transfer-backend fake",
-            str(context.exception),
-        )
+    @patch("sglang.srt.arg_groups.speculative_hook.model_config_of")
+    def test_pd_decode_radix_cache_allows_fake_backend(self, model_config):
+        model_config.return_value.hf_config.architectures = ["GlmMoeDsaForCausalLM"]
+        for algorithm in (None, "NEXTN", "EAGLE"):
+            with self.subTest(algorithm=algorithm):
+                args = ServerArgs(
+                    model_path="dummy",
+                    disaggregation_mode="decode",
+                    disaggregation_decode_enable_radix_cache=True,
+                    disaggregation_transfer_backend="fake",
+                    speculative_algorithm=algorithm,
+                    speculative_num_steps=3 if algorithm else None,
+                    speculative_eagle_topk=1 if algorithm else None,
+                    speculative_num_draft_tokens=4 if algorithm else None,
+                )
+                handle_pd_disaggregation(args)
+                handle_speculative_decoding(args)
+                self.assertFalse(resolution_result(args, "disable_radix_cache"))
+                self.assertEqual(
+                    resolution_result(args, "speculative_algorithm"),
+                    "EAGLE" if algorithm else None,
+                )
 
     def test_pd_decode_radix_cache_allows_mooncake_tcp(self):
         server_args = self._load_balance_args(

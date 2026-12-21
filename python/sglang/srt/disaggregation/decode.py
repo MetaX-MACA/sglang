@@ -65,7 +65,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreResult,
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
     KVClassType,
     MetadataBuffers,
@@ -1174,6 +1174,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             # NOTE: fake transfer does not need to resolve prefill dp rank in the pending queue
             if _is_fake_transfer(req):
+                cfg = get_disagg()
+                if (
+                    cfg.disaggregation_mode == "decode"
+                    and cfg.disaggregation_transfer_backend == "fake"
+                    and cfg.disaggregation_decode_enable_radix_cache
+                    and not is_rebootstrap
+                ):
+                    # A real PD server also uses fake transfers for probes. Only
+                    # a dedicated fake server may share synthetic token prefixes.
+                    if is_health_check_req(req):
+                        req.skip_radix_cache_insert = True
+                    elif (
+                        req.bootstrap_host == FAKE_BOOTSTRAP_HOST
+                        and req.beam_group is None
+                        and req.resumable_by_rebootstrap
+                    ):
+                        req.skip_radix_cache_insert = False
                 decode_req.kv_receiver.init(0)
                 return
 

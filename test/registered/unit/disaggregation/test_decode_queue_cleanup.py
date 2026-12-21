@@ -22,7 +22,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreResult,
 )
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
-from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
+from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator, TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -413,6 +413,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
 
     def _deferring_queue(self, decode_reqs):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue.transfer_backend = TransferBackend.MOONCAKE
         queue.pp_size = 1
         queue.gloo_group = object()
         queue.queue = decode_queue(ListKind.PD_PREALLOC, decode_reqs)
@@ -469,6 +470,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
     def _decode_req(receiver):
         req = FakeReq(
             rid="deferred",
+            bootstrap_host="10.0.0.1",
             origin_input_ids=[1] * 5,
             output_ids=[],
             kv=ReqKvInfo(),
@@ -690,6 +692,10 @@ class TestDeferredDestinationPublish(CustomTestCase):
 
             with (
                 envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(master),
+                patch("sglang.srt.disaggregation.decode._is_npu", False),
+                patch(
+                    "sglang.srt.disaggregation.decode.torch.cuda.current_stream"
+                ) as stream,
                 patch(
                     "sglang.srt.disaggregation.decode.torch.cuda.is_available",
                     return_value=True,
@@ -717,9 +723,10 @@ class TestDeferredDestinationPublish(CustomTestCase):
                 receiver.send_metadata.assert_not_called()
                 forward_done.query.return_value = True
                 transfer.publish_pending_metadata()
-                self.assertEqual(
-                    receiver.send_metadata.call_count, int(not (master and staging))
-                )
+                # Both CUDA paths fence the previous forward on the readback
+                # stream. Its completion event also covers the pinned copies.
+                stream.return_value.wait_event.assert_any_call(forward_done)
+                receiver.send_metadata.assert_not_called()
                 readback_done.query.return_value = True
                 transfer.publish_pending_metadata()
             receiver.send_metadata.assert_called_once()

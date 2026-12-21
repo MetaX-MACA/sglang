@@ -20,6 +20,8 @@ Usage:
     python -m pytest test/registered/unit/mem_cache/test_decode_radix_lock_ref.py -v
 """
 
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -51,11 +53,12 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
+    EvictParams,
     InsertParams,
     MatchPrefixParams,
     TreeLock,
 )
-from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -137,6 +140,114 @@ def _make_req(
     fill_ids, req_pool_idx=0, cache_protected_len=0, last_node=None, lock=None
 ):
     return MockReq(fill_ids, req_pool_idx, cache_protected_len, last_node, lock)
+
+
+class TestFakeDecodeRadix(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="scheduler")
+        self.queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        self.queue._check_if_req_exceed_kv_capacity = MagicMock(return_value=False)
+        self.queue._create_receiver_and_enqueue = MagicMock()
+        self.queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
+        self.queue.scheduler = SimpleNamespace(enable_decode_hicache=False)
+
+    def _enqueue(self, req, backend="fake", enabled=True):
+        with get_context().override_server_args(
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend=backend,
+            disaggregation_decode_enable_radix_cache=enabled,
+        ):
+            self.queue.add(req)
+
+    def test_fake_insertion_is_opt_in(self):
+        host = FAKE_BOOTSTRAP_HOST
+        health = HEALTH_CHECK_RID_PREFIX + "_1"
+        for backend, enabled, rid, addr, skip in (
+            ("fake", True, "bench", host, False),
+            ("fake", True, "bench", None, False),
+            ("fake", False, "bench", host, True),
+            ("nixl", True, "warmup", host, True),
+            ("fake", True, health, host, True),
+            ("fake", True, health, None, True),
+            ("fake", True, "beam", host, True),
+            ("fake", True, "overrides", host, True),
+        ):
+            with self.subTest(backend=backend, enabled=enabled, rid=rid, addr=addr):
+                req = Req(
+                    rid=rid,
+                    origin_input_text="",
+                    origin_input_ids=array("q", [1, 2, 3]),
+                    sampling_params=SamplingParams(),
+                    bootstrap_host=addr,
+                    positional_embed_overrides=object() if rid == "overrides" else None,
+                )
+                if rid == "beam":
+                    req.beam_group = object()
+                self._enqueue(req, backend, enabled)
+                self.assertEqual(req.skip_radix_cache_insert, skip)
+
+    def test_fake_warmup_reuses_page_aligned_indices(self):
+        for eagle in (False, True):
+            for page in (1, 4):
+                for length in (8, 9):
+                    with self.subTest(eagle=eagle, page=page, length=length):
+                        self._check_reuse(eagle, page, length)
+
+    def _check_reuse(self, eagle, page, length):
+        cache, slots = _make_cache_with_pools(page)
+        cache.is_eagle = eagle
+        self.queue.tree_cache = cache
+        prompt = array("q", range(length))
+
+        def enqueue(row):
+            req = Req(
+                rid=f"bench-{row}",
+                origin_input_text="",
+                origin_input_ids=prompt,
+                sampling_params=SamplingParams(),
+                bootstrap_host=FAKE_BOOTSTRAP_HOST,
+            )
+            self._enqueue(req)
+            req.kv = ReqKvInfo(
+                req_pool_idx=row, kv_committed_len=length, kv_allocated_len=length
+            )
+            req.refresh_fill_ids()
+            req.extend_end = length
+            return req
+
+        req = enqueue(0)
+        req.last_node = cache.root_node
+        slots[0, :length] = torch.arange(100, 100 + length)
+        checkpoint_kv_cache(req, cache)
+        expected = (length - int(eagle)) // page * page
+        self.assertEqual(req.kv.cache_protected_len, expected)
+        req.finished_reason = "finished"
+        release_kv_cache(req, cache, checkpoint=True)
+
+        # A second request holds the shared pages until cancellation.
+        other = enqueue(1)
+        match = self.queue._match_prefix_and_lock(other)
+        self.assertTrue(
+            torch.equal(match.prefix_indices, torch.arange(100, 100 + expected))
+        )
+        cache.evict(EvictParams(num_tokens=length))
+        self.assertEqual(cache.protected_size(), expected)
+        for key in (
+            RadixKey(array("q", [99] * length)),
+            RadixKey(prompt, cache_salt="other"),
+        ):
+            self.assertEqual(
+                cache.match_prefix(MatchPrefixParams(key=key)).device_prefix_len, 0
+            )
+        slots[1, :expected] = match.prefix_indices
+        slots[1, expected:length] = torch.arange(200, 200 + length - expected)
+        other.kv.protect_prefix(expected)
+        release_kv_cache(other, cache, checkpoint=False)
+        self.assertEqual(cache.protected_size(), 0)
+        cache.evict(EvictParams(num_tokens=length))
+        self.assertEqual(cache.total_size(), 0)
 
 
 class TestDecodeLockRefScenarios(CustomTestCase):
