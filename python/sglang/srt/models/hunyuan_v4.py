@@ -1,4 +1,5 @@
 import contextlib
+import contextvars
 import copy
 import functools
 import logging
@@ -54,6 +55,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     AttnForwardMethod,
@@ -90,12 +92,23 @@ def _validate_ihc_policy():
     _ihc_policy()
 
 
+_ihc_prefill = contextvars.ContextVar("hy4_ihc_prefill", default=False)
+
+@contextlib.contextmanager
 def _ihc_forward_mode(forward_batch):
     try:
         from sglang.kernels.ops.layernorm.hy4_ihc import hy4_ihc_forward_mode
     except ImportError:
-        return contextlib.nullcontext()
-    return hy4_ihc_forward_mode(forward_batch.forward_mode.is_decode_or_idle())
+        yield
+        return
+
+    mode = forward_batch.forward_mode
+    with hy4_ihc_forward_mode(mode.is_decode_or_idle()):
+        token = _ihc_prefill.set(mode == ForwardMode.EXTEND)
+        try:
+            yield
+        finally:
+            _ihc_prefill.reset(token)
 
 
 def _ihc_attn_tp_gather(tensor):
@@ -275,6 +288,7 @@ class HYV4HCPreLayer(nn.Module):
             torch.empty(2 * config.hc_mult, dtype=torch.float32)
         )
         self._fused_ihc_pre_disabled = False
+        self.enable_attn_row_stage2 = False
 
     def forward(
         self,
@@ -288,18 +302,31 @@ class HYV4HCPreLayer(nn.Module):
             except ImportError:
                 pass
             else:
+                args = (
+                    hidden_states,
+                    self.hc_fn.weight,
+                    self.hc_scale,
+                    self.hc_base,
+                    self.magnitude,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    rms_weight,
+                    rms_eps,
+                )
+                if (
+                    self.enable_attn_row_stage2
+                    and _ihc_prefill.get()
+                ):
+                    try:
+                        return fused_hy4_ihc_pre(*args, row_stage2=True)
+                    except Exception:
+                        self.enable_attn_row_stage2 = False
+                        logger.warning(
+                            "HY4 row Stage2 failed, retrying the default kernel",
+                            exc_info=True,
+                        )
                 try:
-                    return fused_hy4_ihc_pre(
-                        hidden_states,
-                        self.hc_fn.weight,
-                        self.hc_scale,
-                        self.hc_base,
-                        self.magnitude,
-                        self.rms_norm_eps,
-                        self.hc_eps,
-                        rms_weight,
-                        rms_eps,
-                    )
+                    return fused_hy4_ihc_pre(*args, row_stage2=False)
                 except Exception:
                     self._fused_ihc_pre_disabled = True
                     logger.warning(
@@ -980,6 +1007,7 @@ class HYV4DecoderLayer(nn.Module):
             if self.mlp.shared_experts is not None:
                 self.mlp.shared_experts.swiglu_limit = None
         self.hc_attn_layer = HYV4HCLayer(config, f"{prefix}.hc_attn_layer")
+        self.hc_attn_layer.hc_pre.enable_attn_row_stage2 = True
         self.hc_mlp_layer = HYV4HCLayer(config, f"{prefix}.hc_mlp_layer")
         self.attn_boundary, self.ffn_boundary = _build_stages(
             self.hc_attn_layer,

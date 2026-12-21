@@ -290,9 +290,10 @@ def _hy4_ihc_pre_stage2(
     magnitude: tl.constexpr,
     norm_eps: tl.constexpr,
     hc_eps: tl.constexpr,
+    ROW_STAGE2: tl.constexpr = False,
 ):
     pid_t = tl.program_id(0).to(tl.int64)
-    pid_d = tl.program_id(1)
+    pid_d = 0 if ROW_STAGE2 else tl.program_id(1)
     m_idx = tl.arange(0, HC_POW2)
     m_mask = m_idx < HC_MULT
 
@@ -390,6 +391,8 @@ def fused_hy4_ihc_pre(
     hc_eps: float,
     rms_weight: torch.Tensor | None = None,
     rms_eps: float = 0.0,
+    *,
+    row_stage2: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert x.dim() == 3, f"x must be 3D (T, hc_mult, hidden_size), got {x.shape}"
     assert hc_fn.dtype == torch.float32
@@ -469,7 +472,11 @@ def fused_hy4_ihc_pre(
             # Disable FMA: eager rounds the fp32 product before summation.
             enable_fp_fusion=False,
         )
-    _hy4_ihc_pre_stage2[(T, triton.cdiv(hidden_size, BLOCK_D))](
+
+    if row_stage2:
+        BLOCK_D = triton.next_power_of_2(hidden_size)
+    grid = (T,) if row_stage2 else (T, triton.cdiv(hidden_size, BLOCK_D))
+    _hy4_ihc_pre_stage2[grid](
         x,
         part,
         hc_scale,
@@ -486,7 +493,8 @@ def fused_hy4_ihc_pre(
         magnitude=magnitude,
         norm_eps=norm_eps,
         hc_eps=hc_eps,
-        num_warps=4,
+        ROW_STAGE2=row_stage2,
+        num_warps=8 if row_stage2 else 4,
         enable_fp_fusion=False,
     )
     if rms_weight is not None:
