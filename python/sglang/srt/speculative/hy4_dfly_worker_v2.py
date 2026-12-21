@@ -55,7 +55,10 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-from sglang.srt.speculative.dflash_utils import commit_accept
+from sglang.srt.speculative.dflash_utils import (
+    apply_dflash_simulated_acceptance,
+    commit_accept,
+)
 from sglang.srt.speculative.draft_worker_common import (
     build_draft_tp_worker,
     make_draft_block_spec_info,
@@ -81,6 +84,13 @@ from sglang.srt.speculative.hy4_dfly_utils import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
+from sglang.srt.speculative.spec_utils import (
+    SIMULATE_ACC_LEN,
+    SIMULATE_ACC_METHOD,
+    SIMULATE_ACC_TOKEN_MODE,
+    check_simulate_acc_token_mode,
+    simulated_acc_len_generator,
+)
 from sglang.srt.utils import async_h2d_stack
 
 if TYPE_CHECKING:
@@ -523,6 +533,16 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
         _check_serving_layout()
         self.server_args = server_args
         self._target_worker = target_worker
+        if SIMULATE_ACC_LEN > 0:
+            check_simulate_acc_token_mode()
+            # Draw identical lengths on all TP ranks after target synchronization.
+            self._simulated_acc_len_rng = simulated_acc_len_generator(
+                target_worker.random_seed
+            )
+            logger.warning(
+                "DFLY simulated acceptance length %s enabled for benchmarking only",
+                SIMULATE_ACC_LEN,
+            )
         self.model_runner = target_worker.model_runner
         self.device = target_worker.device
         self._target_model = _hyv4_language_model(self.model_runner.model)
@@ -877,6 +897,22 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
             candidates=candidates, target_predict=target_predict
         )
         out_tokens, commit_lens = commit_accept(candidates, accept_len, bonus)
+        if SIMULATE_ACC_LEN > 0:
+            # Force the commit before selecting hidden states and top-k rows.
+            apply_dflash_simulated_acceptance(
+                candidates=candidates,
+                target_predict=target_predict,
+                accept_len=accept_len,
+                commit_lens=commit_lens,
+                bonus=bonus,
+                out_tokens=out_tokens,
+                simulate_acc_len=SIMULATE_ACC_LEN,
+                simulate_acc_method=SIMULATE_ACC_METHOD,
+                simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
+                # Hy4 ID 100 is an incomplete UTF-8 byte and stalls text streaming.
+                fixed_token_id=32,  # "A"
+                generator=self._simulated_acc_len_rng,
+            )
         new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         source_rows = dfly_source_rows(
             row_starts=torch.arange(bs, device=self.device) * block_size,
