@@ -227,6 +227,13 @@ def _pd_prefill_skips_mamba_spec_state() -> bool:
     )
 
 
+def _dspark_pd_decode() -> bool:
+    return (
+        get_spec().speculative_dspark_pd_draft_kv_source == "random"
+        and get_disagg().disaggregation_mode == "decode"
+    )
+
+
 def unified_fp8_for_dsv4_pool(*, is_draft_worker: bool, spec_algorithm) -> bool:
     """Per-pool fp8 layout. DSpark draft writers scatter bf16, so that pool
     stays a bf16 ring; MTP/EAGLE NextN follows the env."""
@@ -3017,8 +3024,62 @@ class KVCacheConfigurator:
         )
         return token_to_kv_pool
 
+    def _dspark_pd_slots(self) -> int:
+        # GLM state-free decode has one live KDA slot per request. Use the same
+        # per-rank cap as resolve_max_num_reqs before the token budget is known.
+        schedule = get_schedule()
+        running = max(1, schedule.max_running_requests // self.attn_dp_size)
+        active = min(running, schedule.max_mamba_cache_size)
+        return self._req_pool_rows(active) + self._req_pool_pre_alloc_size()
+
+    def _dspark_pd_kv_ring_bytes(self) -> int:
+        from sglang.srt.speculative.dspark_components.dspark_pd_layout import (
+            ring_storage_bytes,
+            ring_stride,
+        )
+
+        cell = self.dflash_draft_cell_size_per_token
+        if (
+            not cell
+            or self.dflash_draft_loc_space_scale != 1
+            or self.hybrid_kda_config is None
+        ):
+            raise ValueError(
+                "GLM DSpark PD requires KDA and a resolved dense draft KV layout."
+            )
+        draft = self.spec_aux_config.draft_model_config
+        page_size = self.pool_page_size
+        spec = get_spec()
+        stride = ring_stride(
+            spec.speculative_draft_window_size,
+            spec.speculative_num_draft_tokens,
+            page_size,
+        )
+        slots = self._dspark_pd_slots()
+        reserved = ring_storage_bytes(
+            req_rows=slots + 1,
+            stride=stride,
+            page_size=page_size,
+            cell_bytes=cell,
+            hidden_size=draft.hidden_size,
+            dtype_bytes=draft.dtype.itemsize,
+        )
+        logger.info(
+            "DSpark PD draft ring: %d request slots, stride=%d, page=%d, "
+            "%.2f GiB reserved including table and seed bank.",
+            slots,
+            stride,
+            page_size,
+            reserved / (1 << 30),
+        )
+        return reserved
+
     def _dflash_draft_kv_ring_bytes(self) -> int:
-        if self.is_draft_worker or not get_spec().speculative_dflash_draft_kv_ring:
+        if self.is_draft_worker:
+            return 0
+        if _dspark_pd_decode():
+            return self._dspark_pd_kv_ring_bytes()
+        if not get_spec().speculative_dflash_draft_kv_ring:
             return 0
         from sglang.srt.speculative.dflash_draft_ring import (
             draft_kv_ring_pool_rows_from_config,
@@ -4008,10 +4069,35 @@ class KVCacheConfigurator:
                 f"(4) use GPUs with more memory."
             )
 
+        mamba_slots = get_schedule().max_mamba_cache_size
+        if has_spec_dec and _dspark_pd_decode():
+            # HybridMambaDecodeReqToTokenPool grows the live pool to fit
+            # in-flight transfers. Its verify scratch follows all request rows.
+            slots = self._dspark_pd_slots()
+            mamba_slots = max(mamba_slots, slots)
+            if request_scoped:
+                ring_bytes = (slots + 1) * replayssm_ring_per_req
+                fixed_state_bytes += ring_bytes - replayssm_fixed_bytes
+            width = max_speculative_num_draft_tokens()
+            if reserves_spec_state:
+                # The regular snapshot charge above includes active slots only.
+                fixed_state_bytes += (
+                    self._req_pool_pre_alloc_size() * width * stage_per_req
+                )
+            else:
+                # ReplaySSM drops only the intermediate SSM. KDA still uses
+                # dense rollback windows for convolution at every verify step.
+                params = config.mamba2_cache_params
+                conv_bytes = (
+                    sum(math.prod(shape) for shape in params.shape.conv)
+                    * params.dtype.conv.itemsize
+                    * max_stage_mamba_layers
+                )
+                fixed_state_bytes += (slots + 1) * width * conv_bytes
+
         # +1 accounts for each pool's padding slot.
         mamba_state_memory = (
-            (get_schedule().max_mamba_cache_size + 1) * (stage_per_req + extra_per_slot)
-            + fixed_state_bytes
+            (mamba_slots + 1) * (stage_per_req + extra_per_slot) + fixed_state_bytes
         ) / (1 << 30)
         return total_rest_memory - mamba_state_memory
 

@@ -47,10 +47,14 @@ class TargetHiddenKvInjector:
         self.device = device
         self.verify_num_draft_tokens = verify_num_draft_tokens
         self._block_pos_offsets = block_pos_offsets
+        self.pd_ring = None
 
     @property
     def swa_ring_size(self) -> Optional[int]:
         """The ring length when the draft's SWA KV is a per-request ring."""
+        # Both eager and graph verify pass per-token state_slot for a ring.
+        if self.pd_ring is not None:
+            return self.pd_ring.stride
         return getattr(
             self.draft_model_runner.token_to_kv_pool, "swa_req_ring_size", None
         )
@@ -65,6 +69,9 @@ class TargetHiddenKvInjector:
     def place_prefill(self, batch: ScheduleBatch) -> PrefillPlacement:
         """Where a prefill's target hidden goes in the draft pool. It reads
         scheduler-shared tables, so it runs before the target forward."""
+        if self.pd_ring is not None:
+            # This path would use the target's physical slots in a smaller pool.
+            raise RuntimeError("DSpark PD prompts must be seeded on decode admission.")
         if batch.extend_lens is None or batch.prefix_lens is None:
             raise RuntimeError(
                 "DSpark expected extend_lens / prefix_lens in extend mode, got None."
@@ -235,7 +242,17 @@ class TargetHiddenKvInjector:
             )
             return
 
-        if iteration_ids is not None:
+        if self.pd_ring is not None and cache_loc_2d is not None:
+            # Prompt seeding already supplies ring addresses. For verify, use
+            # the active request slots and absolute positions in both write
+            # paths; the fused kernel gates rows via cache_loc_2d + commit_lens.
+            if state_slot is None or commit_lens is None:
+                raise ValueError(
+                    "DSpark PD verify requires request slots and commit lengths"
+                )
+            cache_loc = self.pd_ring.locations(state_slot, positions)
+            cache_loc_2d = cache_loc.view_as(cache_loc_2d)
+        elif iteration_ids is not None:
             swa_loc = iteration_ids.write_ids(
                 self.draft_model_runner.runner_ids, kind=IdSpaceKind.SLIDING_WINDOW
             )

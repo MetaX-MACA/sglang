@@ -1977,10 +1977,24 @@ def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
 
 
 def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
-    """{} without injected draft KV; None when this rank has no draft KV entries."""
+    """Describe the draft KV contract, including target-only DSpark transfers."""
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
     spec = get_spec()
+    if spec.speculative_dspark_pd_draft_kv_source == "random":
+        from sglang.srt.disaggregation.base.conn import StateType
+
+        if kv_args.num_draft_entries or StateType.DRAFT_RING in getattr(
+            kv_args, "state_types", ()
+        ):
+            raise ValueError("Decode-seeded DSpark must keep all draft KV local")
+        # Prefill runs the target alone. Both roles explicitly advertise the same
+        # contract so a legacy or misconfigured peer cannot silently skip validation.
+        return {
+            "algorithm": "DSPARK",
+            "draft_kv_source": "random",
+            "num_draft_entries": 0,
+        }
     algorithm = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
     if not algorithm.is_dflash_family():
         return {}
@@ -1991,6 +2005,14 @@ def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
         "algorithm": algorithm.name,
         "num_draft_entries": kv_args.num_draft_entries,
     }
+
+
+def spec_kv_layout_mismatch(left: Optional[dict], right: Optional[dict]) -> bool:
+    if left is None or right is None:
+        # Draftless PP stages and legacy peers may omit the layout, except in
+        # decode-seeded mode, where every rank must opt in.
+        return (left or right or {}).get("draft_kv_source") == "random"
+    return left != right
 
 
 def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:

@@ -39,7 +39,7 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
@@ -684,11 +684,90 @@ class DSparkWorkerV2(BaseSpecWorker):
     ):
         if not self._hosts_draft:
             return
+        if get_spec().speculative_dspark_pd_draft_kv_source == "random":
+            self._alloc_pd_draft_ring(memory_pool_config, req_to_token_pool)
+            return
         self._draft_worker.alloc_memory_pool(
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
         )
+
+    def _alloc_pd_draft_ring(self, memory_pool_config, target_requests):
+        from dataclasses import replace
+
+        from sglang.srt.disaggregation.decode import DecodeReqToTokenPool
+        from sglang.srt.models.dspark import Qwen3DSparkModel
+        from sglang.srt.speculative.dspark_components.dspark_pd import (
+            DraftKVRing,
+            RandomDraftKVSeeder,
+        )
+        from sglang.srt.speculative.dspark_components.dspark_pd_layout import (
+            ring_capacity,
+            ring_stride,
+        )
+
+        spec = get_spec()
+        if (
+            self._is_pd_prefill
+            or self._draft_is_moe
+            or not isinstance(self.draft_model, Qwen3DSparkModel)
+            or self._verify_planner.mode_value != "static"
+            or self.verify_num_draft_tokens != spec.speculative_num_draft_tokens
+        ):
+            raise ValueError("DSpark PD requires a dense Qwen3 draft and static verify")
+
+        # Preserve the target's slot numbers, including PD pre-allocation and
+        # padding row zero. The draft owns neither the target table nor its KDA.
+        rows = target_requests.req_to_token.shape[0]
+        window = spec.speculative_draft_window_size
+        stride = ring_stride(window, self.verify_num_draft_tokens, self.page_size)
+        capacity = ring_capacity(rows, stride)
+        requests = DecodeReqToTokenPool(
+            size=target_requests.size,
+            max_context_len=stride,
+            device=self.device,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            pre_alloc_size=rows - 1 - target_requests.size,
+        )
+        ring = DraftKVRing(
+            window=window,
+            stride=stride,
+            rows=rows,
+            device=self.device,
+            page_size=self.page_size,
+            table=requests.req_to_token,
+        )
+        with draft_tp_context(self.draft_parallel_layout):
+            self._draft_worker.alloc_memory_pool(
+                memory_pool_config=replace(
+                    memory_pool_config, max_total_num_tokens=capacity
+                ),
+                req_to_token_pool=requests,
+                token_to_kv_pool_allocator=None,
+            )
+        self._proposer.pd_ring = self._kv_injector.pd_ring = ring
+        target_requests.pd_seeder = RandomDraftKVSeeder(
+            kv_injector=self._kv_injector,
+            draft_context=self._draft_context,
+            ring=ring,
+            feature_size=self.draft_model.fc.in_features,
+            seed=self.target_worker.random_seed,
+            dtype=self.draft_model_runner.dtype,
+            device=self.device,
+        )
+        log_info_on_rank0(
+            logger,
+            f"DSpark PD random draft KV: window={window}, stride={stride}, "
+            f"slots={rows - 1}, capacity={capacity}",
+        )
+
+    def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
+        # Restored requests re-seed their private ring on decode. The target's
+        # prefix ids cannot address this pool, including on retraction.
+        if self._hosts_draft and self._proposer.pd_ring is not None:
+            return HiCacheDraftPlan()
+        return super()._build_hicache_draft_plan()
 
     def init_attention_backends(self):
         if not self._hosts_draft:

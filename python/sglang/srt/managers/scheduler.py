@@ -1663,9 +1663,13 @@ class Scheduler(
             )
 
         # A DFLASH draft KV ring is sent as its own state, not as draft KV pages.
+        # Decode-seeded DSpark owns a private draft ring outside the PD wire.
         draft_kv_ring = None
         draft_token_to_kv_pool = None
-        if self.draft_worker is not None:
+        if (
+            self.draft_worker is not None
+            and get_spec().speculative_dspark_pd_draft_kv_source != "random"
+        ):
             if get_spec().speculative_dflash_draft_kv_ring:
                 draft_kv_ring = self.draft_worker.draft_kv_ring
             else:

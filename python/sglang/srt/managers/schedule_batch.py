@@ -2729,6 +2729,18 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # See _force_track_h() for more details.
                 mamba_track_seqlen = _force_track_h(branch)
                 mamba_track_seqlen_aligned = branch
+            # A chunk may start off the packed DSA page grid. A relative KDA
+            # snapshot cannot be donated under a shorter, page-aligned KV key.
+            # Skip it before rotating the live request's tracking buffers.
+            if (
+                mamba_track_seqlen_aligned % self.tree_cache.page_size
+                and get_spec().speculative_dspark_pd_draft_kv_source == "random"
+            ):
+                return _MambaRadixCacheV2TrackEntry(
+                    track_mask=False,
+                    track_position=track_position,
+                    track_seqlen=-1,
+                )
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).advance(

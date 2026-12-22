@@ -574,5 +574,6 @@ POSITIONAL_FIELD_ORDER = (
     "enable_dsa_fp4_indexer",
     "kda_dwdp_size",
     "speculative_dfly_block_size",
+    "speculative_dspark_pd_draft_kv_source",
 )
 # fmt: on
