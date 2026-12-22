@@ -164,6 +164,10 @@ class DeepEPLLDispatchOutput(NamedTuple):
     topk_weights: torch.Tensor
     masked_m: torch.Tensor
     expected_m: int
+    # Metadata from low_latency_dispatch used by the down-projection + combine
+    # fusion. The handle is only valid before the normal combine clears it.
+    packed_recv_src_info: Optional[torch.Tensor] = None
+    packed_recv_layout_range: Optional[torch.Tensor] = None
 
     @property
     def format(self) -> DispatchOutputFormat:
@@ -962,6 +966,11 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         else:
             hidden_states_scale = None
 
+        packed_recv_src_info = packed_recv_layout_range = None
+        if envs.SGLANG_ENABLE_SBO_MASK_COMBINE.get() and self.handle is not None:
+            packed_recv_src_info = self.handle[0]
+            packed_recv_layout_range = self.handle[1]
+
         deepep_output = DeepEPLLDispatchOutput(
             hidden_states,
             hidden_states_scale,
@@ -969,6 +978,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             topk_weights,
             masked_m,
             expected_m,
+            packed_recv_src_info,
+            packed_recv_layout_range,
         )
         return deepep_output
 

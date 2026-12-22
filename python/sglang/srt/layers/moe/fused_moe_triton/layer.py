@@ -1861,6 +1861,16 @@ class FusedMoE(torch.nn.Module):
         if self._dwdp_bound:
             dwdp_mgr.record_compute_and_prefetch_next(self.layer_id)
 
+        if getattr(combine_input, "sbo_combined", False):
+            final_hidden_states = combine_input.hidden_states
+            if self.reduce_results and (
+                self.moe_tp_size > 1 or self.moe_ep_size > 1
+            ):
+                final_hidden_states = tensor_model_parallel_all_reduce(
+                    final_hidden_states
+                )
+            return final_hidden_states
+
         with use_symmetric_memory(
             get_parallel().tp_group, disabled=not is_allocation_symmetric()
         ):

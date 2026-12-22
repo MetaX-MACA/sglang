@@ -566,7 +566,7 @@ def pre_permute_deepep_ll_to_ascend(
         topk_weights,
         group_list,
         _,
-    ) = dispatch_output
+    ) = dispatch_output[:6]
     group_list = group_list.to(torch.int64)
     running_state["topk_ids"] = topk_ids
     running_state["topk_weights"] = topk_weights

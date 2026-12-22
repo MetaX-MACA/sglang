@@ -136,6 +136,72 @@ def grouped_gemm_nt_f8f8bf16_masked(
             )
 
 
+# Fuse the group-GEMM down-projection epilogue with DeepEP combine. This is
+# the C600UL group-GEMM down-projection + combine SBO path; it is intentionally
+# separate from the newer single-batch-overlap implementation.
+_SBO_MASK_COMBINE_OP = {}
+
+
+def get_sbo_mask_combine_op(
+    ep_group, num_max_tokens: int, num_topk: int, n: int, k: int
+):
+    key = (id(ep_group), num_max_tokens, num_topk, n, k)
+    op = _SBO_MASK_COMBINE_OP.get(key)
+    if op is None:
+        try:
+            from mctlassEx import MaskedGroupedGEMMCombine
+        except ImportError as e:
+            raise RuntimeError(
+                "mctlassEx does not provide MaskedGroupedGEMMCombine; "
+                f"cannot enable SGLANG_ENABLE_SBO_MASK_COMBINE: {e}"
+            )
+        op = MaskedGroupedGEMMCombine(ep_group, num_max_tokens, num_topk, n, k)
+        _SBO_MASK_COMBINE_OP[key] = op
+    return op
+
+
+def grouped_gemm_nt_f8f8bf16_masked_combine(
+    lhs: Tuple[torch.Tensor, torch.Tensor],
+    rhs: Tuple[torch.Tensor, torch.Tensor],
+    out: torch.Tensor,
+    masked_m: torch.Tensor,
+    packed_recv_src_info: torch.Tensor,
+    packed_recv_layout_range: torch.Tensor,
+    topk_weights: torch.Tensor,
+    ep_group,
+    expected_m: int = 0,
+    num_max_tokens: Optional[int] = None,
+):
+    num_groups, max_recv, k = lhs[0].shape
+    _, n, _ = rhs[0].shape
+    num_tokens = out.shape[0]
+    num_topk = topk_weights.shape[-1]
+    if num_max_tokens is None or num_max_tokens < num_tokens:
+        num_max_tokens = num_tokens
+    num_max_tokens = max(num_max_tokens, 1)
+    op = get_sbo_mask_combine_op(ep_group, num_max_tokens, num_topk, n, k)
+    return op(
+        [max_recv, n, k],
+        lhs[0],
+        rhs[0],
+        out,
+        masked_m,
+        packed_recv_src_info,
+        packed_recv_layout_range,
+        topk_weights,
+        num_tokens=num_tokens,
+        scale_a=lhs[1],
+        scale_b=rhs[1],
+        n_group=num_groups,
+        is_blockwise=True,
+        use_fp8=True,
+        is_scale_a_1d=True,
+        is_scale_b_1d=False,
+        scale_a_layout="m-major",
+        scale_b_layout="n-major",
+    )
+
+
 def grouped_gemm_nt_fp4bf16_masked(
     lhs: Tuple[torch.Tensor, torch.Tensor],
     rhs: Tuple[torch.Tensor, torch.Tensor],
