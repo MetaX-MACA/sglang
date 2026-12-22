@@ -453,15 +453,19 @@ class BaseLayerWithLoRA(nn.Module):
                           If False, append to existing list (for multi-LoRA support).
             output_offset: Optional constant output term paired with this adapter
         """
-        lora_A_param = torch.nn.Parameter(
-            A
-        )  # share storage with weights in the pipeline
-        lora_B_param = torch.nn.Parameter(B)
-        output_offset_param = (
-            torch.nn.Parameter(output_offset, requires_grad=False)
-            if output_offset is not None
-            else None
-        )
+        # Adapters cached by a warmup/offloaded forward may be inference
+        # tensors. Later requests must be able to create views of them outside
+        # inference_mode. Normal weights still share the pipeline's storage.
+        with torch.inference_mode(False):
+            lora_A_param = torch.nn.Parameter(self._as_mutable_tensor(A))
+            lora_B_param = torch.nn.Parameter(self._as_mutable_tensor(B))
+            output_offset_param = (
+                torch.nn.Parameter(
+                    self._as_mutable_tensor(output_offset), requires_grad=False
+                )
+                if output_offset is not None
+                else None
+            )
 
         if clear_existing:
             self.clear_lora_weights()
@@ -658,7 +662,7 @@ class BaseLayerWithLoRA(nn.Module):
         """Squared norms of the part of the active LoRA update that merging
         into this layer's weight dtype would round away, and of the update,
         over an even sample of rows. Nothing is written; None when there is
-        nothing to round or the adapter has no plain 2-D form here."""
+        nothing to round or the adapter layout is unsupported."""
         lora_list = self._active_lora_list()
         if self.disable_lora or not lora_list:
             return None
@@ -674,12 +678,24 @@ class BaseLayerWithLoRA(nn.Module):
         for lora_A, lora_B, _, strength, rank, alpha, _ in lora_list:
             a = self.slice_lora_a_weights(lora_A.to(device, torch.float32))
             b = self.slice_lora_b_weights(lora_B.to(device, torch.float32))
-            if not isinstance(b, torch.Tensor) or a.dim() > 2 or b.dim() > 2:
+            if not isinstance(b, torch.Tensor):
                 return None
             scale = strength
             if alpha is not None and rank is not None and alpha != rank:
                 scale *= alpha / rank
-            delta += scale * (b[rows.to(device)] @ a)
+            if a.dim() == b.dim() == 2:
+                delta += scale * (b[rows.to(device)] @ a)
+            elif a.dim() == b.dim() == 3 and a.size(0) == b.size(0):
+                # Stacked projections flatten [group, output] into weight rows.
+                # Keep the same sample without materializing the full update.
+                width = b.size(1)
+                for group in range(b.size(0)):
+                    first = group * width
+                    mask = (rows >= first) & (rows < first + width)
+                    local = (rows[mask] - first).to(device)
+                    delta[mask.to(device)] += scale * (b[group, local] @ a[group])
+            else:
+                return None
         exact = base + delta
         lost = exact.to(src.dtype).to(torch.float32) - exact
         return float(lost.square().sum()), float(delta.square().sum())

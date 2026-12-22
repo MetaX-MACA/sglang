@@ -22,6 +22,7 @@ import torch.distributed as dist
 
 from sglang.kernels.ops.communication.ipc_a2a import load_ipc_a2a_sync
 from sglang.multimodal_gen import envs
+from sglang.srt.utils import is_maca
 
 logger = logging.getLogger(__name__)
 
@@ -284,7 +285,8 @@ def ipc_a2a_ready(group) -> bool:
     from sglang.multimodal_gen.runtime.distributed import get_tp_world_size
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
-    if not envs.SGLANG_DIFFUSION_IPC_A2A:
+    # MACA exposes CUDA APIs but lacks the CUDA IPC transport.
+    if is_maca() or not envs.SGLANG_DIFFUSION_IPC_A2A:
         return False
     # AllToAll4D passes the SP device group and USP the Ulysses group: distinct
     # handles over one pair, so only a different pair invalidates the mappings.

@@ -128,6 +128,105 @@ def _resolve_speculative_algorithm_alias(
     return speculative_algorithm
 
 
+def _validate_glm_dspark_pd(cfg) -> None:
+    """Guard the target-only prefill protocol independently of ordinary DSpark."""
+    source = getattr(cfg, "speculative_dspark_pd_draft_kv_source", None)
+    role = envs.SGLANG_GLM53_DSPARK_PD.get()
+    if source is None:
+        if role:
+            raise ValueError(
+                "SGLANG_GLM53_DSPARK_PD requires "
+                "--speculative-dspark-pd-draft-kv-source random on both roles."
+            )
+        return
+
+    if (
+        source != "random"
+        or cfg.disaggregation_mode not in ("prefill", "decode")
+        or (role and role != cfg.disaggregation_mode)
+        or cfg.disaggregation_transfer_backend != "mooncake"
+        or cfg.enable_pd_role_switch
+    ):
+        raise ValueError(
+            "GLM DSpark random draft KV requires a fixed Mooncake PD role."
+        )
+    if cfg.pp_size != 1 or cfg.dcp_size != 1:
+        raise ValueError("GLM DSpark PD requires PP=1 and DCP=1.")
+    model = model_config_of(cfg)
+    if model.hf_config.architectures[0] != "Glm5NextForConditionalGeneration":
+        raise ValueError("Random DSpark PD draft KV requires a GLM5-Next target.")
+    if cfg.disaggregation_mode == "prefill":
+        if envs.SGLANG_RUST_SERVER.get():
+            raise ValueError("GLM DSpark PD requires the Python Mooncake bootstrap.")
+        if cfg.speculative_algorithm or cfg.speculative_draft_model_path:
+            raise ValueError("GLM DSpark PD prefill must load the target only.")
+        return
+
+    from sglang.srt.arg_groups.model_override_base import decode_state_free_radix_of
+    from sglang.srt.speculative.ragged_verify import (
+        RaggedVerifyMode,
+        read_ragged_verify_mode,
+    )
+
+    if cfg.speculative_algorithm != "DSPARK" or not cfg.speculative_draft_model_path:
+        raise ValueError(
+            "GLM DSpark PD decode requires DSPARK and an explicit draft model."
+        )
+    if not decode_state_free_radix_of(cfg):
+        raise ValueError(
+            "GLM DSpark PD requires --disaggregation-decode-enable-radix-cache "
+            "and state-free decode radix (SGLANG_DECODE_STATE_FREE_RADIX=1)."
+        )
+    if cfg.attn_cp_size != 1 or cfg.enable_unified_memory:
+        raise ValueError("GLM DSpark PD decode requires CP=1 and a private draft pool.")
+    if (
+        read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+        or cfg.speculative_adaptive
+    ):
+        raise ValueError("GLM DSpark PD requires static verify without adaptive mode.")
+    if (cfg.speculative_draft_window_size or 0) < 2 or cfg.speculative_draft_sink_size:
+        raise ValueError(
+            "Set a draft window of at least two tokens without draft sinks."
+        )
+    if cfg.speculative_draft_attention_backend not in ("flashinfer", "triton"):
+        raise ValueError("GLM DSpark PD draft attention requires flashinfer or triton.")
+
+
+def _validate_glm_dspark_draft(cfg, draft_config=None) -> None:
+    """Catch a full GLM-5.3 checkpoint paired with the smaller Flash target."""
+    draft = _load_draft_hf_config(cfg)
+    target = model_config_of(cfg).hf_text_config
+    if getattr(draft, "architectures", None) != ["Qwen3DSparkModel"]:
+        raise ValueError("GLM DSpark PD requires a dense Qwen3DSparkModel draft.")
+    if draft_config is None:
+        from sglang.srt.speculative.dspark_components.dspark_config import (
+            parse_dspark_draft_config,
+        )
+
+        draft_config = parse_dspark_draft_config(draft_hf_config=draft)
+    for field, expected in (
+        ("hidden_size", target.hidden_size),
+        ("target_hidden_size", target.hidden_size),
+        ("target_num_hidden_layers", target.num_hidden_layers),
+        ("vocab_size", target.vocab_size),
+    ):
+        actual = getattr(draft, field, None)
+        if actual is not None and actual != expected:
+            raise ValueError(
+                f"GLM DSpark draft {field}={actual} does not match target {expected}."
+            )
+    trained_layers = draft_config.num_target_layers
+    if trained_layers is not None and trained_layers != target.num_hidden_layers:
+        raise ValueError("GLM DSpark draft num_target_layers does not match target.")
+    # GLM captures layer i before entering i + 1, in execution order. The
+    # last layer, duplicate IDs and reordered IDs cannot be reproduced here.
+    layer_ids = draft_config.target_layer_ids or []
+    if any(i < 0 or i >= target.num_hidden_layers - 1 for i in layer_ids):
+        raise ValueError("GLM DSpark draft layer outside the target capture range.")
+    if any(i >= j for i, j in zip(layer_ids, layer_ids[1:])):
+        raise ValueError("GLM DSpark draft layer IDs must be strictly increasing.")
+
+
 def handle_speculative_decoding(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if (
@@ -168,6 +267,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             kwargs=kwargs,
         ),
     )
+
+    _validate_glm_dspark_pd(cfg)
 
     # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
     # EAGLE/NEXTN to FROZEN_KV_MTP.
@@ -221,7 +322,10 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             "handle_speculative_decoding",
             speculative_draft_window_size=window_size,
         )
-        if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH"):
+        if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH") and not (
+            cfg.speculative_algorithm == "DSPARK"
+            and cfg.speculative_dspark_pd_draft_kv_source == "random"
+        ):
             logger.warning(
                 "--speculative-draft-window-size has no effect with "
                 "speculative_algorithm=%s (honored by DFLASH, Llama EAGLE-3, and the "
@@ -785,6 +889,13 @@ def _handle_dspark(server_args: ServerArgs) -> None:
         allowed_a2a_backends = dspark_dp_a2a_backends(
             model_config_of(server_args).hf_config.architectures[0]
         )
+        # This exception is local to the validated MACA GLM decode mode.
+        # Never change the registry shared by other launches in the process.
+        if getattr(cfg, "speculative_dspark_pd_draft_kv_source", None) == "random":
+            from sglang.srt.utils.device import is_maca
+
+            if is_maca():
+                allowed_a2a_backends = (*allowed_a2a_backends, "deepep")
         if not _is_npu and cfg.moe_a2a_backend not in allowed_a2a_backends:
             raise ValueError(
                 "DSpark with dp attention supports moe_a2a_backend "
@@ -945,6 +1056,9 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "_handle_dspark",
             speculative_num_draft_tokens=verify_window,
         )
+
+    if getattr(cfg, "speculative_dspark_pd_draft_kv_source", None) == "random":
+        _validate_glm_dspark_draft(cfg, draft_config)
 
     if cfg.speculative_num_draft_tokens is None:
         raise ValueError(

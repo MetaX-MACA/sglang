@@ -35,6 +35,7 @@ from torch.distributed import ReduceOp
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_maca
 
 logger = init_logger(__name__)
 
@@ -63,7 +64,7 @@ def _find_nccl_library() -> str:
         )
     else:
         if torch.version.cuda is not None:
-            so_file = "libnccl.so.2"
+            so_file = "libmccl.so" if is_maca() else "libnccl.so.2"
         elif torch.version.hip is not None:
             so_file = "librccl.so.1"
         elif vars(torch.version).get("musa") is not None:
@@ -299,7 +300,6 @@ class NCCLLibrary:
     path_to_dict_mapping: dict[str, dict[str, Any]] = {}
 
     def __init__(self, so_file: str | None = None):
-
         so_file = so_file or _find_nccl_library()
 
         try:

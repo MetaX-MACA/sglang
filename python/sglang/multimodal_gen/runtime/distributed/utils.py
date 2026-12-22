@@ -9,6 +9,8 @@
 # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/tensor_parallel/utils.py
 # Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
 import dataclasses
+import io
+import os
 import pickle
 import time
 from collections import deque
@@ -210,6 +212,17 @@ class StatelessProcessGroup:
         )
 
 
+def _restore_on_local_device(tensor):
+    return tensor.to(device=torch.cuda.current_device())
+
+
+class _LocalDevicePickler(pickle.Pickler):
+    def reducer_override(self, obj):
+        if isinstance(obj, torch.Tensor) and obj.is_cuda:
+            return _restore_on_local_device, (obj.detach().cpu(),)
+        return NotImplemented
+
+
 def broadcast_pyobj(
     data: List[Any],
     rank: int,
@@ -231,7 +244,12 @@ def broadcast_pyobj(
             tensor_size = torch.tensor([0], dtype=torch.long, device=device)
             dist.broadcast(tensor_size, src=src, group=dist_group)
         else:
-            serialized_data = pickle.dumps(data)
+            if os.getenv("SGLANG_BCAST_CPU_PAYLOAD") == "1" and platforms.current_platform.is_maca():
+                stream = io.BytesIO()
+                _LocalDevicePickler(stream, protocol=pickle.HIGHEST_PROTOCOL).dump(data)
+                serialized_data = stream.getvalue()
+            else:
+                serialized_data = pickle.dumps(data)
             size = len(serialized_data)
 
             tensor_data = torch.ByteTensor(

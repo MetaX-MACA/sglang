@@ -400,6 +400,7 @@ class DraftBlockProposer:
         )
         # SGLANG_DSPARK_DEFER_CONTEXT_KV's draft KV store, set by its attach_draft.
         self.deferred_draft_kv = None
+        self.pd_ring = None
         # Persistent (bs, gamma) mask-token buffer: only column 0 (the bonus
         # token) changes per step, so avoid a fresh torch.full every decode.
         self._draft_block_ids_buf: Optional[torch.Tensor] = None
@@ -629,6 +630,17 @@ class DraftBlockProposer:
             draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
         draft_positions_2d = positions_2d[:, :query_token_num]
         draft_cache_loc_2d = verify_cache_loc_2d[:, :query_token_num]
+        max_seq_len_host = getattr(batch, "max_seq_len_host", None)
+        ring = self.pd_ring
+        if ring is not None:
+            # The draft reads a chronological table and writes physical ring
+            # slots. Never shorten the target batch or wrap its RoPE positions.
+            prefix_lens = ring.prepare(batch.req_pool_indices, prefix_lens)
+            draft_cache_loc_2d = ring.locations(
+                batch.req_pool_indices[:, None], draft_positions_2d
+            )
+            if max_seq_len_host is not None:
+                max_seq_len_host = min(max_seq_len_host, ring.history + query_token_num)
 
         draft_owns_embed = envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get() and hasattr(
             self.draft_model, "forward_embed"
@@ -654,10 +666,12 @@ class DraftBlockProposer:
                 self._draft_seq_lens_cpu_buf = seq_buf
             draft_seq_lens_cpu = seq_buf[:bs]
             batch_seq_np = batch.seq_lens_cpu.numpy()
+            if ring is not None:
+                batch_seq_np = np.minimum(batch_seq_np, ring.history)
             np.add(batch_seq_np, query_token_num, out=draft_seq_lens_cpu.numpy())
             base_sum = (
                 int(batch.seq_lens_sum)
-                if batch.seq_lens_sum is not None
+                if ring is None and batch.seq_lens_sum is not None
                 else int(batch_seq_np.sum())
             )
             draft_seq_lens_sum = base_sum + bs * query_token_num
@@ -676,7 +690,7 @@ class DraftBlockProposer:
             seq_lens_cpu=draft_seq_lens_cpu,
             # Hand-built batch bypasses init_new: carry the scheduler's host
             # length bound so mirrorless replay prep can narrow its copies.
-            max_seq_len_host=getattr(batch, "max_seq_len_host", None),
+            max_seq_len_host=max_seq_len_host,
             positions=draft_positions_2d,
             input_embeds=draft_input_embeds,
             spec_algorithm=SpeculativeAlgorithm.DSPARK,
@@ -685,11 +699,26 @@ class DraftBlockProposer:
             global_num_token_non_padded=None,
             global_num_token_non_padded_cpu=draft_num_tokens,
         )
-        verify_window.iteration_ids.bind(
-            draft_forward_batch,
-            self.draft_model_runner.runner_ids,
-            cols=slice(0, query_token_num),
-        )
+        reader = self.draft_model_runner.runner_ids
+        if ring is None:
+            verify_window.iteration_ids.bind(
+                draft_forward_batch, reader, cols=slice(0, query_token_num)
+            )
+        else:
+            # reads_from() shares the target's write ids. Here both the reads
+            # and writes belong to the private draft, including on graph replay.
+            reader.plan(
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=prefix_lens,
+                seq_lens_cpu=(
+                    draft_seq_lens_cpu - query_token_num
+                    if draft_seq_lens_cpu is not None
+                    else None
+                ),
+                read_extent=query_token_num,
+                write_virtual=None,
+                write_slots=draft_cache_loc_2d.reshape(-1),
+            ).bind(draft_forward_batch, reader)
         runs_graph = self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
         if not (runs_graph and draft_forward_batch.needs_forward_metadata_init()):
             draft_forward_batch.positions = draft_positions_2d.reshape(-1)

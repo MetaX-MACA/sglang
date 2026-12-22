@@ -1912,6 +1912,12 @@ class TestTransformerQuantHelpers(unittest.TestCase):
                 "sglang.multimodal_gen.runtime.layers.quantization."
                 "convrot_int8_comfy_kitchen._load_comfy_kitchen"
             ),
+            # Exercise the NVIDIA fallback even when running on a MACA host.
+            patch(
+                "sglang.multimodal_gen.runtime.layers.quantization.configs."
+                "convrot_int8_config.current_platform.is_maca",
+                return_value=False,
+            ),
             patch(_CONVROT_JIT_AVAILABLE, return_value=False),
         ):
             self.assertIsInstance(

@@ -423,6 +423,24 @@ class _SolAttnBackendResolver(_CudaAttentionBackendResolver):
             ) from e
 
 
+class _AbAttentionBackendResolver(_CudaAttentionBackendResolver):
+    backend = AttentionBackendEnum.AB_ATTN
+
+    @classmethod
+    def resolve(cls, platform) -> str:
+        # Load the optional dependencies only when this backend is selected.
+        from sglang.multimodal_gen.runtime.layers.attention.backends.ab_attn import (
+            ab_available,
+        )
+
+        if not ab_available:
+            raise ImportError(
+                "AB-Attention requires flash_attn and the ab_attention wheel "
+                "(or set AB_ATTN_DIR to an AB-Attention repo checkout)."
+            )
+        return "sglang.multimodal_gen.runtime.layers.attention.backends.ab_attn.AbAttentionBackend"
+
+
 class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.VMOBA_ATTN
 
@@ -442,6 +460,48 @@ class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):
             raise ImportError(
                 "Video MoBA Attention backend requires flash-attn >= 2.7.1."
             ) from e
+
+
+class _MetaxSolAttentionBackendResolver(_CudaAttentionBackendResolver):
+    backend = AttentionBackendEnum.METAX_SOL_ATTN
+
+    @classmethod
+    def resolve(cls, platform) -> str | AttentionBackendEnum:
+        try:
+            from sglang.multimodal_gen.runtime.layers.attention.metax_sol.service import (
+                extension_available,
+            )
+
+            if not extension_available():
+                raise ImportError(
+                    "metax_sol MACA extensions are not built (run "
+                    "python/sglang/kernels/metax_sol_attn/build.sh)"
+                )
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.metax_sol_attn.MetaxSolAttentionBackend"
+        except ImportError as e:
+            logger.info(e)
+            logger.info("Falling back to FlashAttention.")
+            return AttentionBackendEnum.FA
+
+
+class _BlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
+    backend = AttentionBackendEnum.BLOCK_SPARSE_ATTN
+
+    @classmethod
+    def resolve(cls, platform) -> str | AttentionBackendEnum:
+        # The backend module itself imports no vendor kernels.
+        try:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.block_sparse_attn import (
+                load_maca_block_sparse_kernel,
+            )
+
+            load_maca_block_sparse_kernel()
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.block_sparse_attn.BlockSparseAttentionBackend"
+        except ImportError as e:
+            logger.info(
+                "Block-sparse kernels unavailable (%s). Falling back to Torch SDPA.", e
+            )
+            return AttentionBackendEnum.TORCH_SDPA
 
 
 class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
@@ -590,8 +650,11 @@ _CUDA_ATTENTION_BACKEND_RESOLVERS = {
         _CubeSparseAttentionBackendResolver,
         _SparseVideoGen2AttentionBackendResolver,
         _SolAttnBackendResolver,
+        _MetaxSolAttentionBackendResolver,
         _VMOBAAttentionBackendResolver,
+        _BlockSparseAttentionBackendResolver,
         _SubBlockSparseAttentionBackendResolver,
+        _AbAttentionBackendResolver,
         _FlashAttention2BackendResolver,
         _FlashInferFA2BackendResolver,
         _FlashAttentionBackendResolver,
@@ -854,6 +917,20 @@ class CudaPlatformBase(Platform):
                         raise ValueError(
                             f"SageAttention 2 does not support head size {head_size}; "
                             "supported head sizes are 1 through 128"
+                        )
+                if selected_backend in (
+                    AttentionBackendEnum.AB_ATTN,
+                    AttentionBackendEnum.METAX_SOL_ATTN,
+                ):
+                    backend_cls = resolve_name(resolved_backend)
+                    if head_size not in backend_cls.get_supported_head_sizes():
+                        logger.info(
+                            "%s does not support head size %d; using FlashAttention for this module.",
+                            selected_backend,
+                            head_size,
+                        )
+                        return cls._resolve_flash_attention_backend_cls_str(
+                            AttentionBackendEnum.FA, head_size, dtype
                         )
                 return resolved_backend
             target_backend = resolved_backend

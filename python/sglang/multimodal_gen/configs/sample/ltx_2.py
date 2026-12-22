@@ -1,8 +1,12 @@
 import dataclasses
+import logging
 from dataclasses import field
 from typing import Any
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
+
+logger = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass
@@ -75,6 +79,15 @@ class LTX23SamplingParams(LTX2SamplingParams):
     audio_stg_blocks: list[int] = field(default_factory=lambda: [28])
     skip_v2a_cross_attn_for_video_gt: bool = False
 
+    def should_use_classifier_free_guidance(self) -> bool:
+        # Skip the negative text encoder and connector along with the DiT pass.
+        if not self.rollout and (
+            get_bool_env_var("LTX2_DISABLE_NEG")
+            or self.video_cfg_scale == self.audio_cfg_scale == 1.0
+        ):
+            return False
+        return super().should_use_classifier_free_guidance()
+
     def build_request_extra(self) -> dict[str, Any]:
         extra = super().build_request_extra()
         # RL rollout uses the official CFG path (guidance_scale=1, no guider).
@@ -94,6 +107,19 @@ class LTX23SamplingParams(LTX2SamplingParams):
             "audio_skip_step": self.audio_skip_step,
             "audio_stg_blocks": self.audio_stg_blocks,
         }
+
+        guider = extra["ltx2_stage1_guider_params"]
+        disabled = []
+        for name, scale, neutral in (
+            ("NEG", "cfg_scale", 1.0),
+            ("STG", "stg_scale", 0.0),
+            ("MODALITY", "modality_scale", 1.0),
+        ):
+            if get_bool_env_var(f"LTX2_DISABLE_{name}"):
+                guider[f"video_{scale}"] = guider[f"audio_{scale}"] = neutral
+                disabled.append(name.lower())
+        if disabled:
+            logger.info("LTX2 disabled Stage-1 guidance branches: %s", disabled)
         if self.skip_v2a_cross_attn_for_video_gt:
             extra["ltx2_skip_v2a_cross_attn_for_video_gt"] = True
         return extra

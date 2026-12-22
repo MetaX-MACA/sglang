@@ -5,7 +5,8 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any, List, Mapping, Optional, Tuple
@@ -25,10 +26,15 @@ from sglang.srt.mem_cache.hicache_storage import (
     SidecarPoolSpec,
     disabled_l3_layout,
     l3_page_span,
+    STORAGE_BATCH_SIZE,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
 from sglang.srt.mem_cache.pool_host import HostKVCache, HostTensorAllocator
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.storage.mooncake_store.shared_read import (
+    SharedMooncakeRead,
+    shared_read_numa_nodes,
+)
 from sglang.srt.observability.metrics_collector import StorageMetrics
 
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
@@ -585,6 +591,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if self.config.check_server:
                 self.check_server()
 
+            transfer_engine = None
             # Handle JSON device_name configuration
             device_name = self.config.device_name
             if device_name and device_name.strip().startswith("{"):
@@ -657,7 +664,6 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     )
                 else:
                     client_hostname = self.config.local_hostname
-                    transfer_engine = None
 
                 setup_kwargs = {}
                 if self.config.enable_ssd_offload:
@@ -721,6 +727,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 raise RuntimeError(
                     f"Failed to setup Mooncake store, error code: {ret_code}"
                 )
+            self._reuse_transfer_engine = transfer_engine is not None
             logger.info("Mooncake store setup successfully.")
 
             self.local_rank = (
@@ -778,6 +785,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     self.mha_suffix = [f"{rank}" for rank in target_ranks]
 
             self.registered_pools = {}
+            self.cp_reader = None
+            self.cp_read_failed = False
+            self._shared_read = None
+            self._shared_read_fetches = 0
+            self._shared_read_reuses = 0
+            self._shared_read_executor = None
+            self._shared_read_future = None
+            self._shared_read_pipeline_failed = False
+            self._shared_read_pipeline_fetches = 0
 
             self.gb_per_page = None
             self.prefetch_pgs = []
@@ -1562,6 +1578,293 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             for group in result_groups
         ]
 
+    def _mla_index_read_meta(self, keys: List[str], host_indices: torch.Tensor):
+        indexer = self.registered_pools.get(PoolName.INDEXER)
+        if (
+            not self.is_mla_backend
+            or self.dcp_size != 1
+            or self.storage_config.unified_suffixes is not None
+            or self.mem_pool_host.layout != "page_first"
+            or self.mem_pool_host.kv_buffer is None
+            or indexer is None
+            or indexer.layout != "page_first"
+            or indexer.page_size != self.mem_pool_host.page_size
+        ):
+            return None
+
+        kv_keys, kv_ptrs, kv_sizes = self._batch_preprocess(
+            self._tag_keys(keys), host_indices
+        )
+        index_keys, multiplier = self._get_hybrid_page_component_keys(
+            keys, PoolTransfer(name=PoolName.INDEXER)
+        )
+        index_keys = self._tag_keys(index_keys)
+        index_ptrs, index_sizes = indexer.get_page_buffer_meta(host_indices)
+        count = len(keys)
+        if (
+            multiplier != 1
+            or len(kv_keys) != count
+            or len(kv_ptrs) != count
+            or len(index_ptrs) != count
+            or self._uses_multi_buffer(kv_ptrs)
+            or self._uses_multi_buffer(index_ptrs)
+        ):
+            return None
+
+        return kv_keys + index_keys, kv_ptrs + index_ptrs, kv_sizes + index_sizes
+
+    def _can_share_mla_pages(self) -> bool:
+        pool = self.mem_pool_host
+        return (
+            self.attn_cp_size > 1
+            and self.storage_config.tp_size == self.attn_cp_size
+            and self.storage_config.is_rank_replicated
+            and type(pool) is MLATokenToKVPoolHost
+            and pool.dcp_size == 1
+            and not pool._layer_shard_enabled
+        )
+
+    def enable_cp_reader(self, group):
+        from sglang.srt.mem_cache.storage.mooncake_store.cp_shared_read import (
+            BATCH_PAGES,
+            CP_SIZE,
+            CPSharedRead,
+        )
+
+        if self.cp_reader is not None or self.attn_cp_size != CP_SIZE:
+            return
+        widths = None
+        if STORAGE_BATCH_SIZE == BATCH_PAGES and self._can_share_mla_pages():
+            # Query layout without issuing I/O or retaining host pointers.
+            indices = torch.arange(self.mem_pool_host.page_size, device="cpu")
+            meta = self._mla_index_read_meta(["layout"], indices)
+            if meta is not None:
+                widths = tuple(meta[2])
+        # All ranks must select the same protocol before the first request.
+        layouts = [None] * CP_SIZE
+        torch.distributed.all_gather_object(layouts, widths, group=group)
+        if None in layouts:
+            logger.warning("Skipping CP read: requires replicated TP4/CP4 MLA and DSA")
+            return
+        self.cp_reader = CPSharedRead.connect(
+            group,
+            self.pp_rank,
+            self.attn_cp_rank,
+            widths,
+            self.store,
+            envs.SGLANG_HICACHE_MOONCAKE_SHARED_READ_DIR.get(),
+        )
+
+    def _read_cp_shard(self, keys, pointers, sizes):
+        start = time.perf_counter()
+        results = self._get_batch_zero_copy_impl(keys, pointers, sizes)
+        if self.enable_storage_metrics:
+            elapsed = max(time.perf_counter() - start, 1e-9)
+            # One MLA key and one index key per issued page, including lookahead.
+            self.prefetch_pgs.append(len(keys) // 2)
+            received = sum(max(0, n) for n in results)
+            self.prefetch_bandwidth.append(received / (1 << 30) / elapsed)
+        return results
+
+    def read_cp_batches(self, operation, stop_event, context):
+        def read_shard(keys, pointers, sizes):
+            # Mooncake keeps request metadata thread-local, including lookahead.
+            with self.request_context(**context):
+                return self._read_cp_shard(keys, pointers, sizes)
+
+        page_size = self.mem_pool_host.page_size
+
+        def prepare(start):
+            keys = operation.hash_value[start : start + STORAGE_BATCH_SIZE]
+            indices = operation.host_indices[
+                start * page_size : (start + len(keys)) * page_size
+            ]
+            meta = self._mla_index_read_meta(keys, indices)
+            if meta is None:
+                raise RuntimeError("CP shared read layout changed")
+            return meta
+
+        try:
+            yield from self.cp_reader.transfer(
+                operation.request_id,
+                operation.hash_value,
+                prepare,
+                read_shard,
+                lambda: operation.is_terminated() or stop_event.is_set(),
+                page_size=page_size,
+            )
+        except Exception:
+            # The control frame is poisoned. Never reuse it, or retry into host
+            # pages while peers may still be consuming the failed request.
+            self.cp_read_failed = True
+            logger.exception(
+                "CP read failed for %s; using legacy reads for future requests",
+                operation.request_id,
+            )
+
+    def _prefetch_shared_batch(
+        self, request_id, batch_id, keys, sizes, is_terminated, context
+    ):
+        if is_terminated():
+            return None
+        start = time.perf_counter()
+        with self.request_context(**context):
+            result = self._shared_read.read(
+                self.store, request_id, keys, None, sizes, batch_id=batch_id
+            )
+        return result, sizes, time.perf_counter() - start
+
+    def finish_shared_read_pipeline(self) -> None:
+        future = self._shared_read_future
+        if future is None:
+            return
+        self._shared_read_future = None
+        try:
+            response = future.result()
+        except Exception:
+            logger.warning(
+                "Mooncake shared prefetch failed; reverting to demand reads.",
+                exc_info=True,
+            )
+            self._shared_read_pipeline_failed = True
+            return
+        if response is None:
+            return
+        result, sizes, elapsed = response
+        if result is None or not result[1]:
+            return
+        self._shared_read_fetches += 1
+        self._shared_read_pipeline_fetches += 1
+        if self.enable_storage_metrics:
+            self.prefetch_pgs.append(len(sizes) // 2)
+            self.prefetch_bandwidth.append(sum(sizes) / (1 << 30) / elapsed)
+        if (
+            self._shared_read_pipeline_fetches == 1
+            or self._shared_read_pipeline_fetches % 128 == 0
+        ):
+            logger.info(
+                "Mooncake pipelined reads PP%d CP%d fetches=%d",
+                self.pp_rank,
+                self.attn_cp_rank,
+                self._shared_read_pipeline_fetches,
+            )
+
+    def try_batch_get_mla_and_index(
+        self,
+        keys: List[str],
+        host_indices: torch.Tensor,
+        *,
+        request_id: str,
+        shared_batch_id: Optional[int] = None,
+        next_shared_batch: Optional[tuple[list[str], torch.Tensor]] = None,
+        is_terminated: Optional[Callable[[], bool]] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> Optional[List[bool]]:
+        # The demand thread joins the previous lookahead before taking that
+        # slot's flock. The lookahead and current restore use distinct slots.
+        if shared_batch_id is not None:
+            self.finish_shared_read_pipeline()
+        meta = self._mla_index_read_meta(keys, host_indices)
+        if meta is None:
+            return None
+        context = self._request_context_from_extra_info(extra_info)
+        context.setdefault("request_id", request_id)
+        read_keys, pointers, sizes = meta
+        count = len(keys)
+        start_time = time.perf_counter()
+        directory = envs.SGLANG_HICACHE_MOONCAKE_SHARED_READ_DIR.get()
+        if directory and self._can_share_mla_pages():
+            if self._shared_read is None:
+                numa_nodes = ()
+                if (
+                    self.config.protocol == "rdma"
+                    and not self.config.standalone_storage
+                ):
+                    numa_nodes = shared_read_numa_nodes(
+                        self.config.device_name or "",
+                        self._reuse_transfer_engine,
+                        self.storage_config.tp_size,
+                    )
+                self._shared_read = SharedMooncakeRead(
+                    directory,
+                    f"pp{self.pp_rank}-dp{self.storage_config.dp_rank}",
+                    STORAGE_BATCH_SIZE * (sizes[0] + sizes[count]),
+                    numa_nodes=numa_nodes,
+                )
+            before_restore = None
+            if (
+                shared_batch_id is not None
+                and next_shared_batch is not None
+                and not self._shared_read_pipeline_failed
+            ):
+                assert is_terminated is not None
+
+                def before_restore():
+                    if is_terminated():
+                        return
+                    next_meta = self._mla_index_read_meta(*next_shared_batch)
+                    if next_meta is None:
+                        return
+                    next_keys, _, next_sizes = next_meta
+                    if self._shared_read_executor is None:
+                        self._shared_read_executor = ThreadPoolExecutor(
+                            max_workers=1, thread_name_prefix="mooncake-read"
+                        )
+                    self._shared_read_future = self._shared_read_executor.submit(
+                        self._prefetch_shared_batch,
+                        request_id,
+                        shared_batch_id + 1,
+                        next_keys,
+                        next_sizes,
+                        is_terminated,
+                        context,
+                    )
+
+            with self.request_context(**context):
+                shared_result = self._shared_read.read(
+                    self.store,
+                    request_id,
+                    read_keys,
+                    pointers,
+                    sizes,
+                    batch_id=shared_batch_id,
+                    before_restore=before_restore,
+                )
+            if shared_result is not None:
+                hits, did_fetch = shared_result
+                self._shared_read_fetches += int(did_fetch)
+                self._shared_read_reuses += int(not did_fetch)
+                calls = self._shared_read_fetches + self._shared_read_reuses
+                if calls == 1 or calls % 128 == 0:
+                    logger.info(
+                        "Mooncake shared read PP%d CP%d fetches=%d reuses=%d",
+                        self.pp_rank,
+                        self.attn_cp_rank,
+                        self._shared_read_fetches,
+                        self._shared_read_reuses,
+                    )
+                if self.enable_storage_metrics and did_fetch:
+                    elapsed = time.perf_counter() - start_time
+                    self.prefetch_pgs.append(count)
+                    self.prefetch_bandwidth.append(sum(sizes) / (1 << 30) / elapsed)
+                return [True] * hits + [False] * (count - hits)
+        if not envs.SGLANG_HICACHE_MOONCAKE_COMBINE_READ.get():
+            return None
+
+        with self.request_context(**context):
+            results = self._get_batch_zero_copy_impl(read_keys, pointers, sizes)
+        elapsed = time.perf_counter() - start_time
+        if self.enable_storage_metrics:
+            self.prefetch_pgs.append(count)
+            # Both pools now share this one measured call.
+            self.prefetch_bandwidth.append(sum(sizes) / (1 << 30) / elapsed)
+
+        assert len(results) == 2 * count
+        return [
+            results[i] == sizes[i] and results[count + i] == sizes[count + i]
+            for i in range(count)
+        ]
+
     def batch_get_v1(
         self,
         keys: List[str],
@@ -1811,9 +2114,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         return len(query_keys) // key_multiplier
 
     def close(self):
-        # MooncakeDistributedStore will automatically call the destructor, so
-        # it is unnecessary to close it manually.
-        pass
+        if self.cp_reader is not None:
+            self.cp_reader.close()
+            self.cp_reader = None
+        self.finish_shared_read_pipeline()
+        if self._shared_read_executor is not None:
+            self._shared_read_executor.shutdown(wait=True)
+            self._shared_read_executor = None
+        if self._shared_read is not None:
+            self._shared_read.close(self.store)
+            self._shared_read = None
 
     def clear(self) -> None:
         self.store.remove_all()

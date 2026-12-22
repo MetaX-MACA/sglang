@@ -57,6 +57,13 @@ def is_cuda() -> bool:
     return current_platform.is_cuda()
 
 
+def is_maca() -> bool:
+    """MACA exposes CUDA tensors but does not compile inline CUDA PTX."""
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    return current_platform.is_maca()
+
+
 def is_hip() -> bool:
     """See :func:`is_cuda`; delegates to the platform's cached predicate."""
     from sglang.multimodal_gen.runtime.platforms import current_platform

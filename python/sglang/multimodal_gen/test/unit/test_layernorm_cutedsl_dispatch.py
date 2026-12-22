@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from sglang.kernels.ops import diffusion
+from sglang.multimodal_gen.runtime.layers import layernorm
 from sglang.multimodal_gen.runtime.layers.layernorm import (
     RMSNormScaleShift,
     ScaleResidualLayerNormScaleShift,
@@ -23,6 +24,7 @@ def test_cuda_falls_back_for_unsupported_hidden_size(
     expected = object()
 
     with (
+        patch.object(layernorm, "_is_maca", False),
         patch.object(layer, "forward_native", return_value=expected) as native,
         pytest.warns(UserWarning, match="native fallback"),
     ):
@@ -33,6 +35,7 @@ def test_cuda_falls_back_for_unsupported_hidden_size(
 
 
 def test_norm_scale_shift_cuda_uses_cutedsl_for_supported_hidden_size(monkeypatch):
+    monkeypatch.setattr(layernorm, "_is_maca", False)
     hidden_size = 256
     layer = RMSNormScaleShift(hidden_size)
     x = torch.empty(1, 1, hidden_size)
@@ -48,3 +51,18 @@ def test_norm_scale_shift_cuda_uses_cutedsl_for_supported_hidden_size(monkeypatc
     )
 
     assert layer.forward_cuda(x, shift, scale) is expected
+
+
+@pytest.mark.parametrize(
+    "layer_cls,num_inputs",
+    [(RMSNormScaleShift, 3), (ScaleResidualLayerNormScaleShift, 5)],
+)
+def test_maca_uses_native_even_for_cuda_aligned_hidden_size(layer_cls, num_inputs):
+    layer = layer_cls(256)
+    inputs = [torch.empty(1, 1, 256) for _ in range(num_inputs)]
+    with (
+        patch.object(layernorm, "_is_maca", True),
+        patch.object(layer, "forward_native") as native,
+    ):
+        assert layer.forward_cuda(*inputs) is native.return_value
+    native.assert_called_once_with(*inputs)

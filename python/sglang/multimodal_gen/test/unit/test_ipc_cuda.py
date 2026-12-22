@@ -14,11 +14,27 @@ from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
     materialize_cuda_refs,
     spill_cuda_tensors,
 )
+from sglang.srt.environ import envs
 
 
 def _require_cuda() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required for CUDA IPC tests")
+
+
+@pytest.mark.parametrize("general, diffusion", [(1, 0), (0, 1)])
+def test_either_disable_flag_keeps_tensors_on_pickle_path(general, diffusion):
+    """Legacy ComfyUI launchers must also bypass CUDA IPC handle export."""
+
+    class CudaTensor(torch.Tensor):
+        is_cuda = True
+
+    tensor = torch.ones(1).as_subclass(CudaTensor)
+    with (
+        envs.SGLANG_DISABLE_CUDA_IPC.override(general),
+        envs.SGLANG_DIFFUSION_DISABLE_CUDA_IPC.override(diffusion),
+    ):
+        assert spill_cuda_tensors(tensor) is tensor
 
 
 def test_ipc_handle_pickle_is_much_smaller_than_tensor() -> None:

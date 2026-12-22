@@ -95,5 +95,18 @@ def test_indexed_gate_fp32_matches_torch(rows: int, hidden: int) -> None:
     assert torch.equal(indexed_gate_fp32_(x.clone(), gate, other, indices), ref)
 
 
+def test_indexed_fp32_rounds_product_before_add() -> None:
+    # FP32(2/3) * 1.5 rounds to 1. Fusing the add would leave 2**-25.
+    x = torch.full((1, 128), -1.0, device="cuda", dtype=torch.bfloat16)
+    other = torch.full_like(x, 1.5)
+    gate = torch.full_like(x, 2 / 3, dtype=torch.float32)
+    indices = torch.zeros(1, device="cuda", dtype=torch.long)
+    expected = torch.zeros_like(x)
+    assert torch.equal(indexed_gate_fp32(x, gate, other, indices), expected)
+    assert torch.equal(
+        indexed_scale_shift_fp32_(other, x.float(), gate - 1, indices), expected
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

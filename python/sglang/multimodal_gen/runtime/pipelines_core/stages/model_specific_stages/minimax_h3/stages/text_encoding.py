@@ -608,7 +608,10 @@ class MiniMaxH3TextEncodingStage(TextEncodingStage):
             sampled_videos = []
             for item in prepared["videos"]:
                 sampled = minimax_h3_sample_reference_video_frames(item["frames"])
-                videos.append(torch.from_numpy(sampled["frames"]).permute(0, 3, 1, 2))
+                frames = sampled["frames"]
+                if not frames.flags.writeable:
+                    frames = frames.copy()
+                videos.append(torch.from_numpy(frames).permute(0, 3, 1, 2))
                 sampled_videos.append(sampled)
             proc = processor
             vout = proc.video_processor(

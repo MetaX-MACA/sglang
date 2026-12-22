@@ -165,10 +165,12 @@ class LTX2AVLatentPreparationStage(LatentPreparationStage):
             latent_num_frames if latent_num_frames is not None else batch.num_frames
         )
 
+        unpacked_video_shape = None
         if latents is None:
             latent_shape = server_args.pipeline_config.prepare_latent_shape(
                 batch, batch_size, num_frames
             )
+            unpacked_video_shape = tuple(latent_shape[2:5])
             packed_video_shape = self._packed_video_latent_shape(
                 latent_shape, server_args.pipeline_config
             )
@@ -185,6 +187,8 @@ class LTX2AVLatentPreparationStage(LatentPreparationStage):
                 batch.latent_ids = latent_ids.to(device=device)
         else:
             latents = latents.to(device)
+            if latents.dim() == 5:
+                unpacked_video_shape = tuple(latents.shape[2:5])
             latents = server_args.pipeline_config.maybe_pack_latents(
                 latents, batch_size, batch
             )
@@ -194,6 +198,12 @@ class LTX2AVLatentPreparationStage(LatentPreparationStage):
 
         batch.latents = latents
         batch.raw_latent_shape = latents.shape
+        # Grid-aware attention backends (AB-Attention) need the (T, H, W)
+        # token grid; raw_latent_shape above is the packed [B, S, C] layout.
+        # LTX-2 packs tokens with patch 1 (S = T*H*W), so the token grid is
+        # the unpacked latent dims themselves.
+        if unpacked_video_shape is not None:
+            batch.extra["ab_token_grid"] = unpacked_video_shape
 
         # 2. Prepare Audio Latents (optional)
         # Default to True if not specified

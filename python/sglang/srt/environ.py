@@ -772,6 +772,8 @@ class Envs:
     # in seconds. Set if you observe high memory accumulation over a long serving period.
     SGLANG_EMPTY_CACHE_INTERVAL = EnvFloat(-1)
     SGLANG_SCHEDULER_MAX_RECV_PER_POLL = EnvInt(-1)
+    # Fuse group-GEMM down-projection epilogue with DeepEP combine.
+    SGLANG_ENABLE_SBO_MASK_COMBINE = EnvBool(False)
     SGLANG_SCHEDULER_SKIP_ALL_GATHER = EnvBool(False)
     SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION = EnvBool(False)
     SGLANG_REQ_WAITING_TIMEOUT = EnvFloat(-1)  # in seconds
@@ -1144,6 +1146,11 @@ class Envs:
     # ===================================================================
     SGLANG_HICACHE_MOONCAKE_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_MOONCAKE_REUSE_TE = EnvBool(True)
+    SGLANG_HICACHE_MOONCAKE_COMBINE_READ = EnvBool(False)
+    SGLANG_HICACHE_MOONCAKE_DEDUP_PREFETCH = EnvBool(False)
+    SGLANG_HICACHE_MOONCAKE_SHARED_READ_DIR = EnvStr(None)
+    SGLANG_HICACHE_MOONCAKE_PIPELINE_READ = EnvBool(False)
+    SGLANG_HICACHE_MOONCAKE_CP_INTERLEAVED_READ = EnvBool(False)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")
@@ -2051,6 +2058,8 @@ class Envs:
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
+    # Optional role assertion for GLM5.3 DSpark PD launch scripts.
+    SGLANG_GLM53_DSPARK_PD = EnvStr("")
     SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE = EnvBool(False)
     # Skip draft_extend while adaptive spec is at steps=0 (drafting disabled).
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
@@ -2112,6 +2121,9 @@ class Envs:
     # ===================================================================
     # Multimodal CUDA IPC transport
     # ===================================================================
+    SGLANG_DISABLE_CUDA_IPC = EnvBool(False)
+    # Older ComfyUI launchers use the diffusion-specific spelling.
+    SGLANG_DIFFUSION_DISABLE_CUDA_IPC = EnvBool(False)
     # Reuse the mapping for the already-allocated bounded CUDA IPC pool. This
     # has no effect unless CUDA IPC feature transport is explicitly selected.
     SGLANG_USE_IPC_POOL_HANDLE_CACHE = EnvBool(True)

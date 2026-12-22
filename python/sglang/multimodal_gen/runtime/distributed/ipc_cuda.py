@@ -20,6 +20,7 @@ from typing import Any
 import torch
 
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.environ import envs
 
 logger = init_logger(__name__)
 
@@ -148,6 +149,11 @@ def materialize_cuda_refs(value: Any) -> Any:
 
 def _spill_one(value: Any) -> Any:
     if isinstance(value, torch.Tensor) and value.is_cuda:
+        if (
+            envs.SGLANG_DISABLE_CUDA_IPC.get()
+            or envs.SGLANG_DIFFUSION_DISABLE_CUDA_IPC.get()
+        ):
+            return value
         try:
             return CudaIpcRef.from_tensor(value)
         except RuntimeError as exc:

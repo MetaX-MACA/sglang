@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from copy import copy
 from typing import TYPE_CHECKING, Callable, Iterable, Optional, Tuple
 
 import msgspec
@@ -1069,7 +1070,19 @@ class DSparkDraftModel(DSparkDraftMixin, DFlashDraftModel):
 
 
 class Qwen3DSparkModel(DSparkDraftModel):
-    pass
+    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+        spec = get_spec()
+        if spec.speculative_dspark_pd_draft_kv_source == "random":
+            # Only this dense draft reads a bounded history. Keep the checkpoint
+            # and target configs intact, including the absolute RoPE positions.
+            config = copy(config)
+            config.use_sliding_window = True
+            config.sliding_window = spec.speculative_draft_window_size
+            config.layer_types = ["sliding_attention"] * config.num_hidden_layers
+            # Sliding layers default to causal, while this block draft normally
+            # sees the other mask tokens in its query block.
+            config.is_causal = bool(getattr(config, "is_causal", False))
+        super().__init__(config=config, quant_config=quant_config, prefix=prefix)
 
 
 class LingDSparkModel(DSparkDraftModel):
