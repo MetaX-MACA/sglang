@@ -3106,6 +3106,8 @@ class DeepseekV4AttnBackend(
             c128_compress_metadata = create(compress_ratio=128)
         low = core_attn_metadata.low_ratios
         rows_per_request = 1 if is_ragged else num_draft_tokens
+        if _is_maca and rows_per_request > 2:
+            rows_per_request = 1 
         return DSV4Metadata(
             core_attn_metadata,
             indexer_metadata,
