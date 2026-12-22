@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 
 def register():
     if (
-        os.getenv("SGLANG_ENABLE_QWEN_PLUGIN", "1") != "1"
+        os.getenv("SGLANG_ENABLE_QWEN_PLUGIN", "0") != "1"
     ):
         return
 
