@@ -3058,7 +3058,10 @@ def initialize_model_parallel(
 
 
 def create_custom_parallel_group(
-    group_ranks: List[int], backend: str = "gloo"
+    group_ranks: List[int],
+    backend: str = "gloo",
+    *,
+    membership_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> Optional[torch.distributed.ProcessGroup]:
     """
     Create a custom parallel group based on the provided ranks.
@@ -3067,6 +3070,8 @@ def create_custom_parallel_group(
         group_ranks: The list of ranks that the CURRENT process wants to join.
                      (e.g., Rank 0 passes [0...7], Rank 8 passes [8...15])
         backend: The communication backend (default: "gloo").
+        membership_group: Optional full-world group in global rank order for
+            exchanging rank lists. Defaults to the default process group.
 
     Returns:
         The ProcessGroup if the current rank is in group_ranks, else None.
@@ -3096,7 +3101,9 @@ def create_custom_parallel_group(
     if not (_is_npu and is_standard_partition):
         # General path: collect every rank's group via all_gather_object.
         gathered_configs = [None for _ in range(world_size)]
-        torch.distributed.all_gather_object(gathered_configs, local_config)
+        torch.distributed.all_gather_object(
+            gathered_configs, local_config, group=membership_group
+        )
     else:
         # NPU fast path: all_gather_object on the default HCCL PG allocates
         # an HCCL buffer; instead derive the standard TP/DP groups locally.
