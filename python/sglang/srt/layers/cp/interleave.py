@@ -29,7 +29,7 @@ After all-gather, tokens are restored to the original order:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, List, NamedTuple, Optional
 
 import torch
 
@@ -71,6 +71,29 @@ def attn_cp_interleave_gather(hidden_states: torch.Tensor):
     return gathered
 
 
+class LocalMoEInput(NamedTuple):
+    """Normalized local tokens whose CP gather is deferred to the MoE."""
+
+    hidden: torch.Tensor
+    quant: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+
+
+def gather_cp_moe_int8_inputs(values, scales, router_logits):
+    """Keep expert inputs contiguous and gather scales and logits together."""
+    scales = scales.reshape(values.shape[0], 1)
+    metadata = torch.cat(
+        (scales.view(torch.uint8), router_logits.view(torch.uint8)), dim=1
+    )
+    gathered_values = attn_cp_interleave_gather(values)
+    gathered_metadata = attn_cp_interleave_gather(metadata)
+    scale_bytes = scales.element_size()
+    gathered_scales = gathered_metadata[:, :scale_bytes].contiguous().view(scales.dtype)
+    gathered_logits = (
+        gathered_metadata[:, scale_bytes:].contiguous().view(router_logits.dtype)
+    )
+    return (gathered_values, gathered_scales), gathered_logits
+
+
 @dataclass
 class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     per_rank_actual_token: Optional[List[int]] = None
@@ -89,6 +112,42 @@ def is_interleave_extend(forward_batch):
     return forward_batch.forward_mode.is_context_parallel_extend() and isinstance(
         forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata
     )
+
+
+def unpack_kda_fp8_interleave(packed, hidden, forward_batch, *, column_major):
+    """Unpack the boundary's single rank-major gather into KDA GEMM inputs."""
+    metadata = forward_batch.attn_cp_metadata
+    size = get_parallel().attn_cp_size
+    rows = packed.shape[0] // size
+    words, groups = hidden // 4, hidden // 128
+    # The RMSNorm kernel writes dense values followed by dense scales.
+    values, scales = packed.view(size, rows * (words + groups)).split(
+        (rows * words, rows * groups), dim=1
+    )
+    values = values.view(size, rows, words)
+    if column_major:
+        scales = scales.view(size, groups, rows).transpose(1, 2)
+    else:
+        scales = scales.view(size, rows, groups)
+
+    if metadata.gather_index is not None:
+        # Tail batches can have a nontrivial mapping into the padded shards.
+        index = metadata.gather_index
+        values = values.flatten(0, 1).index_select(0, index)
+        scales = scales.flatten(0, 1).index_select(0, index)
+        if column_major:
+            scales = scales.T.contiguous().T
+    else:
+        tokens = metadata.graph_num_tokens
+        if tokens is None:
+            tokens = metadata.total_seq_lens
+        values = values.transpose(0, 1).contiguous().view(-1, words)[:tokens]
+        if column_major:
+            scales = scales.permute(2, 1, 0).contiguous().view(groups, -1)[:, :tokens]
+            scales = scales.contiguous().T
+        else:
+            scales = scales.transpose(0, 1).contiguous().view(-1, groups)[:tokens]
+    return values.view(torch.float8_e4m3fn), scales.view(torch.float32)
 
 
 def cp_interleave_to_sequence_order(hidden_states, forward_batch):
@@ -221,6 +280,11 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
     def shard_position_ids(self, positions: Any, forward_batch) -> Any:
         metadata = forward_batch.attn_cp_metadata
+        if positions.ndim == 2:
+            # (3, num_tokens) mRoPE positions: shard the token axis, keep the rows.
+            tokens_major = positions[:, : metadata.total_seq_lens].t()
+            local_positions = self._interleave_shard(tokens_major).t().contiguous()
+            return pad_local_rows(local_positions, metadata, dim=-1)
         local_positions = self._interleave_shard(positions[: metadata.total_seq_lens])
         return pad_local_rows(local_positions, metadata, dim=0)
 

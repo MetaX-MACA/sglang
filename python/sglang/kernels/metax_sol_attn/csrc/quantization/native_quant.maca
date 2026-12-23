@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <mc_runtime.h>
+#include <maca_bfloat16.h>
+#include <cstdint>
+#include <cmath>
+
+// Four BF16 columns per thread; warp-local partial sums and a small shared
+// reduction produce the original BF16-rounded block means. V is transformed
+// into the packed layout consumed by native_kernel.maca.
+namespace sol_quant {
+
+__device__ __forceinline__ int vtrans_base(int t) {
+  int z=t<<6;return ((t<<3)&8)|(z&3072)|((z&896)>>3)|(z&896);
+}
+__device__ __forceinline__ int kbase(int t,int half) {
+  int lo=t&7,g=((t>>4)&3)|(half*4);
+  int b=((t<<8)&3072)|((t<<7)&384)|(t&48);
+  return b+half*64+((g^lo)-g)*16;
+}
+
+using F2 = __NATIVE_VECTOR__(2,float);
+using F4 = float __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ F4 unpack(uint64_t bits) {
+  return {__uint_as_float((uint32_t)bits<<16),
+          __uint_as_float((uint32_t)bits&0xffff0000u),
+          __uint_as_float((uint32_t)(bits>>32)<<16),
+          __uint_as_float((uint32_t)(bits>>32)&0xffff0000u)};
+}
+
+template <bool FULL, int WHICH, bool PLAIN_V, bool BALANCED=false, bool CENTER_Q=false, bool POOL=true>
+__global__ void quant_pool_kernel(
+    const __maca_bfloat16* __restrict__ q, const __maca_bfloat16* __restrict__ k,
+    const __maca_bfloat16* __restrict__ v,
+    uint8_t* __restrict__ q8, uint8_t* __restrict__ k8, uint8_t* __restrict__ v8,
+    float* __restrict__ qs, float* __restrict__ ks, float* __restrict__ vs,
+    float* __restrict__ qp, float* __restrict__ kp,
+    int length, int padded, int heads,
+    int qsh, int qsl, int ksh, int ksl, int vsh, int vsl, float q_multiplier,
+    const float* __restrict__ mean_k=nullptr,
+    const float* __restrict__ balance=nullptr,
+    const float* __restrict__ block_q_mean=nullptr) {
+  const int which=WHICH;
+  const __maca_bfloat16* x=which==0?q:(which==1?k:v);
+  uint8_t* y=which==0?q8:(which==1?k8:v8);
+  float* scales=which==0?qs:(which==1?ks:vs);
+  float* pooled=which==0?qp:kp;
+  int sx_h=which==0?qsh:(which==1?ksh:vsh);
+  int sx_l=which==0?qsl:(which==1?ksl:vsl);
+  float multiplier=which==0?q_multiplier:1.f;
+  int block=blockIdx.x, head=blockIdx.y;
+  int t=threadIdx.x, warp=t/64, lane=t%64;
+  int first=block*128+t/32, col=(t&31)*4;
+  uint64_t data[16];
+  F4 balanced_data[16];
+  F2 sum01={0.f,0.f},sum23={0.f,0.f};
+  const float factor=BALANCED && which<2 ? balance[head] : 1.f;
+  const float inverse_factor=__builtin_mxc_rcpf(factor);
+  float amax=0.f;
+  for (int i=0;i<16;i++) {
+    int row=first+i*8;
+    data[i]=(FULL || row<length) ?
+        *(const uint64_t*)(x+head*sx_h+row*sx_l+col):0;
+    F4 vals=unpack(data[i]);
+    if (BALANCED && which==0) {
+      for (int c=0;c<4;c++) vals[c]=
+          (vals[c]-(CENTER_Q ? block_q_mean[(head*(padded/128)+block)*128+col+c] : 0.f))*factor;
+      balanced_data[i]=vals;
+    } else if (BALANCED && which==1) {
+      for (int c=0;c<4;c++)
+        vals[c]=(vals[c]-mean_k[head*128+col+c])*inverse_factor;
+      balanced_data[i]=vals;
+    }
+    if (which==1 || (which==0 && !BALANCED && POOL)) {
+      sum01=__builtin_mxc_pk_add_f32(sum01,F2{vals[0],vals[1]});
+      sum23=__builtin_mxc_pk_add_f32(sum23,F2{vals[2],vals[3]});
+    }
+    float m=fmaxf(fmaxf(fabsf(vals[0]),fabsf(vals[1])),
+                  fmaxf(fabsf(vals[2]),fabsf(vals[3])));
+    amax=fmaxf(amax,m);
+  }
+  const unsigned long long mask=~0ull;
+  for (int delta=32;delta>0;delta/=2)
+    amax=fmaxf(amax,__shfl_xor_sync(mask,amax,delta,64));
+  __shared__ float maxima[4];
+  __shared__ uint8_t vtile[16384];
+  __shared__ float parts[4][128];
+  if (lane==0) maxima[warp]=amax;
+  float sums[4]={sum01[0],sum01[1],sum23[0],sum23[1]};
+  if (which==1 || (which==0 && !BALANCED && POOL)) for (int c=0;c<4;c++) {
+    float total=sums[c]+__shfl_xor_sync(mask,sums[c],32,64);
+    if (lane<32) parts[warp][col+c]=total;
+  }
+  __syncthreads();
+  float maximum=fmaxf(fmaxf(maxima[0],maxima[1]),fmaxf(maxima[2],maxima[3]));
+  // Keep the division rounding used by the Triton quantizer. Multiplying by
+  // a pre-rounded reciprocal can move BF16 values across FP8 tie boundaries.
+  float scale=fmaxf(maximum/448.f,1.e-8f);
+  float inverse=__builtin_mxc_rcpf(scale);
+  if (t==0) scales[head*(padded/128)+block]=scale*multiplier;
+  if ((which==1 || (which==0 && !BALANCED && POOL)) && t<128) {
+    float sum=(parts[0][t]+parts[1][t])+(parts[2][t]+parts[3][t]);
+    pooled[(head*(padded/128)+block)*128+t]=
+        __bfloat162float(__float2bfloat16_rn(sum*(1.f/128.f)));
+  }
+  for (int i=0;i<16;i++) {
+    F4 vals=BALANCED && which<2 ? balanced_data[i] : unpack(data[i]);
+    F2 pair01=__builtin_mxc_pk_mul_f32(F2{vals[0],vals[1]},F2{inverse,inverse});
+    F2 pair23=__builtin_mxc_pk_mul_f32(F2{vals[2],vals[3]},F2{inverse,inverse});
+    uint32_t packed=__builtin_mxc_cvt_pk4_f32tof8(F4{pair01[0],pair01[1],pair23[0],pair23[1]});
+    int row=first+i*8;
+    if (which==2 && !PLAIN_V) {
+      int local=row-block*128, chunk=(local%32)/4;
+      row=block*128+(local/32)*32+((chunk%4)*2+chunk/4)*4+local%4;
+    }
+    if(which==2) {
+      int local=row-block*128;
+      *(uint32_t*)(vtile+local*128+(col^((local&7)<<4)))=packed;
+    } else {
+      *(uint32_t*)(y+head*padded*128+row*128+col)=packed;
+    }
+  }
+  if(which==2) {
+    __syncthreads();
+    int vb0=vtrans_base(t),va=(lane&8)?-64:64,vb=(lane&4)?-32:32,vc=(lane&2)?-16:16;
+    int offsets[8]={0,vc,vb,vb+vc,va,va+vc,va+vb,va+vb+vc};
+    const int cols[8]={0,512,4096,4608,8192,8704,12288,12800};
+    for(int dd=0;dd<2;dd++) {
+      int dout=warp*2+dd;
+      for(int nk=0;nk<4;nk++) {
+        uint64_t frag=__builtin_mxc_load_shared_trans_8x16_i64(
+            (int64_t*)(vtile+nk*4096+vb0+offsets[dout]));
+        int shared_off=kbase(t,nk/2)+cols[dout]+(nk&1)*8;
+        int row=shared_off/128;
+        int col=(shared_off&127)^(((row&3)|((row>>1)&4))*16);
+        *(uint64_t*)(y+head*padded*128+block*16384+row*128+col)=frag;
+      }
+    }
+  }
+
+}
+
+template <bool PLAIN_V>
+void run_quant_qkv_pool(
+    uint64_t q,uint64_t k,uint64_t v,uint64_t q8,uint64_t k8,uint64_t v8,
+    uint64_t qs,uint64_t ks,uint64_t vs,uint64_t qp,uint64_t kp,
+    int length,int heads,int qsh,int qsl,int ksh,int ksl,int vsh,int vsl,
+    float multiplier) {
+  int padded=(length+127)/128*128;
+  dim3 grid(padded/128,heads);
+#define QP(full,which) quant_pool_kernel<full,which,(which==2 && PLAIN_V)><<<grid,256>>>( \
+      (const __maca_bfloat16*)q,(const __maca_bfloat16*)k,(const __maca_bfloat16*)v, \
+      (uint8_t*)q8,(uint8_t*)k8,(uint8_t*)v8,(float*)qs,(float*)ks,(float*)vs, \
+      (float*)qp,(float*)kp,length,padded,heads,qsh,qsl,ksh,ksl,vsh,vsl,multiplier)
+  if (length==padded) { QP(true,0); QP(true,1); QP(true,2); }
+  else { QP(false,0); QP(false,1); QP(false,2); }
+#undef QP
+}
+
+// B's full-Q FP8 proxy only needs Q quantization.  Reuse the established
+// quantizer and its exact E4M3 rounding without launching K/V stages.
+void run_quant_q_only(uint64_t q,uint64_t q8,uint64_t qs,uint64_t qp,
+                      int length,int heads,int qsh,int qsl,float multiplier) {
+  int padded=(length+127)/128*128;
+  dim3 grid(padded/128,heads);
+#define QONLY(full) quant_pool_kernel<full,0,true,false,false,false><<<grid,256>>>( \
+      (const __maca_bfloat16*)q,nullptr,nullptr, \
+      (uint8_t*)q8,nullptr,nullptr,(float*)qs,nullptr,nullptr, \
+      (float*)qp,nullptr,length,padded,heads,qsh,qsl,0,0,0,0,multiplier)
+  if (length==padded) QONLY(true);
+  else QONLY(false);
+#undef QONLY
+}
+
+
+
+
+template <bool PLAIN_V>
+void run_quant_qkv_pool_balanced(
+    uint64_t q,uint64_t k,uint64_t v,uint64_t q8,uint64_t k8,uint64_t v8,
+    uint64_t qs,uint64_t ks,uint64_t vs,uint64_t qp,uint64_t kp,
+    int length,int heads,int qsh,int qsl,int ksh,int ksl,int vsh,int vsl,
+    float multiplier,uint64_t mean_k,uint64_t balance) {
+  int padded=(length+127)/128*128;
+  dim3 grid(padded/128,heads);
+#define QPB(full,which) quant_pool_kernel<full,which,(which==2 && PLAIN_V),true><<<grid,256>>>( \
+      (const __maca_bfloat16*)q,(const __maca_bfloat16*)k,(const __maca_bfloat16*)v, \
+      (uint8_t*)q8,(uint8_t*)k8,(uint8_t*)v8,(float*)qs,(float*)ks,(float*)vs, \
+      (float*)qp,(float*)kp,length,padded,heads,qsh,qsl,ksh,ksl,vsh,vsl,multiplier, \
+      (const float*)mean_k,(const float*)balance)
+  if (length==padded) { QPB(true,0); QPB(true,1); QPB(true,2); }
+  else { QPB(false,0); QPB(false,1); QPB(false,2); }
+#undef QPB
+}
+template <bool PLAIN_V>
+void run_quant_qkv_pool_centered(
+    uint64_t q,uint64_t k,uint64_t v,uint64_t q8,uint64_t k8,uint64_t v8,
+    uint64_t qs,uint64_t ks,uint64_t vs,uint64_t qp,uint64_t kp,
+    int length,int heads,int qsh,int qsl,int ksh,int ksl,int vsh,int vsl,
+    float multiplier,uint64_t mean_k,uint64_t balance,uint64_t block_q_mean) {
+  int padded=(length+127)/128*128;
+  dim3 grid(padded/128,heads);
+#define QPC(full,which) quant_pool_kernel<full,which,(which==2 && PLAIN_V),true,true><<<grid,256>>>( \
+      (const __maca_bfloat16*)q,(const __maca_bfloat16*)k,(const __maca_bfloat16*)v, \
+      (uint8_t*)q8,(uint8_t*)k8,(uint8_t*)v8,(float*)qs,(float*)ks,(float*)vs, \
+      (float*)qp,(float*)kp,length,padded,heads,qsh,qsl,ksh,ksl,vsh,vsl,multiplier, \
+      (const float*)mean_k,(const float*)balance,(const float*)block_q_mean)
+  if (length==padded) { QPC(true,0); QPC(true,1); QPC(true,2); }
+  else { QPC(false,0); QPC(false,1); QPC(false,2); }
+#undef QPC
+}
+} // namespace sol_quant

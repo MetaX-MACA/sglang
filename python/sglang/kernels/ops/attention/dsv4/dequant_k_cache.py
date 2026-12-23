@@ -16,7 +16,11 @@ from sglang.kernels.ops.attention.dsv4.kv_layout import (
     get_kv_cache_format,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils.device import is_maca
+
+_is_maca = is_maca()
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 
@@ -70,6 +74,20 @@ def dequantize_k_cache_paged_dsv4(
         (num_tokens, 1, DIM_NOPE + DIM_ROPE) bfloat16.
     """
     layout = KVLayout.parse(layout)
+    if _is_maca and envs.MX_ENABLE_DEEP_GEMM_OPS.get() and layout is KVLayout.V4:
+        cache_format = get_kv_cache_format(quant_k_cache.dtype)
+        if cache_format is DSV4KVCacheFormat.FP8:
+            from deep_gemm import (
+                dequantize_k_cache_paged as deep_gemm_dequantize_k_cache_paged,
+            )
+
+            return deep_gemm_dequantize_k_cache_paged(
+                quant_k_cache,
+                page_table_1_flattened,
+                page_size,
+                out=out,
+                backend="maca_c",
+            )
     # Dispatch on layout, never on dtype: V4-INT8 and V41_INT8 both carry
     # torch.int8 but have different rows (576 B with a bf16 RoPE tail plus 32 B
     # of scales, vs 512 B of quantized RoPE plus 64 B of fp32 scales), so
@@ -246,6 +264,19 @@ def dequantize_k_cache_paged_int8_v41(
     assert quant_k_cache.is_contiguous()
     assert quant_k_cache.dtype in (torch.int8, torch.uint8)
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
+
+    if _is_maca and envs.MX_ENABLE_DEEP_GEMM_OPS.get():
+        from deep_gemm import (
+            dequantize_k_cache_paged_int8_v41 as _dg_dequant_v41_int8,
+        )
+
+        return _dg_dequant_v41_int8(
+            quant_k_cache,
+            page_table_1_flattened,
+            page_size,
+            out=out,
+            backend="maca_c",
+        )
 
     quant_k_cache_u8 = quant_k_cache.view(torch.uint8)
     num_tokens = page_table_1_flattened.shape[0]
@@ -600,6 +631,11 @@ def _dequantize_k_cache_paged_int8_v41_kernel(
     tl.static_assert(DATA_BYTES == 512 and SCALE_BYTES == 64 and TILE_SIZE == 32)
     token_id = tl.program_id(0).to(tl.int64)
     loc = tl.load(page_table_ptr + token_id).to(tl.int64)
+    # ``-1`` is the "no row" sentinel: sparse indices and a SWA ring's unwritten
+    # slots both carry it. Fold it onto page 0 and mask every load, so the
+    # address never goes negative (the caller promises zero rows for those).
+    valid = loc >= 0
+    loc = tl.where(valid, loc, 0)
     page_idx = loc // PAGE_SIZE
     in_page = loc % PAGE_SIZE
     page_byte_base = page_idx * BYTES_PER_PAGE
@@ -611,10 +647,14 @@ def _dequantize_k_cache_paged_int8_v41_kernel(
     for tile_id in tl.static_range(NUM_SCALE_TILES):
         # Load 32 INT8 values
         data_off = token_data_base + tile_id * TILE_SIZE + offs
-        quant_vals = tl.load(buf_int8_ptr + data_off).to(tl.float32)
+        quant_vals = tl.load(buf_int8_ptr + data_off, mask=valid, other=0).to(
+            tl.float32
+        )
 
         # Load 1 FP32 scale (token_scale_base is in bytes, buf_fp32_ptr is float32)
-        scale = tl.load(buf_fp32_ptr + token_scale_base // 4 + tile_id)
+        scale = tl.load(
+            buf_fp32_ptr + token_scale_base // 4 + tile_id, mask=valid, other=0.0
+        )
 
         # Dequantize and store
         out_off = out_row_base + tile_id * TILE_SIZE + offs

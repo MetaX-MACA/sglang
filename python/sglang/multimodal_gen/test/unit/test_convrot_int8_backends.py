@@ -502,7 +502,8 @@ def test_auto_backend_serves_narrow_outputs_with_comfy_or_leaves_bf16(_jit, _com
 
 @patch(_LOAD_COMFY_KITCHEN)
 @patch(_LOAD_JIT_KERNEL)
-def test_serialized_layers_pick_the_backend_per_marker_group_size(_jit, _comfy):
+@patch(_CONFIG_MODULE + ".current_platform.is_maca", return_value=False)
+def test_serialized_layers_pick_the_backend_per_marker_group_size(_maca, _jit, _comfy):
     """A Comfy checkpoint may mix group sizes; 16 exists only in comfy_kitchen
     while 256 runs on the JIT ops with the stored [N, 1] scale."""
     markers = {
@@ -639,7 +640,8 @@ def test_shared_input_requires_one_group_size(_jit):
     assert not convrot_int8_shares_input([a, b])
 
 
-def test_every_no_kernel_branch_raises_instead_of_falling_back():
+@patch(_CONFIG_MODULE + ".current_platform.is_maca", return_value=False)
+def test_every_no_kernel_branch_raises_instead_of_falling_back(_maca):
     """A serialized INT8 layer that no backend serves must not land in a BF16
     parameter, and an impossible auto config must fail at construction."""
     with (
@@ -673,3 +675,63 @@ def test_convrot_int8_name_and_removed_alias():
         get_quantization_config("kitchen_int8")
     assert get_quantization_config("convrot_int8") is ConvRotInt8Config
     assert ConvRotInt8Config.get_name() == "convrot_int8"
+
+
+@patch(_CONFIG_MODULE + ".current_platform.is_maca", return_value=True)
+@patch(_COMFY_AVAILABLE, return_value=False)
+def test_maca_serialized_h256_auto_backend(_comfy, _maca):
+    from sglang.multimodal_gen.runtime.layers.quantization.minimax_h3_convrot import (
+        ConvRotLinearMethod,
+        convrot_h256,
+    )
+
+    marker = {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+    with patch(_JIT_AVAILABLE, side_effect=AssertionError("CUDA probe on MACA")):
+        config = ConvRotInt8Config(layer_markers={"fc": marker}, backend="auto")
+        fc = ReplicatedLinear(512, 32, bias=False, quant_config=config, prefix="fc")
+        assert isinstance(fc.quant_method, ConvRotLinearMethod)
+        assert config.selected_by_backend["maca"] == ["fc"]
+        assert isinstance(_method_for(config, "other"), UnquantizedLinearMethod)
+        assert config.supports_input_partition("fc", 256)
+        assert not config.supports_input_partition("fc", 128)
+        assert fc.weight.shape == (32, 512) and fc.weight.dtype == torch.int8
+        assert (
+            fc.weight_scale.shape == (32, 1) and fc.weight_scale.dtype == torch.float32
+        )
+        fc.quant_method.process_weights_after_loading(fc)
+        assert config._processed == 1
+        assert fc.weight.shape == (32, 512)
+        x = torch.eye(512, dtype=torch.bfloat16)
+        assert torch.equal(convrot_h256(convrot_h256(x)), x)
+
+        unsupported = dict(marker, convrot_groupsize=64)
+        config = ConvRotInt8Config(layer_markers={"fc": unsupported}, backend="auto")
+        with pytest.raises(ValueError, match="H256"):
+            _method_for(config, "fc")
+
+
+@patch(_CONFIG_MODULE + ".current_platform.is_maca", return_value=True)
+@patch(_LOAD_COMFY_KITCHEN)
+def test_maca_preserves_explicit_backend_and_online_dispatch(_load, _maca):
+    marker = {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+    config = ConvRotInt8Config(layer_markers={"fc": marker}, backend="comfy_kitchen")
+    assert isinstance(_method_for(config, "fc"), ConvRotInt8ComfyKitchenLinearMethod)
+    with patch(_JIT_AVAILABLE, return_value=False):
+        config = ConvRotInt8Config(backend="auto")
+        assert isinstance(
+            _method_for(config, "fc"), ConvRotInt8ComfyKitchenLinearMethod
+        )
+
+
+@pytest.mark.parametrize("group_size", [16, 64, 256])
+@patch(_CONFIG_MODULE + ".current_platform.is_maca", return_value=True)
+@patch(_COMFY_AVAILABLE, return_value=True)
+@patch(_LOAD_COMFY_KITCHEN)
+def test_maca_serialized_prefers_comfy_when_available(_load, _comfy, _maca, group_size):
+    marker = {
+        "format": "int8_tensorwise",
+        "convrot": True,
+        "convrot_groupsize": group_size,
+    }
+    config = ConvRotInt8Config(layer_markers={"fc": marker}, backend="auto")
+    assert isinstance(_method_for(config, "fc"), ConvRotInt8ComfyKitchenLinearMethod)

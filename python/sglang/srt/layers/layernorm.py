@@ -150,7 +150,8 @@ if _is_cuda or _is_xpu or _is_musa:
                 beta: torch.Tensor,
                 eps: float = 1e-6,
             ) -> torch.Tensor:
-                return _flashinfer_layernorm(input, gamma, beta, eps)
+                # FlashInfer's CUDA LayerNorm assumes contiguous row storage.
+                return _flashinfer_layernorm(input.contiguous(), gamma, beta, eps)
 
             _flashinfer_layernorm_available = True
         except (ImportError, AttributeError):
@@ -537,22 +538,28 @@ def mx_can_use_group_fp8_quant(quant_config) -> bool:
     )
 
 
-def _mx_rms_norm_group_fp8(input, weight, eps, residual=None):
+def _mx_rms_norm_group_fp8(input, weight, eps, residual=None, *, output_words=None):
     """Call the registered op directly; column scales require trans_scale support."""
     hidden = input.shape[-1]
     x = input.contiguous().reshape(-1, hidden)
     r = residual.reshape(-1, hidden) if residual is not None else None
-    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
     bf16 = torch.empty_like(x)
     groups = hidden // 128
     column = envs.MX_TRANS_FP8_SCALE_LAYOUT.get()
-    op = torch.ops.sgl_kernel.rms_norm_dynamic_per_group_quant.default
-    scale = torch.empty(
-        (groups, x.shape[0]) if column else (x.shape[0], groups),
-        device=input.device, dtype=torch.float32,
-    )
+    scale_shape = (groups, x.shape[0]) if column else (x.shape[0], groups)
+    if output_words is None:
+        q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        scale = torch.empty(scale_shape, device=input.device, dtype=torch.float32)
+    else:
+        # Preserve the native kernel's dense output strides for both tensors.
+        q_words, scale_words = output_words.split((x.numel() // 4, x.shape[0] * groups))
+        q = q_words.view(torch.float8_e4m3fn).view_as(x)
+        scale = scale_words.view(torch.float32).view(scale_shape)
     if column:
         scale = scale.transpose(-1, -2)
+    if x.shape[0] == 0:
+        return q, bf16, scale
+    op = torch.ops.sgl_kernel.rms_norm_dynamic_per_group_quant.default
     op(
         q, bf16, x, weight, scale, 128, eps, None, r,
         *([True] if column else []),
@@ -638,6 +645,69 @@ class RMSNorm(BaseFusedOp):
         self.packed_quant = packed_quant
         self.packed_size = packed_size
         self.return_quant_tuple = return_quant_tuple
+        self._use_int8_output_buffers = (
+            self.fused_quant
+            or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+            or envs.MX_ENABLE_STRIDED_RMSNORM_INT8.get()
+        )
+
+    @staticmethod
+    def can_skip_int8_quant_zeroing(x: torch.Tensor) -> bool:
+        # The per-row BF16 and INT8 outputs are fully written by the MACA
+        # vectorized kernel. Above 8192, its generic fallback may omit BF16.
+        return (
+            x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and x.shape[0] > 0
+            and 0 < x.shape[-1] <= 8192
+            and x.shape[-1] % 4 == 0
+            and is_maca()
+        )
+
+    def forward_int8_quant(
+        self, x: torch.Tensor, residual: Optional[torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # The native fallback indexes residual rows as contiguous and updates them in place.
+        kernel_residual = residual.contiguous() if residual is not None else None
+        if not self._use_int8_output_buffers or not self.can_skip_int8_quant_zeroing(x):
+            outputs = rms_norm_dynamic_per_token_quant_custom(
+                x.contiguous(),
+                self.weight.data,
+                self.variance_epsilon,
+                quant_dtype=torch.int8,
+                residual=kernel_residual,
+            )
+        else:
+            # Only some MACA kernels accept row strides. The fallback requires contiguous input.
+            if (
+                not envs.MX_ENABLE_STRIDED_RMSNORM_INT8.get()
+                or x.stride(-1) != 1
+            ):
+                x = x.contiguous()
+
+            quant_out = torch.empty_like(
+                x, dtype=torch.int8, memory_format=torch.contiguous_format
+            )
+            bf16_out = torch.empty_like(x, memory_format=torch.contiguous_format)
+            scale = torch.empty(
+                (x.numel() // x.shape[-1], 1), dtype=torch.float32, device=x.device
+            )
+            torch.ops.sgl_kernel.rms_norm_dynamic_per_token_quant_custom.default(
+                quant_out,
+                bf16_out,
+                x,
+                self.weight.data,
+                scale,
+                self.variance_epsilon,
+                None,
+                kernel_residual,
+            )
+            outputs = quant_out, bf16_out, scale
+
+        if residual is not None and kernel_residual is not residual:
+            residual.copy_(kernel_residual)
+        return outputs
 
     def _torch_compile_forward(self, num_tokens: int):
         if self.fused_quant:
@@ -728,27 +798,23 @@ class RMSNorm(BaseFusedOp):
             if residual is not None and post_residual_addition is not None:
                 residual = residual + post_residual_addition
             if self.packed_quant:
-                packed_out, residual, out, quant_out, quant_scale = (
+                has_residual = residual is not None
+                kernel_residual = residual if has_residual else torch.zeros_like(x)
+                packed_out, kernel_residual, out, quant_out, quant_scale = (
                     fused_add_rms_norm_dynamic_per_token_quant_padding_output(
                         x,
-                        residual,
+                        kernel_residual,
                         self.weight.data,
                         self.packed_size,
                         self.variance_epsilon,
                     )
                 )
-                if residual is not None:
-                    return (packed_out, out, (quant_out, quant_scale)), residual
-                else:
-                    return (packed_out, out, (quant_out, quant_scale))
+                packed_result = (packed_out, out, (quant_out, quant_scale))
+                if has_residual:
+                    return packed_result, kernel_residual
+                return packed_result
             else:
-                quant_out, out, quant_scale = rms_norm_dynamic_per_token_quant_custom(
-                    x.contiguous(),
-                    self.weight.data,
-                    self.variance_epsilon,
-                    quant_dtype=torch.int8,
-                    residual=residual,
-                )
+                quant_out, out, quant_scale = self.forward_int8_quant(x, residual)
                 if residual is not None:
                     return (quant_out, quant_scale, out), residual
                 else:

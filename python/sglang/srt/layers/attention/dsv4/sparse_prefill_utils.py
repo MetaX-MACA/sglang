@@ -39,11 +39,15 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import DIM_NOPE, DIM_ROPE
+from sglang.srt.utils import ceil_align
 from sglang.srt.utils.device import async_h2d
 
 # Bf16 workspace per-token width, matching ``dequantize_k_cache_paged_dsv4``'s
 # output: 448 fp8 nope (dequanted) + 64 bf16 rope = 512.
 WORKSPACE_DIM = DIM_NOPE + DIM_ROPE
+# flash_mla_sparse_fwd's paging for the ``kv`` argument: it reads whole
+# pages of this size, whatever the live row count is.
+FLASHMLA_KV_PAGE = 512
 DSV4_Q8KV8_PREFILL_ENV = "SGLANG_DSV4_Q8KV8_PREFILL"
 
 from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
@@ -114,11 +118,17 @@ class SparsePrefillKVBuffer:
 
     def _reserve(self, num_tokens: int, dtype: torch.dtype) -> torch.Tensor:
         assert num_tokens > 0
+        # flash_mla addresses this scratch as paged KV: it splits an index into
+        # page = idx // FLASHMLA_KV_PAGE and the in-page offset, then touches
+        # the whole page. A buffer sized to the live row count alone leaves the
+        # tail of the last page unbacked, so allocate whole pages while still
+        # handing back exactly the requested rows.
+        rows = ceil_align(num_tokens, FLASHMLA_KV_PAGE)
         current_capacity = self._buffer.shape[0] if self._buffer is not None else 0
         current_dtype = self._buffer.dtype if self._buffer is not None else None
-        if num_tokens > current_capacity or dtype != current_dtype:
+        if rows > current_capacity or dtype != current_dtype:
             self._buffer = torch.empty(
-                (num_tokens, 1, WORKSPACE_DIM),
+                (rows, 1, WORKSPACE_DIM),
                 dtype=dtype,
                 device=self.device,
             )
@@ -437,16 +447,18 @@ class SparsePrefillChunkCache:
         seq_lens_cpu = self.seq_lens_cpu
         if seq_lens_cpu is None:
             seq_lens_cpu = self.seq_lens.tolist()
-        lengths_cpu = [int(length) // compress_ratio for length in seq_lens_cpu]
+        lengths = torch.div(
+            self.seq_lens, compress_ratio, rounding_mode="floor"
+        ).to(torch.int32)
         if self.query_lens_cpu is not None:
-            lengths_cpu = [
-                length if queries else 0
-                for length, queries in zip(
-                    lengths_cpu, self.query_lens_cpu, strict=True
-                )
-            ]
-        total_compressed = sum(lengths_cpu)
-        lengths = async_h2d(lengths_cpu, dtype=torch.int32, device=device)
+            total_compressed = sum(
+                int(n) // compress_ratio if queries else 0
+                for n, queries in zip(seq_lens_cpu, self.query_lens_cpu, strict=True)
+            )
+            query_lens = self.query_start_loc[1:] - self.query_start_loc[:-1]
+            lengths = torch.where(query_lens > 0, lengths, torch.zeros_like(lengths))
+        else:
+            total_compressed = sum(int(n) // compress_ratio for n in seq_lens_cpu)
         ends = lengths.cumsum(0, dtype=torch.int32)
         compressed_base = ends - lengths
         swa_base = total_compressed + self.swa_offsets[:-1]

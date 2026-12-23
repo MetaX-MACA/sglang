@@ -47,11 +47,24 @@ class EngramConfig:
     # tables, and a directory all of them see, empty for each deployment.
     group_size: int = 0
     group_store: str = ""
+    # MACA per-rank host tables may assign rows to a subset of logical TP ranks.
+    lookup_ranks: tuple[int, ...] = ()
+    prefetch: bool = False
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "EngramConfig":
         if raw.get("lookup") == EngramLookup.COLLECTIVE:
             raw = {**raw, "lookup": EngramLookup.AUTO}
+        if "lookup_ranks" in raw:
+            ranks = raw["lookup_ranks"]
+            if (
+                not isinstance(ranks, list)
+                or len(ranks) == 0
+                or any(type(rank) is not int or rank < 0 for rank in ranks)
+                or len(set(ranks)) != len(ranks)
+            ):
+                raise ValueError("--engram-config: lookup_ranks needs distinct TP ranks.")
+            raw = {**raw, "lookup_ranks": tuple(sorted(ranks))}
         fields = {f.name: f for f in dataclasses.fields(cls)}
         choices = {n: f.metadata["choices"] for n, f in fields.items() if f.metadata}
         invalid = [
@@ -66,6 +79,17 @@ class EngramConfig:
                 f"--engram-config: invalid {', '.join(invalid)}; choices: {choices}"
             )
         config = cls(**raw)
+        if (config.lookup_ranks or config.prefetch) and (
+            config.placement != EngramPlacement.CPU
+            or config.replication != EngramReplication.NONE
+        ):
+            raise ValueError(
+                "--engram-config: lookup_ranks and prefetch require per-rank CPU tables."
+            )
+        if config.lookup_ranks and config.lookup == EngramLookup.ALL_TO_ALL:
+            raise ValueError(
+                "--engram-config: all_to_all requires each TP rank's hash columns."
+            )
         if config.replication == EngramReplication.GROUP_SHARDS:
             if config.lookup not in (EngramLookup.AUTO, EngramLookup.PEER_READ):
                 raise ValueError(

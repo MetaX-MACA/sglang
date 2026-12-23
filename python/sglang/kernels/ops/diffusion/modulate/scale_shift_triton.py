@@ -9,6 +9,7 @@ from sglang.kernels.ops.diffusion.common.fallback_torch import (
 from sglang.kernels.ops.diffusion.common.platform import (
     is_cuda,
     is_hip,
+    is_maca,
     is_xpu,
     lazy_fallback,
     select_impl,
@@ -44,6 +45,7 @@ def try_fused_scaled_residual_add_exact(
     """Fuse ``residual + x * scale`` without changing eager FP32 rounding."""
     if (
         not is_cuda()
+        or is_maca()  # mul_rn_f32 uses inline CUDA PTX.
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
         or residual.dtype != torch.float32

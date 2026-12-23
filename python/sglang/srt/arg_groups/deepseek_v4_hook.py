@@ -80,6 +80,11 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
             raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
         return
     config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
+    if config.lookup_ranks or config.prefetch:
+        if not get_platform().is_maca:
+            raise ValueError("--engram-config: lookup_ranks and prefetch need MACA.")
+        if config.lookup_ranks and max(config.lookup_ranks) >= cfg.tp_size:
+            raise ValueError("--engram-config: lookup_ranks must be inside the TP group.")
     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
     if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
@@ -375,7 +380,6 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
                 and get_platform().is_hip,
             ),
-            ("context parallelism", cfg.attn_cp_size > 1),
             # ROCm replays hits in a forward of their own, which only the hitting
             # attention-DP ranks would enter; CUDA folds them into the extend.
             ("DP attention on ROCm", get_platform().is_hip and attn_dp_enabled_of(cfg)),
@@ -470,6 +474,10 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                     or (
                         get_platform().is_cuda
                         and cfg.moe_a2a_backend in ("none", "megamoe")
+                    )
+                    or (
+                        get_platform().is_maca
+                        and cfg.moe_a2a_backend in ("none", "deepep")
                     )
                 )
             ),

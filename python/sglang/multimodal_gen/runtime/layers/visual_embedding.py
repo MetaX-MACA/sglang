@@ -27,8 +27,16 @@ from sglang.multimodal_gen.runtime.layers.activation import get_act_fn
 from sglang.multimodal_gen.runtime.layers.linear import ColumnParallelLinear
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.srt.utils import is_maca
 
 _is_cuda = current_platform.is_cuda()
+
+if _is_cuda and is_maca():
+    # Prefer the vendor implementation when provided by the installed wheel.
+    try:
+        from sgl_kernel.elementwise import timestep_embedding as timestep_embedding_cuda
+    except ImportError:
+        pass
 
 
 class PatchEmbed(nn.Module):

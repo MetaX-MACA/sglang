@@ -181,6 +181,14 @@ def check_ipc_quant_support(
     `where` is a short tag (e.g. "daemon"/"client") used only in the error
     message. Raises UnsupportedQuantForIPCError with an actionable message.
     """
+    # The checkpoint config omits KDA's load-time FP8 conversion, so the
+    # meta-initialized client cannot reproduce the padded per-channel weights.
+    if envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.get():
+        raise UnsupportedQuantForIPCError(
+            f"[weight_cache:{where}] SGLANG_OPT_GLM53_KDA_PTPC_MODULES quantizes "
+            "BF16 KDA projections at load, which CUDA IPC weight sharing does not "
+            "support. Unset it or disable the weight cache (--weight-cache-mode off)."
+        )
     if is_ipc_quant_supported(quant_method, quant_config):
         return
     verified = ", ".join(

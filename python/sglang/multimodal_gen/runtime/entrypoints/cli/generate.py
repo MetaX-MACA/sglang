@@ -205,6 +205,11 @@ def generate_cmd(args: argparse.Namespace, unknown_args: list[str] | None = None
     try:
         results = generator.generate(sampling_params_kwargs=sampling_params_kwargs)
 
+        if results is None:
+            raise RuntimeError(
+                "Generation failed; see the generation error log for details"
+            )
+
         prompt = sampling_params_kwargs.get("prompt")
         maybe_dump_performance(args, server_args, prompt, results)
     finally:

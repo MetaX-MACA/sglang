@@ -12,6 +12,7 @@ from sglang.srt.runtime_context import (
     mamba_checkpoint_grid,
     mamba_track_grid,
 )
+from sglang.srt.utils.byte_level import ByteLevelRecovery
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
 from sglang.srt.utils.weight_versions import (
@@ -1271,6 +1272,17 @@ class Req(ReqDllmMixin):
         if not tail_str:
             return False
 
+        # The detokenizer can now send all text preceding a partial scalar.
+        # For stop="A中", "A�" must hold back "A" until the next byte.
+        # Keep checking the original suffix too, since � may be literal.
+        partial = None
+        if tail_str.endswith("�"):
+            recovery = ByteLevelRecovery.create(self.tokenizer)
+            # Match tail_str(), which decodes with special tokens visible.
+            if recovery and recovery.tail_ids(
+                self.output_ids, max(0, len(self.output_ids) - 3), False
+            ):
+                partial = tail_str[:-1]
         for stop_str in self.sampling_params.stop_strs:
             if not stop_str:
                 continue
@@ -1282,7 +1294,10 @@ class Req(ReqDllmMixin):
             # Only check if stop_str is not empty, it's for stream output
             min_len = min(len(tail_str), len(stop_str))
             for i in range(1, min_len + 1):
-                if tail_str[-i:] == stop_str[:i]:
+                prefix = stop_str[:i]
+                if tail_str.endswith(prefix) or (
+                    partial is not None and partial.endswith(prefix)
+                ):
                     return True
 
         return False
@@ -2714,6 +2729,18 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # See _force_track_h() for more details.
                 mamba_track_seqlen = _force_track_h(branch)
                 mamba_track_seqlen_aligned = branch
+            # A chunk may start off the packed DSA page grid. A relative KDA
+            # snapshot cannot be donated under a shorter, page-aligned KV key.
+            # Skip it before rotating the live request's tracking buffers.
+            if (
+                mamba_track_seqlen_aligned % self.tree_cache.page_size
+                and get_spec().speculative_dspark_pd_draft_kv_source == "random"
+            ):
+                return _MambaRadixCacheV2TrackEntry(
+                    track_mask=False,
+                    track_position=track_position,
+                    track_seqlen=-1,
+                )
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).advance(
@@ -2783,7 +2810,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if not self.spec_algorithm.is_none():
             # Spec keeps no per-step out_cache_loc on the running batch; gather
             # each tail's bonus slot at the committed length (rebound under overlap).
-            tail_base = torch.tensor(
+            tail_base = async_h2d(
                 [r.seqlen - 1 for r in running_batch.reqs],
                 dtype=torch.int64,
                 device=self.seq_lens.device,

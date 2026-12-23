@@ -122,7 +122,6 @@ def finish_paged_indexer_topk(
         num_warps=4,
     )
 
-
 @triton.jit
 def _flat_selection_slots_kernel(
     Raw,

@@ -237,6 +237,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         enable_tp: bool = True,
         use_attn_tp_group: bool = False,
         use_presharded_weights: bool = False,
+        tp_group=None,
     ):
         super().__init__()
         self.quant_config = quant_config
@@ -244,13 +245,20 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         self.enable_tp = enable_tp
         self.use_attn_tp_group = use_attn_tp_group
-        self.tp_group = (
-            _resolve_linear_group("attn_tp" if use_attn_tp_group else "tp")
-            if enable_tp
-            else None
-        )
+        if tp_group is not None:
+            assert enable_tp and not use_attn_tp_group
+            self.tp_group = tp_group
+        else:
+            self.tp_group = (
+                _resolve_linear_group("attn_tp" if use_attn_tp_group else "tp")
+                if enable_tp
+                else None
+            )
         if self.enable_tp:
-            if use_attn_tp_group:
+            if tp_group is not None:
+                tp_rank = tp_group.rank_in_group
+                self.tp_size = tp_group.world_size
+            elif use_attn_tp_group:
                 tp_rank = get_parallel().attn_tp_rank
                 self.tp_size = get_parallel().attn_tp_size
             else:
@@ -528,6 +536,49 @@ class VocabParallelEmbedding(torch.nn.Module):
                 output_parallel = tensor_model_parallel_all_reduce(output_parallel)
         return output_parallel
 
+    def forward_cp_interleave(
+        self, input_ids: torch.Tensor, *, rank_rows: int, logical_rows: int
+    ) -> Optional[torch.Tensor]:
+        """Reduce vocabulary shards directly into padded CP-local token rows."""
+        parallel = get_parallel()
+        cp_size = parallel.attn_cp_size
+        if (
+            self.tp_size <= 1
+            or self.tp_size != cp_size
+            or self.use_attn_tp_group
+            or get_attn_tp_context().input_scattered
+            or parallel.tp_group.ranks != parallel.attn_cp_group.ranks
+            or input_ids.ndim != 1
+            or rank_rows < 0
+            or not (0 <= logical_rows <= rank_rows)
+            or input_ids.numel() > rank_rows * cp_size
+        ):
+            return None
+        if rank_rows == 0:
+            return self.weight.new_empty(
+                (0, self.embedding_dim),
+                dtype=self.output_dtype or self.weight.dtype,
+            )
+
+        # Every vocabulary shard must see every token. Put tokens in rank order
+        # before the lookup so reduce-scatter delivers the interleaved CP shard.
+        maybe_detect_oob(
+            input_ids, 0, self.num_embeddings, "VocabParallelEmbedding input id"
+        )
+        total_padded = rank_rows * cp_size
+        if input_ids.numel() == total_padded:
+            rank_major_ids = input_ids.view(rank_rows, cp_size).T.reshape(-1)
+        else:
+            padded = input_ids.new_zeros(total_padded)
+            padded[: input_ids.numel()].copy_(input_ids)
+            rank_major_ids = padded.view(rank_rows, cp_size).T.reshape(-1)
+        partial = self._embed_local_shard(rank_major_ids)
+        local = partial.new_empty((rank_rows, partial.shape[-1]))
+        parallel.attn_cp_group.reduce_scatter_tensor(local, partial)
+        if logical_rows < rank_rows:
+            local[logical_rows:].zero_()
+        return local
+
     def extra_repr(self) -> str:
         s = f"num_embeddings={self.num_embeddings_per_partition}"
         s += f", embedding_dim={self.embedding_dim}"
@@ -568,6 +619,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         enable_tp: bool = True,
         use_attn_tp_group: bool = False,
         use_presharded_weights: bool = False,
+        tp_group=None,
     ):
         super().__init__(
             num_embeddings,
@@ -580,6 +632,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             enable_tp=enable_tp,
             use_attn_tp_group=use_attn_tp_group,
             use_presharded_weights=use_presharded_weights,
+            tp_group=tp_group,
         )
         self.quant_config = quant_config
 

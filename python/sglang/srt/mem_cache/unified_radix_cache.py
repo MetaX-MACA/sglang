@@ -85,6 +85,7 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_WINDOW,
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.mooncake_prefetch import MooncakePrefetch
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.cache_action import (
@@ -224,6 +225,7 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether eviction walks every component in one joint LRU order; set from the
     # eviction policy at construction (a cache built piecemeal walks per component).
     evicts_by_joint_lru: bool = False
+    _mooncake_prefetch: Optional[MooncakePrefetch] = None
 
     def __init__(
         self,
@@ -519,6 +521,11 @@ class UnifiedRadixCache(BasePrefixCache):
         self.prefetch_loaded_storage_start_by_reqid: dict[CacheRequestHandle, int] = {}
         self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = {}
         self._storage_prefetch_wait: dict[CacheRequestHandle, _StoragePrefetchWait] = {}
+        self._mooncake_prefetch = (
+            MooncakePrefetch()
+            if envs.SGLANG_HICACHE_MOONCAKE_DEDUP_PREFETCH.get()
+            else None
+        )
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
         # Cache-mode entries survive L3->L2 until H2D succeeds or admission
         # fails; buffer-mode entries survive staging until the H2D ack.
@@ -3173,6 +3180,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 host_indices[: insert_result.prefix_len]
             )
             loaded_from_storage = completed_tokens - insert_result.prefix_len
+            if self._mooncake_prefetch is not None:
+                self._mooncake_prefetch.committed(operation, completed_tokens)
             # Cache mode has only completed L3 -> L2 here. Keep the usable
             # storage span unresolved until admission proves that L2 -> L1
             # load-back actually materialized it for this request.
@@ -3491,6 +3500,8 @@ class UnifiedRadixCache(BasePrefixCache):
         extra_pools: Optional[list[PoolTransfer]],
     ) -> None:
         """Drop an in-flight prefetch, releasing ``host_indices`` and ``extra_pools``."""
+        if self._mooncake_prefetch is not None:
+            self._mooncake_prefetch.pending.pop(request, None)
         info = self.ongoing_prefetch.pop(request)
         if info.anchor_lock_params is not None:
             self.dec_host_lock_ref(info.anchor_node_id, info.anchor_lock_params)
@@ -3886,6 +3897,15 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.revoke_pending_prefetch(request)
                     continue
                 self._account_prefetch_outcome(operation, revoked=False)
+                if (
+                    self._mooncake_prefetch is not None
+                    and self.host_memory_mode == "cache"
+                    and cc.storage_backend_type == "mooncake"
+                    and self.prefetch_stop_policy == "wait_complete"
+                    and self.tree_components == (ComponentType.FULL,)
+                    and self._mooncake_prefetch.take(self, info)
+                ):
+                    continue
                 # A parked hit keeps its turn: a newer hit must not take the
                 # staging or anchor budget the parked head is waiting for.
                 parked_ahead = buffer_mode and bool(
@@ -4004,6 +4024,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
         _drain_and_alloc_storage_hit()
         _drain_ack_prefetch()
+        if self._mooncake_prefetch is not None and self._mooncake_prefetch.pending:
+            self._mooncake_prefetch.resolve(self, _try_alloc_storage_hit)
         _drain_backup()
         _drain_release()
         _drain_extra_release()

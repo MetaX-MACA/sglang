@@ -10,6 +10,11 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import set_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location import (
+    get_global_expert_location_metadata,
+    set_global_expert_location_metadata,
+)
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.layers.moe.utils import (
@@ -28,12 +33,13 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_parallel,
+    get_resources,
     get_schedule,
     get_spec,
     mamba_track_grid,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
@@ -51,6 +57,8 @@ from sglang.srt.speculative.draft_worker_common import (
 from sglang.srt.speculative.dspark_components.dspark_config import (
     DSV4_DRAFT_ATTENTION_BACKEND,
     draft_uses_compressed_kv_attention,
+    get_dspark_draft_num_logical_experts,
+    resolve_dspark_num_redundant_experts,
     resolve_runtime_config,
 )
 from sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv import (
@@ -209,6 +217,29 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
 
         self._draft_is_moe = draft_uses_compressed_kv_attention()
+        self._draft_expert_location_metadata = None
+        self._draft_expert_distribution_recorder = None
+        self._draft_num_redundant_experts = None
+        num_physical_experts = envs.SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS.get()
+        if num_physical_experts > 0:
+            if not self._draft_is_moe:
+                raise ValueError(
+                    "SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS requires "
+                    "a DeepSeek-V4 MoE DSpark draft."
+                )
+            num_logical_experts = get_dspark_draft_num_logical_experts()
+            self._draft_num_redundant_experts = resolve_dspark_num_redundant_experts(
+                num_logical_experts=num_logical_experts,
+                num_physical_experts=num_physical_experts,
+                ep_size=get_parallel().moe_ep_size,
+            )
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "DSpark draft experts: logical=%d, redundant=%d, physical=%d",
+                    num_logical_experts,
+                    self._draft_num_redundant_experts,
+                    num_physical_experts,
+                )
         self.draft_parallel_layout = resolve_draft_parallel_layout(
             model_draft_parallel_spec(
                 target_worker.model_runner.spec_aux_config.draft_model_config,
@@ -609,7 +640,41 @@ class DSparkWorkerV2(BaseSpecWorker):
             stack.enter_context(draft_tp_context(self.draft_parallel_layout))
             stack.enter_context(speculative_moe_backend_context())
             stack.enter_context(speculative_moe_a2a_backend_context())
+            if self._draft_num_redundant_experts is not None:
+                stack.enter_context(self._draft_expert_location_context())
             yield
+
+    @contextmanager
+    def _draft_expert_location_context(self):
+        resources = get_resources()
+        target_metadata = get_global_expert_location_metadata()
+        target_recorder = resources.expert_distribution_recorder
+
+        # Keep each draft expert's logical ID valid as its first physical slot.
+        with get_exec().moe.override(
+            ep_num_redundant_experts=self._draft_num_redundant_experts,
+            init_expert_location="trivial",
+            ep_dispatch_algorithm="static",
+        ):
+            try:
+                set_global_expert_location_metadata(
+                    self._draft_expert_location_metadata, allow_overwrite=True
+                )
+                set_global_expert_distribution_recorder(
+                    self._draft_expert_distribution_recorder
+                )
+                yield
+            finally:
+                self._draft_expert_location_metadata = (
+                    get_global_expert_location_metadata()
+                )
+                self._draft_expert_distribution_recorder = (
+                    resources.expert_distribution_recorder
+                )
+                set_global_expert_location_metadata(
+                    target_metadata, allow_overwrite=True
+                )
+                set_global_expert_distribution_recorder(target_recorder)
 
     def alloc_memory_pool(
         self,
@@ -619,11 +684,90 @@ class DSparkWorkerV2(BaseSpecWorker):
     ):
         if not self._hosts_draft:
             return
+        if get_spec().speculative_dspark_pd_draft_kv_source == "random":
+            self._alloc_pd_draft_ring(memory_pool_config, req_to_token_pool)
+            return
         self._draft_worker.alloc_memory_pool(
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
         )
+
+    def _alloc_pd_draft_ring(self, memory_pool_config, target_requests):
+        from dataclasses import replace
+
+        from sglang.srt.disaggregation.decode import DecodeReqToTokenPool
+        from sglang.srt.models.dspark import Qwen3DSparkModel
+        from sglang.srt.speculative.dspark_components.dspark_pd import (
+            DraftKVRing,
+            RandomDraftKVSeeder,
+        )
+        from sglang.srt.speculative.dspark_components.dspark_pd_layout import (
+            ring_capacity,
+            ring_stride,
+        )
+
+        spec = get_spec()
+        if (
+            self._is_pd_prefill
+            or self._draft_is_moe
+            or not isinstance(self.draft_model, Qwen3DSparkModel)
+            or self._verify_planner.mode_value != "static"
+            or self.verify_num_draft_tokens != spec.speculative_num_draft_tokens
+        ):
+            raise ValueError("DSpark PD requires a dense Qwen3 draft and static verify")
+
+        # Preserve the target's slot numbers, including PD pre-allocation and
+        # padding row zero. The draft owns neither the target table nor its KDA.
+        rows = target_requests.req_to_token.shape[0]
+        window = spec.speculative_draft_window_size
+        stride = ring_stride(window, self.verify_num_draft_tokens, self.page_size)
+        capacity = ring_capacity(rows, stride)
+        requests = DecodeReqToTokenPool(
+            size=target_requests.size,
+            max_context_len=stride,
+            device=self.device,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            pre_alloc_size=rows - 1 - target_requests.size,
+        )
+        ring = DraftKVRing(
+            window=window,
+            stride=stride,
+            rows=rows,
+            device=self.device,
+            page_size=self.page_size,
+            table=requests.req_to_token,
+        )
+        with draft_tp_context(self.draft_parallel_layout):
+            self._draft_worker.alloc_memory_pool(
+                memory_pool_config=replace(
+                    memory_pool_config, max_total_num_tokens=capacity
+                ),
+                req_to_token_pool=requests,
+                token_to_kv_pool_allocator=None,
+            )
+        self._proposer.pd_ring = self._kv_injector.pd_ring = ring
+        target_requests.pd_seeder = RandomDraftKVSeeder(
+            kv_injector=self._kv_injector,
+            draft_context=self._draft_context,
+            ring=ring,
+            feature_size=self.draft_model.fc.in_features,
+            seed=self.target_worker.random_seed,
+            dtype=self.draft_model_runner.dtype,
+            device=self.device,
+        )
+        log_info_on_rank0(
+            logger,
+            f"DSpark PD random draft KV: window={window}, stride={stride}, "
+            f"slots={rows - 1}, capacity={capacity}",
+        )
+
+    def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
+        # Restored requests re-seed their private ring on decode. The target's
+        # prefix ids cannot address this pool, including on retraction.
+        if self._hosts_draft and self._proposer.pd_ring is not None:
+            return HiCacheDraftPlan()
+        return super()._build_hicache_draft_plan()
 
     def init_attention_backends(self):
         if not self._hosts_draft:
@@ -842,13 +986,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         if on_publish is not None:
             on_publish(batch_output.new_seq_lens)
 
-        if logits_output.hidden_states is None:
-            raise RuntimeError(
-                "DSpark requires target aux hidden capture for prefill, but got None. "
-                "Make sure the target model has DFlash layers-to-capture configured."
-            )
-        # Must inject before prefill returns: the scheduler may update radix
-        # afterward, invalidating out_cache_loc.
+        # Must update swa_valid_from for newly placed requests even when an
+        # intermediate chunk skips draft KV injection.
         device = placement.positions.device
         draft_pool = self._kv_injector.draft_model_runner.token_to_kv_pool
         if (
@@ -869,6 +1008,24 @@ class DSparkWorkerV2(BaseSpecWorker):
                 draft_pool.set_swa_valid_from(
                     batch.req_pool_indices.index_select(0, placed_rows), valid_from
                 )
+        if getattr(logits_output, "skip_dspark_prefill_injection", False):
+            # The final chunk injects the real, recomputed SWA tail. Avoid
+            # projecting or writing this intermediate chunk's placeholders.
+            logits_output.hidden_states = None
+            logits_output.hidden_states_token_indices = None
+            batch_output.next_draft_input = make_next_draft_input(
+                bonus_tokens=next_token_ids,
+                new_seq_lens=new_seq_lens,
+            )
+            return batch_output
+
+        if logits_output.hidden_states is None:
+            raise RuntimeError(
+                "DSpark requires target aux hidden capture for prefill, but got None. "
+                "Make sure the target model has DFlash layers-to-capture configured."
+            )
+        # Must inject before prefill returns: the scheduler may update radix
+        # afterward, invalidating out_cache_loc.
         # Inject under the draft's TP placement, like the draft and decode paths.
         with self._draft_context():
             self._kv_injector.inject_prefill(

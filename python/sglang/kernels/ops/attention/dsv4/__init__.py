@@ -4,7 +4,6 @@
 # --- merged from sglang.kernels.ops.attention.dsv4 (RFC #29630 Phase 4) ---
 from .attn import (
     fused_store_cache,
-    fused_store_cache_int8_v41,
     get_paged_mqa_logits_metadata,
 )
 from .compress import (
@@ -19,7 +18,6 @@ from .dequant_k_cache import (
 from .norm_rope import (
     fused_k_norm_rope_flashmla,
     fused_norm_rope_inplace,
-    fused_k_norm_rope_int8_flashmla,
     fused_q_indexer_rope_hadamard_fp4_quant,
     fused_q_indexer_rope_hadamard_quant,
     fused_q_norm_rope,
@@ -46,10 +44,8 @@ __all__ = [
     "fused_q_norm_rope",
     "fused_q_indexer_rope_hadamard_fp4_quant",
     "fused_q_indexer_rope_hadamard_quant",
-    "fused_k_norm_rope_int8_flashmla",
     "fused_k_norm_rope_flashmla",
     "dequantize_k_cache_paged_int8_v41",
-    "fused_store_cache_int8_v41",
     "make_name",
     "get_paged_mqa_logits_metadata",
     "topk_transform_paged",

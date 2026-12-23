@@ -649,7 +649,7 @@ def fused_experts_deepep_to_flashinfer_cutedsl_fp4(
         "apply_router_weight_on_input is not supported for Flashinfer"
     )
 
-    hidden_states, hidden_states_scale, _, _, masked_m, _ = dispatch_output
+    hidden_states, hidden_states_scale, _, _, masked_m, _ = dispatch_output[:6]
 
     # flashinfer_cutedsl_moe_masked reinterprets scales as float8_e4m3fn.
     # Same-dtype .view is a no-op; only wider dtypes (e.g. int32-packed

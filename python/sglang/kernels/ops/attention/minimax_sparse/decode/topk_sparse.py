@@ -498,18 +498,14 @@ def flash_decode_with_gqa_share_sparse(
         min(max_topk, TARGET_GRID // max(1, batch_size * num_kv_heads)),
     )
     NUM_TOPK_CHUNKS = 1 << (target.bit_length() - 1)
-    # MACA supports this same tiled path on C500 and C600. Bound the KV
-    # working set independently of the 128-token sparse selection granularity.
-    sub_k = (
-        16
-        if (
-            is_maca()
-            and block_size == 128
-            and head_dim == 128
-            and q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16
-        )
-        else 0
-    )
+    # Bound the MACA KV working set independently of sparse block size.
+    # FP8 GEMMs need a K tile of at least 32. BF16 Q widens FP8 K/V before dot.
+    sub_k = 0
+    if is_maca() and block_size == 128 and head_dim == 128:
+        if q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16:
+            sub_k = 16
+        elif is_fp8:
+            sub_k = 32 if q.dtype == torch.float8_e4m3fn else 16
     output_dtype = sparse_out_dtype(q)
     # output tensor: split-K partials, merged into chunk 0 by the merge kernel
     o_partial = torch.empty(

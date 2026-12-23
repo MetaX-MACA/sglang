@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import (
     CacheOperation,
 )
@@ -515,9 +516,24 @@ class HybridCacheController(BaseHiCacheController):
                 self.pp_prefetch_command_group = None
             raise
 
-        for entry in host_pools or []:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
-        self.storage_backend.on_host_pools_registered()
+        try:
+            for entry in host_pools or []:
+                self._register_storage_pool(entry)
+            self.storage_backend.on_host_pools_registered()
+        except Exception:
+            self.detach_storage_backend()
+            raise
+
+    def _register_storage_pool(self, entry):
+        self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+        if (
+            entry.name == PoolName.INDEXER
+            and envs.SGLANG_HICACHE_MOONCAKE_CP_INTERLEAVED_READ.get()
+            and self.storage_backend_type == "mooncake"
+            and self.host_memory_mode == "cache"
+            and self.attn_cp_group is not None
+        ):
+            self.storage_backend.enable_cp_reader(self.attn_cp_group)
 
     def detach_storage_backend(self):
         super().detach_storage_backend()
@@ -540,7 +556,7 @@ class HybridCacheController(BaseHiCacheController):
         if not entry.is_primary_index_anchor:
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
         if storage_attached:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+            self._register_storage_pool(entry)
 
     @staticmethod
     def parse_storage_backend_extra_config(
@@ -1851,6 +1867,9 @@ class HybridCacheController(BaseHiCacheController):
         finally:
             _finish_op_trace(operation)
 
+    def _prefetch_context(self, operation: PrefetchOperation) -> dict:
+        return _storage_trace_extra(operation, include_request_id=True)
+
     def _page_transfer_kv_batch(
         self,
         operation: PrefetchOperation,
@@ -1858,9 +1877,12 @@ class HybridCacheController(BaseHiCacheController):
         batch_host_indices: torch.Tensor,
         extra_info: HiCacheStorageExtraInfo,
         kv_derived_transfers: List[PoolTransfer],
+        *,
+        shared_batch_id: Optional[int] = None,
+        next_shared_batch: Optional[tuple[list[str], torch.Tensor]] = None,
     ) -> int:
         """Add hybrid request/caller metadata before the inherited KV read."""
-        trace_extra = _storage_trace_extra(operation, include_request_id=True)
+        trace_extra = self._prefetch_context(operation)
         extra_info = HiCacheStorageExtraInfo(
             prefix_keys=extra_info.prefix_keys,
             extra_info=trace_extra or None,
@@ -1871,6 +1893,8 @@ class HybridCacheController(BaseHiCacheController):
             batch_host_indices,
             extra_info,
             kv_derived_transfers,
+            shared_batch_id=shared_batch_id,
+            next_shared_batch=next_shared_batch,
         )
 
     def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:

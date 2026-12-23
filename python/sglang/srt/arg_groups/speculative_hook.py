@@ -128,6 +128,105 @@ def _resolve_speculative_algorithm_alias(
     return speculative_algorithm
 
 
+def _validate_glm_dspark_pd(cfg) -> None:
+    """Guard the target-only prefill protocol independently of ordinary DSpark."""
+    source = getattr(cfg, "speculative_dspark_pd_draft_kv_source", None)
+    role = envs.SGLANG_GLM53_DSPARK_PD.get()
+    if source is None:
+        if role:
+            raise ValueError(
+                "SGLANG_GLM53_DSPARK_PD requires "
+                "--speculative-dspark-pd-draft-kv-source random on both roles."
+            )
+        return
+
+    if (
+        source != "random"
+        or cfg.disaggregation_mode not in ("prefill", "decode")
+        or (role and role != cfg.disaggregation_mode)
+        or cfg.disaggregation_transfer_backend != "mooncake"
+        or cfg.enable_pd_role_switch
+    ):
+        raise ValueError(
+            "GLM DSpark random draft KV requires a fixed Mooncake PD role."
+        )
+    if cfg.pp_size != 1 or cfg.dcp_size != 1:
+        raise ValueError("GLM DSpark PD requires PP=1 and DCP=1.")
+    model = model_config_of(cfg)
+    if model.hf_config.architectures[0] != "Glm5NextForConditionalGeneration":
+        raise ValueError("Random DSpark PD draft KV requires a GLM5-Next target.")
+    if cfg.disaggregation_mode == "prefill":
+        if envs.SGLANG_RUST_SERVER.get():
+            raise ValueError("GLM DSpark PD requires the Python Mooncake bootstrap.")
+        if cfg.speculative_algorithm or cfg.speculative_draft_model_path:
+            raise ValueError("GLM DSpark PD prefill must load the target only.")
+        return
+
+    from sglang.srt.arg_groups.model_override_base import decode_state_free_radix_of
+    from sglang.srt.speculative.ragged_verify import (
+        RaggedVerifyMode,
+        read_ragged_verify_mode,
+    )
+
+    if cfg.speculative_algorithm != "DSPARK" or not cfg.speculative_draft_model_path:
+        raise ValueError(
+            "GLM DSpark PD decode requires DSPARK and an explicit draft model."
+        )
+    if not decode_state_free_radix_of(cfg):
+        raise ValueError(
+            "GLM DSpark PD requires --disaggregation-decode-enable-radix-cache "
+            "and state-free decode radix (SGLANG_DECODE_STATE_FREE_RADIX=1)."
+        )
+    if cfg.attn_cp_size != 1 or cfg.enable_unified_memory:
+        raise ValueError("GLM DSpark PD decode requires CP=1 and a private draft pool.")
+    if (
+        read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+        or cfg.speculative_adaptive
+    ):
+        raise ValueError("GLM DSpark PD requires static verify without adaptive mode.")
+    if (cfg.speculative_draft_window_size or 0) < 2 or cfg.speculative_draft_sink_size:
+        raise ValueError(
+            "Set a draft window of at least two tokens without draft sinks."
+        )
+    if cfg.speculative_draft_attention_backend not in ("flashinfer", "triton"):
+        raise ValueError("GLM DSpark PD draft attention requires flashinfer or triton.")
+
+
+def _validate_glm_dspark_draft(cfg, draft_config=None) -> None:
+    """Catch a full GLM-5.3 checkpoint paired with the smaller Flash target."""
+    draft = _load_draft_hf_config(cfg)
+    target = model_config_of(cfg).hf_text_config
+    if getattr(draft, "architectures", None) != ["Qwen3DSparkModel"]:
+        raise ValueError("GLM DSpark PD requires a dense Qwen3DSparkModel draft.")
+    if draft_config is None:
+        from sglang.srt.speculative.dspark_components.dspark_config import (
+            parse_dspark_draft_config,
+        )
+
+        draft_config = parse_dspark_draft_config(draft_hf_config=draft)
+    for field, expected in (
+        ("hidden_size", target.hidden_size),
+        ("target_hidden_size", target.hidden_size),
+        ("target_num_hidden_layers", target.num_hidden_layers),
+        ("vocab_size", target.vocab_size),
+    ):
+        actual = getattr(draft, field, None)
+        if actual is not None and actual != expected:
+            raise ValueError(
+                f"GLM DSpark draft {field}={actual} does not match target {expected}."
+            )
+    trained_layers = draft_config.num_target_layers
+    if trained_layers is not None and trained_layers != target.num_hidden_layers:
+        raise ValueError("GLM DSpark draft num_target_layers does not match target.")
+    # GLM captures layer i before entering i + 1, in execution order. The
+    # last layer, duplicate IDs and reordered IDs cannot be reproduced here.
+    layer_ids = draft_config.target_layer_ids or []
+    if any(i < 0 or i >= target.num_hidden_layers - 1 for i in layer_ids):
+        raise ValueError("GLM DSpark draft layer outside the target capture range.")
+    if any(i >= j for i, j in zip(layer_ids, layer_ids[1:])):
+        raise ValueError("GLM DSpark draft layer IDs must be strictly increasing.")
+
+
 def handle_speculative_decoding(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if (
@@ -168,6 +267,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             kwargs=kwargs,
         ),
     )
+
+    _validate_glm_dspark_pd(cfg)
 
     # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
     # EAGLE/NEXTN to FROZEN_KV_MTP.
@@ -221,7 +322,10 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             "handle_speculative_decoding",
             speculative_draft_window_size=window_size,
         )
-        if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH"):
+        if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH") and not (
+            cfg.speculative_algorithm == "DSPARK"
+            and cfg.speculative_dspark_pd_draft_kv_source == "random"
+        ):
             logger.warning(
                 "--speculative-draft-window-size has no effect with "
                 "speculative_algorithm=%s (honored by DFLASH, Llama EAGLE-3, and the "
@@ -447,6 +551,95 @@ def _handle_dflash(server_args: ServerArgs) -> None:
         )
 
 
+DEFAULT_DFLY_BLOCK_SIZE = 6
+
+
+def _dfly_block_size_from_checkpoint(cfg) -> Optional[int]:
+    from sglang.srt.hf_transformers import get_config
+
+    hf_config = get_config(
+        cfg.model_path,
+        trust_remote_code=cfg.trust_remote_code,
+        revision=cfg.revision,
+    )
+    block_size = getattr(hf_config, "dfly_block_size", None)
+    if block_size is not None:
+        return int(block_size)
+    spec = getattr(hf_config, "speculative_config", None)
+    if isinstance(spec, dict) and spec.get("num_speculative_tokens") is not None:
+        return int(spec["num_speculative_tokens"]) + 1
+    return None
+
+
+def _handle_dfly(server_args: ServerArgs) -> None:
+    from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
+
+    if not dfly_targets_hy4_flash(model_config_of(server_args).hf_config.architectures):
+        _handle_hy4_dfly(server_args)
+        return
+    cfg = resolving_view(server_args)
+    if not cfg.device.startswith("cuda"):
+        raise ValueError("DFLY speculative decoding requires CUDA.")
+    if cfg.pp_size != 1 or cfg.attn_cp_size != 1:
+        raise ValueError("DFLY does not support PP or CP.")
+
+    if cfg.disaggregation_mode == "prefill":
+        raise ValueError("DFLY does not support PD prefill.")
+
+    if attn_dp_enabled_of(cfg):
+        if not cfg.enable_dp_lm_head:
+            raise ValueError("DFLY with dp attention requires --enable-dp-lm-head.")
+
+    if cfg.enable_lora:
+        raise ValueError("DFLY does not support LoRA.")
+    if cfg.speculative_draft_model_path not in (None, cfg.model_path):
+        raise ValueError("DFLY drafts live in the target checkpoint.")
+    if cfg.speculative_draft_attention_backend is not None:
+        raise ValueError("DFLY drafts run on the target attention backend.")
+    for name in ("speculative_num_steps", "speculative_eagle_topk"):
+        if getattr(cfg, name) not in (None, 1):
+            raise ValueError(f"DFLY requires {name} == 1.")
+        declare_resolution(server_args, "_handle_dfly", **{name: 1})
+    if cfg.speculative_dfly_block_size is not None:
+        block_size = int(cfg.speculative_dfly_block_size)
+        if block_size <= 0:
+            raise ValueError(
+                "DFLY requires --speculative-dfly-block-size to be positive, "
+                f"got {block_size}."
+            )
+        if cfg.speculative_num_draft_tokens not in (None, block_size):
+            raise ValueError(
+                "--speculative-num-draft-tokens and --speculative-dfly-block-size "
+                f"differ ({cfg.speculative_num_draft_tokens} vs {block_size}); "
+                "for DFLY they must match."
+            )
+        declare_resolution(
+            server_args, "_handle_dfly", speculative_num_draft_tokens=block_size
+        )
+    elif cfg.speculative_num_draft_tokens is None:
+        block_size = _dfly_block_size_from_checkpoint(cfg)
+        if block_size is None:
+            block_size = DEFAULT_DFLY_BLOCK_SIZE
+            logger.warning(
+                "The checkpoint declares no DFly block size; defaulting to %d.",
+                block_size,
+            )
+        declare_resolution(
+            server_args, "_handle_dfly", speculative_num_draft_tokens=block_size
+        )
+    if not 2 <= int(cfg.speculative_num_draft_tokens) <= 17:
+        raise ValueError("DFLY requires a block size in [2, 17].")
+    if cfg.enable_mixed_chunk:
+        declare_resolution(server_args, "_handle_dfly", enable_mixed_chunk=False)
+        logger.warning("Mixed chunked prefill is disabled for DFLY.")
+    if cfg.max_running_requests is None:
+        declare_resolution(server_args, "_handle_dfly", max_running_requests=48)
+        logger.warning(
+            "Max running requests is reset to 48 for speculative decoding. You "
+            "can override this by explicitly setting --max-running-requests."
+        )
+
+
 def _handle_uno(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
 
@@ -662,7 +855,11 @@ def _target_checkpoint_dspark_subfolder(
     return os.path.join(snapshot, _DSPARK_DRAFT_SUBFOLDER)
 
 
-_DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {"fp8": "is_gfx95", "mxfp8": "is_blackwell"}
+_DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {
+    "fp8": "is_gfx95",
+    "mxfp8": "is_blackwell",
+    "int8": "is_maca",
+}
 
 
 def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
@@ -692,6 +889,13 @@ def _handle_dspark(server_args: ServerArgs) -> None:
         allowed_a2a_backends = dspark_dp_a2a_backends(
             model_config_of(server_args).hf_config.architectures[0]
         )
+        # This exception is local to the validated MACA GLM decode mode.
+        # Never change the registry shared by other launches in the process.
+        if getattr(cfg, "speculative_dspark_pd_draft_kv_source", None) == "random":
+            from sglang.srt.utils.device import is_maca
+
+            if is_maca():
+                allowed_a2a_backends = (*allowed_a2a_backends, "deepep")
         if not _is_npu and cfg.moe_a2a_backend not in allowed_a2a_backends:
             raise ValueError(
                 "DSpark with dp attention supports moe_a2a_backend "
@@ -852,6 +1056,9 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "_handle_dspark",
             speculative_num_draft_tokens=verify_window,
         )
+
+    if getattr(cfg, "speculative_dspark_pd_draft_kv_source", None) == "random":
+        _validate_glm_dspark_draft(cfg, draft_config)
 
     if cfg.speculative_num_draft_tokens is None:
         raise ValueError(
@@ -1136,6 +1343,98 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
     )
 
 
+def _handle_hy4_dfly(server_args: ServerArgs) -> None:
+    from sglang.srt.configs.hy_v4 import HYV4VLConfig
+    from sglang.srt.configs.hy_v4_dfly import (
+        build_hyv4_dfly_draft_config,
+        check_hyv4_dfly_quant_config,
+        check_hyv4_dfly_serving,
+        has_hyv4_dfly_mxfp4_groups,
+        resolve_hyv4_dfly_spec,
+    )
+    from sglang.srt.model_executor.cuda_graph_config import Phase
+
+    cfg = resolving_view(server_args)
+    if not cfg.device.startswith("cuda"):
+        raise ValueError(f"DFLY runs on CUDA only, got device {cfg.device!r}.")
+    if cfg.speculative_draft_model_path not in (None, cfg.model_path):
+        raise ValueError(
+            "DFLY drafts with the layers bundled in the target checkpoint; "
+            "leave --speculative-draft-model-path unset."
+        )
+    if cfg.speculative_num_steps not in (None, 1):
+        raise ValueError(
+            "DFLY drafts one block per step; --speculative-num-steps must be 1, "
+            f"got {cfg.speculative_num_steps}."
+        )
+    hf_config = model_config_of(server_args).hf_config
+    text_config = (
+        hf_config.text_config if isinstance(hf_config, HYV4VLConfig) else hf_config
+    )
+    num_draft_tokens = cfg.speculative_num_draft_tokens
+    if cfg.speculative_dfly_block_size is not None:
+        if num_draft_tokens not in (None, cfg.speculative_dfly_block_size):
+            raise ValueError(
+                "--speculative-num-draft-tokens and --speculative-dfly-block-size "
+                f"differ ({num_draft_tokens} vs {cfg.speculative_dfly_block_size}); "
+                "for DFLY they must match."
+            )
+        num_draft_tokens = cfg.speculative_dfly_block_size
+    spec = resolve_hyv4_dfly_spec(
+        text_config, speculative_num_draft_tokens=num_draft_tokens
+    )
+    quantization_config = getattr(hf_config, "quantization_config", None)
+    check_hyv4_dfly_quant_config(quantization_config)
+    if has_hyv4_dfly_mxfp4_groups(quantization_config):
+        from sglang.srt.models.hunyuan_v4_dfly import check_hyv4_dfly_mxfp4_placement
+
+        check_hyv4_dfly_mxfp4_placement(
+            quantization_config, hf_config=hf_config, spec=spec
+        )
+    check_hyv4_dfly_serving(
+        spec=spec,
+        draft_config=build_hyv4_dfly_draft_config(text_config, spec),
+        dtype=cfg.dtype,
+        tp_size=cfg.tp_size,
+        attn_dp_size=cfg.attn_dp_size,
+        pp_size=cfg.pp_size,
+        attn_cp_size=cfg.attn_cp_size,
+        dcp_size=cfg.dcp_size,
+        disaggregation_mode=cfg.disaggregation_mode,
+        enable_lora=bool(cfg.enable_lora),
+        enable_two_batch_overlap=cfg.enable_two_batch_overlap,
+        kv_cache_dtype=cfg.kv_cache_dtype,
+        draft_kv_cache_dtype=cfg.speculative_draft_kv_cache_dtype,
+        draft_quantization=(
+            cfg.speculative_draft_model_quantization
+            if cfg.speculative_draft_model_quantization not in (None, cfg.quantization)
+            else None
+        ),
+        draft_attention_backend=cfg.speculative_draft_attention_backend,
+        speculative_eagle_topk=cfg.speculative_eagle_topk,
+        decode_cuda_graph_backend=cfg.cuda_graph_config[Phase.DECODE].backend,
+        prefill_cuda_graph_backend=cfg.cuda_graph_config[Phase.PREFILL].backend,
+        enable_mixed_chunk=cfg.enable_mixed_chunk,
+    )
+    # The request state and verify buffers are sized from it before the KV pool.
+    if cfg.max_running_requests is None:
+        declare_resolution(server_args, "_handle_dfly", max_running_requests=48)
+        logger.warning(
+            "Max running requests is reset to 48 for speculative decoding. You "
+            "can override this by explicitly setting --max-running-requests."
+        )
+    # One draft forward and one target verify over the anchor plus N drafts.
+    declare_resolution(
+        server_args,
+        "_handle_dfly",
+        speculative_draft_model_path=cfg.model_path,
+        speculative_draft_model_revision=cfg.revision,
+        speculative_num_draft_tokens=spec.query_width,
+        speculative_num_steps=1,
+        speculative_eagle_topk=1,
+    )
+
+
 def _handle_frozen_kv_mtp(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if cfg.max_running_requests is None:
@@ -1326,6 +1625,7 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         "HYV3ForCausalLM",
         "Xing4_0ForCausalLM",
         "HYV4ForCausalLM",
+        "HYV4VLForConditionalGeneration",
         # Qwen4-Exp ships its NEXTN draft layer inside the target checkpoint.
         "Qwen4ExpForConditionalGeneration",
     ]:

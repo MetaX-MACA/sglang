@@ -2259,6 +2259,7 @@ def init_model_parallel_group(
 
 _TP: Optional[GroupCoordinator] = None
 _ATTN_TP: Optional[GroupCoordinator] = None
+_LM_HEAD_TP: Optional[GroupCoordinator] = None
 _SHARED_EXPERTS_TP: Optional[GroupCoordinator] = None
 _ATTN_CP: Optional[GroupCoordinator] = None
 _DCP: Optional[GroupCoordinator] = None
@@ -2358,7 +2359,9 @@ def graph_capture(stream=None):
     ):
         with contextlib.ExitStack() as stack:
             seen = {id(_TP), id(_PP)}
-            for group in (_DCP, _ATTN_TP, _SHARED_EXPERTS_TP, _MOE_EP, _MOE_TP):
+            for group in (
+                _DCP, _ATTN_TP, _LM_HEAD_TP, _SHARED_EXPERTS_TP, _MOE_EP, _MOE_TP
+            ):
                 if group is not None and id(group) not in seen:
                     seen.add(id(group))
                     stack.enter_context(group.graph_capture(context))
@@ -2851,6 +2854,31 @@ def initialize_model_parallel(
             max_world_size=max_world_size,
         )
 
+    global _LM_HEAD_TP
+    assert _LM_HEAD_TP is None, "LM-head TP group already initialized"
+    lm_head_width = parallel.lm_head_tp_size
+    if lm_head_width == tensor_model_parallel_size and lm_head_width > 1:
+        _LM_HEAD_TP = _TP
+    elif lm_head_width == attn_tp_size and lm_head_width > 1:
+        _LM_HEAD_TP = _ATTN_TP
+    elif lm_head_width > 1:
+        _LM_HEAD_TP = init_model_parallel_group(
+            [
+                list(range(start, start + lm_head_width))
+                for start in range(0, world_size, lm_head_width)
+            ],
+            get_world_group().local_rank,
+            backend,
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            use_mscclpp=False,
+            use_torch_symm_mem_allreduce=False,
+            group_name="lm_head_tp",
+            recovered_rank=recovered_rank,
+            rank_offset=rank_offset,
+            max_world_size=max_world_size,
+        )
+
     global _SHARED_EXPERTS_TP
     assert _SHARED_EXPERTS_TP is None, "shared-expert TP group already initialized"
     if (
@@ -3021,6 +3049,7 @@ def initialize_model_parallel(
         "attn_tp_group": _ATTN_TP,
         "attn_cp_group": _ATTN_CP,
         "shared_experts_tp_group": _SHARED_EXPERTS_TP,
+        "lm_head_tp_group": _LM_HEAD_TP,
         "dcp_group": _DCP,
     }
     get_parallel().override_permanently(
@@ -3029,7 +3058,10 @@ def initialize_model_parallel(
 
 
 def create_custom_parallel_group(
-    group_ranks: List[int], backend: str = "gloo"
+    group_ranks: List[int],
+    backend: str = "gloo",
+    *,
+    membership_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> Optional[torch.distributed.ProcessGroup]:
     """
     Create a custom parallel group based on the provided ranks.
@@ -3038,6 +3070,8 @@ def create_custom_parallel_group(
         group_ranks: The list of ranks that the CURRENT process wants to join.
                      (e.g., Rank 0 passes [0...7], Rank 8 passes [8...15])
         backend: The communication backend (default: "gloo").
+        membership_group: Optional full-world group in global rank order for
+            exchanging rank lists. Defaults to the default process group.
 
     Returns:
         The ProcessGroup if the current rank is in group_ranks, else None.
@@ -3067,7 +3101,9 @@ def create_custom_parallel_group(
     if not (_is_npu and is_standard_partition):
         # General path: collect every rank's group via all_gather_object.
         gathered_configs = [None for _ in range(world_size)]
-        torch.distributed.all_gather_object(gathered_configs, local_config)
+        torch.distributed.all_gather_object(
+            gathered_configs, local_config, group=membership_group
+        )
     else:
         # NPU fast path: all_gather_object on the default HCCL PG allocates
         # an HCCL buffer; instead derive the standard TP/DP groups locally.
@@ -3302,6 +3338,10 @@ def destroy_model_parallel():
     global _SHARED_EXPERTS_TP
     global _ATTN_TP
     global _TP
+    global _LM_HEAD_TP
+    if _LM_HEAD_TP is not None and _LM_HEAD_TP not in (_TP, _ATTN_TP):
+        _LM_HEAD_TP.destroy()
+    _LM_HEAD_TP = None
     if (
         _SHARED_EXPERTS_TP is not None
         and _SHARED_EXPERTS_TP is not _ATTN_TP

@@ -147,6 +147,31 @@ _is_npu = is_npu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 _is_musa = is_musa()
 _is_sail = is_sail()
+_is_maca = is_maca()
+_use_mcoplib_grouped_topk = _is_maca and envs.MX_USE_MCOPLIB_GROUPED_TOPK.get()
+_mcoplib_grouped_topk_op = None
+
+if _is_maca and _use_mcoplib_grouped_topk:
+    try:
+        import mcoplib._moe_C  # Registers the native router with torch.ops.
+
+        _mcoplib_grouped_topk_op = torch.ops._moe_C.grouped_topk
+    except (ImportError, AttributeError) as exc:
+        raise RuntimeError(
+            "MX_USE_MCOPLIB_GROUPED_TOPK requires mcoplib._moe_C.grouped_topk"
+        ) from exc
+
+    from sglang.srt.utils.patch_torch import register_fake_if_exists
+
+    @register_fake_if_exists("_moe_C::grouped_topk")
+    def _mcoplib_grouped_topk_fake(
+        scores, num_expert_group, topk_group, topk, renormalize,
+        routed_scaling_factor, bias, scoring_func,
+    ):
+        return (
+            scores.new_empty((scores.shape[0], topk), dtype=torch.float32),
+            scores.new_empty((scores.shape[0], topk), dtype=torch.int32),
+        )
 
 # Epsilon added to the top-k weight sum before renormalization, matching the
 # DeepSeek reference gate (modeling_deepseek.py: `topk_weight.sum(...) + 1e-20`)
@@ -2027,6 +2052,34 @@ def biased_grouped_topk_gpu(
     )
     dynamic_bias = correction_bias.ndim == 2
 
+    if (
+        _is_maca
+        and _use_mcoplib_grouped_topk
+        and not dynamic_bias
+        and num_expert_group == 1
+        and topk_group == 1
+        and num_fused_shared_experts == 0
+        and num_experts <= 512
+        and topk <= 8
+        and num_tokens > 0
+    ):
+        scaling = (
+            routed_scaling_factor
+            if apply_routed_scaling_factor_on_output
+            and routed_scaling_factor is not None
+            else 1.0
+        )
+        return _mcoplib_grouped_topk_op(
+            gating_output.to(torch.float32).contiguous(),
+            num_expert_group,
+            topk_group,
+            topk,
+            renormalize,
+            scaling,
+            correction_bias.to(torch.float32).contiguous(),
+            1,
+        )
+
     # topk for routed experts only (shared experts are appended separately below)
     topk_routed = topk - num_fused_shared_experts
     # The JIT router accepts one shared bias vector, not per-token bias rows.
@@ -2693,17 +2746,28 @@ def _post_process_topk_ids(
             fused_topk_ids = None
             recorder = get_global_expert_distribution_recorder()
             load_buffer = recorder.get_current_pass_count_buffer()
-            if load_buffer is not None:
+            fuse_map_mask = (
+                _is_maca
+                and expert_location_dispatch_info is not None
+                and expert_location_dispatch_info.ep_dispatch_algorithm == "static"
+                and topk_ids.is_cuda
+                and topk_ids.ndim == 2
+                and topk_ids.dtype in (torch.int32, torch.int64)
+            )
+            if load_buffer is not None or fuse_map_mask:
                 fused_topk_ids = topk_ids_logical_to_physical_and_record(
                     topk_ids,
                     expert_location_dispatch_info,
                     load_buffer,
                     num_token_non_padded,
+                    mask_output=fuse_map_mask,
                 )
             if fused_topk_ids is not None:
                 topk_ids = fused_topk_ids
-                _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
-                recorder_was_fused = True
+                if not fuse_map_mask:
+                    _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+                # A map-only launch must still pass IDs to other recorder hooks.
+                recorder_was_fused = load_buffer is not None
             else:
                 # A remap table indexed by -1 aliases its last entry, so only the
                 # identity-remap branch may drop the padded-row mask.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from copy import copy
 from typing import TYPE_CHECKING, Callable, Iterable, Optional, Tuple
 
 import msgspec
@@ -89,6 +90,57 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
     return logits if logits.dtype == hidden.dtype else logits.to(hidden.dtype)
 
 
+def _int8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+    """logits = hidden @ weight.T in symmetric per-row/per-channel INT8 (MACA)."""
+    from sgl_kernel import cutlass_scaled_mm as int8_scaled_mm
+
+    from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+
+    weight = lm_head.weight  # [N(vocab_slice), K(hidden)]
+    cache = getattr(lm_head, "_int8_weight_cache", None)
+    key = (weight.data_ptr(), weight._version, weight.shape)
+    if cache is None or cache[0] != key:
+        with torch.no_grad():
+            n, k = weight.shape
+            w_i8_row = torch.empty((n, k), dtype=torch.int8, device=weight.device)
+            w_scale = torch.empty((n, 1), dtype=torch.float32, device=weight.device)
+            chunk = 16384
+            for start in range(0, n, chunk):
+                end = min(start + chunk, n)
+                w_slice = weight[start:end]
+                amax = (
+                    w_slice.abs()
+                    .amax(dim=-1, keepdim=True)
+                    .to(torch.float32)
+                    .clamp_(min=1e-6)
+                )
+                scale = amax / 127.0
+                w_scale[start:end].copy_(scale)
+                w_i8_row[start:end].copy_(
+                    (w_slice.to(torch.float32) / scale)
+                    .round_()
+                    .clamp_(-127.0, 127.0)
+                    .to(torch.int8)
+                )
+            # Col-major [K, N] view expected by cutlass_scaled_mm.
+            cache = (key, w_i8_row.t(), w_scale)
+            lm_head._int8_weight_cache = cache
+    _, w_i8, w_scale = cache
+    orig_shape = hidden.shape
+    h2d = hidden.reshape(-1, orig_shape[-1])
+    if h2d.dtype != weight.dtype:
+        h2d = h2d.to(weight.dtype)
+    h_q, h_scale = per_token_quant_int8(h2d)
+    out = int8_scaled_mm(
+        h_q,
+        w_i8,
+        h_scale,
+        w_scale,
+        out_dtype=hidden.dtype,
+    )
+    return out if len(orig_shape) == 2 else out.reshape(*orig_shape[:-1], -1)
+
+
 def _is_pow2(n: int) -> bool:
     return n > 0 and n & (n - 1) == 0
 
@@ -139,6 +191,13 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
             and weight.shape[0] % 128 == 0
         ):
             return _mxfp8_lm_head_matmul(hidden, lm_head)
+        if (
+            dtype == "int8"
+            and hidden.is_cuda
+            and weight.shape[-1] % 16 == 0
+            and weight.shape[0] % 16 == 0
+        ):
+            return _int8_lm_head_matmul(hidden, lm_head)
     return torch.matmul(hidden.to(weight.dtype), weight.T)
 
 
@@ -1011,7 +1070,19 @@ class DSparkDraftModel(DSparkDraftMixin, DFlashDraftModel):
 
 
 class Qwen3DSparkModel(DSparkDraftModel):
-    pass
+    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+        spec = get_spec()
+        if spec.speculative_dspark_pd_draft_kv_source == "random":
+            # Only this dense draft reads a bounded history. Keep the checkpoint
+            # and target configs intact, including the absolute RoPE positions.
+            config = copy(config)
+            config.use_sliding_window = True
+            config.sliding_window = spec.speculative_draft_window_size
+            config.layer_types = ["sliding_attention"] * config.num_hidden_layers
+            # Sliding layers default to causal, while this block draft normally
+            # sees the other mask tokens in its query block.
+            config.is_causal = bool(getattr(config, "is_causal", False))
+        super().__init__(config=config, quant_config=quant_config, prefix=prefix)
 
 
 class LingDSparkModel(DSparkDraftModel):

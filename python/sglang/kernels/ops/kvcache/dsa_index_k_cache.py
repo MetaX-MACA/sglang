@@ -249,8 +249,8 @@ def _set_k_and_s_triton(
 
     buf_page_stride = _page_stride(buf)
     assert loc.is_contiguous()
-    assert index_k.is_contiguous()
-    assert index_k_scale.is_contiguous()
+    assert index_k.stride(-1) == 1
+    assert index_k_scale.ndim == 1 or index_k_scale.stride(-1) == 1
 
     if index_k.dtype == torch.int8:
         buf_fp8 = buf
@@ -267,6 +267,7 @@ def _set_k_and_s_triton(
         index_k,
         index_k_scale,
         index_k.stride(0),
+        index_k_scale.stride(0),
         PAGE_SIZE=page_size,
         BUF_PAGE_STRIDE=buf_page_stride,
         NUM_K_ELEMS_PER_TOKEN=index_head_dim,
@@ -326,6 +327,7 @@ def _set_k_and_s_triton_kernel(
     index_k_ptr,
     index_k_scale_ptr,
     index_k_ptr_stride_0,
+    index_k_scale_ptr_stride_0: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     BUF_PAGE_STRIDE: tl.constexpr,
     NUM_K_ELEMS_PER_TOKEN: tl.constexpr,
@@ -342,7 +344,7 @@ def _set_k_and_s_triton_kernel(
 
     # no need for `mask`, since we read 128B for k and 4B for scale, both pow of 2
     k = tl.load(index_k_ptr + in_k_offsets)
-    k_scale = tl.load(index_k_scale_ptr + token_id)
+    k_scale = tl.load(index_k_scale_ptr + token_id * index_k_scale_ptr_stride_0)
 
     loc_page_index = loc // PAGE_SIZE
     loc_token_offset_in_page = loc % PAGE_SIZE

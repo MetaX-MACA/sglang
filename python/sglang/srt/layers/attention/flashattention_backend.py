@@ -424,14 +424,15 @@ class FlashAttentionBackend(AttentionBackend):
 
     def _init_flash_attention_functions(self, device_capability):
         if self.fa_impl_ver == 3:
-            from sgl_fa3 import get_scheduler_metadata
+            # from sgl_fa3 import get_scheduler_metadata
 
             from sglang.kernels.ops.attention.flash_attention_v3 import (
                 flash_attn_varlen_func,
                 flash_attn_with_kvcache,
             )
 
-            self._get_scheduler_metadata = get_scheduler_metadata
+            self._get_scheduler_metadata = None
+            # self._get_scheduler_metadata = get_scheduler_metadata
             self._get_fa_runtime_policy = None
             self._fa_kernels = {3: (flash_attn_varlen_func, flash_attn_with_kvcache)}
             if self.fa3_upgrades_to_fa4:

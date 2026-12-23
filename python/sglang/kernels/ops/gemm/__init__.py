@@ -281,6 +281,37 @@ def fp8_scaled_mm(
     return _FP8_SCALED_MM(mat_a, mat_b, scales_a, scales_b, out_dtype, bias)
 
 
+def kda_fp8_scaled_mm(
+    mat_a: torch.Tensor,
+    weight: torch.Tensor,
+    scales_a: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """KDA's NT projection with prepacked [N, K] weights and 128-wide K groups."""
+    m, k = mat_a.shape
+    n, weight_k = weight.shape
+    groups = (k + 127) // 128
+    if weight_k != k or weight_scale.shape != (n, groups):
+        raise ValueError("Expected KDA weight [N, K] and scales [N, ceil(K/128)]")
+
+    # The fused RMSNorm path supplies independent group scales, potentially
+    # column-major. Only broadcast the per-token quantizer's single scale.
+    if scales_a.shape == (m, 1):
+        scales_a = scales_a.expand(m, groups).contiguous()
+    elif scales_a.shape != (m, groups):
+        raise ValueError("Expected KDA input scales [M, 1] or [M, ceil(K/128)]")
+
+    out = mat_a.new_empty((m, n), dtype=out_dtype)
+    if m:
+        import deep_gemm
+
+        deep_gemm.fp8_gemm_nt(
+            (mat_a, scales_a), (weight, weight_scale), out, recipe=(1, 1, 128)
+        )
+    return out
+
+
 def dual_gemm_swiglu_fp8(
     x: torch.Tensor,
     gate_up_weight: torch.Tensor,
@@ -373,6 +404,7 @@ __all__ = [
     "dual_gemm_swiglu",
     "dual_gemm_swiglu_fp8",
     "fp8_scaled_mm",
+    "kda_fp8_scaled_mm",
     "kimi_k3_tiny_gemm",
     "npu_w8a8_block_fp8_grouped_matmul",
     "npu_w8a8_block_fp8_linear",

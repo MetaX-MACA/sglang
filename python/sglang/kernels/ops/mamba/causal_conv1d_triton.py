@@ -14,6 +14,9 @@ from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import KernelBackend
 
+# C500/MetaX-C550 optimized fast path (self-contained; default off).
+from sglang.kernels.ops.attention.fla.kda_opt_config import _c500_kda_opt_enabled
+
 PAD_SLOT_ID = -1
 
 
@@ -481,6 +484,22 @@ def _causal_conv1d_fn_triton(
     out: same shape as `x`, or (dim // output_split_size, cu_seq_len,
         output_split_size) when output_split_size is nonzero.
     """
+    # The C500 kernel needs host lengths and only supports unsplit output.
+    if (
+        _c500_kda_opt_enabled()
+        and seq_lens_cpu is not None
+        and block_table is None
+        and output_split_size == 0
+    ):
+        from sglang.kernels.ops.attention.fla.kda_opt_c500 import (
+            causal_conv1d_fn as _c500_impl,
+        )
+
+        return _c500_impl(
+            x, weight, bias, conv_states, query_start_loc, seq_lens_cpu,
+            cache_indices, has_initial_state, activation, pad_slot_id,
+            validate_data, **kwargs,
+        )
     if isinstance(activation, bool) and activation:
         activation = "silu"
 

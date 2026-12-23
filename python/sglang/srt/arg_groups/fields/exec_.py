@@ -1251,6 +1251,8 @@ class ExecOffload(msgspec.Struct):
             "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
             "'group_store'. "
+            "MACA per-rank CPU tables support 'lookup_ranks' (logical TP rank "
+            "list) and 'prefetch' (enable eager CP lookup overlap). "
             "See docs/advanced_features/engram.",
             type_parser=json.loads,
         ),

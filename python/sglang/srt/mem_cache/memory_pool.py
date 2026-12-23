@@ -73,6 +73,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 from sglang.srt.configs.mamba_utils import BaseLinearStateParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
+
 from sglang.srt.layers.attention.dsa.utils import (
     aiter_can_use_preshuffle_paged_mqa,
     get_nsa_index_cache_dtype,
@@ -85,7 +86,7 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
-from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
+from sglang.srt.mem_cache.index_key_cache import IndexKeyCache, IndexPoolTail
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
@@ -5231,9 +5232,22 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes
-            cache_k_nope_fp8, cache_k_rope_fp8 = quantize_k_cache_separate(
-                cache_k_nope, cache_k_rope, scale_ue8m0=self.kv_scale_ue8m0
-            )
+            if (
+                envs.MX_ENABLE_NSA_FP8_KV_OPTIMIZED_QDQ.get()
+                and not self.kv_scale_ue8m0
+                and cache_k_nope.shape[-1] == 512
+                and (cache_k_rope is None or cache_k_rope.shape[-1] in (0, 64))
+            ):
+                from sglang.kernels.ops.attention.dsa.quant_k_cache_optimized import (
+                    quantize_k_cache_separate_optimized,
+                )
+                cache_k_nope_fp8, cache_k_rope_fp8 = quantize_k_cache_separate_optimized(
+                    cache_k_nope, cache_k_rope
+                )
+            else:
+                cache_k_nope_fp8, cache_k_rope_fp8 = quantize_k_cache_separate(
+                    cache_k_nope, cache_k_rope, scale_ue8m0=self.kv_scale_ue8m0
+                )
 
             # Reuse existing two-tensor write kernel (works with FP8 byte layout)
             # NoPE bytes are [FP8 values | one FP32 scale per 128 values].
@@ -6102,6 +6116,45 @@ class DSATokenToKVPool(MLATokenToKVPool):
             for scales in self.index_key_cache.scale_buffer:
                 kv_size_bytes += get_tensor_size_bytes(scales)
         return kv_size_bytes
+
+
+class IndexPoolDSATokenToKVPool(DSATokenToKVPool):
+    """Paged DSA index keys plus a small ring for unfinished pooling groups."""
+
+    def __init__(
+        self, *args, index_pool_layers, index_pool_ratio, max_running_requests, **kwargs
+    ):
+        self.index_tail = None
+        super().__init__(*args, max_running_requests=max_running_requests, **kwargs)
+        self.index_tail = IndexPoolTail(
+            self, index_pool_layers, max_running_requests, index_pool_ratio
+        )
+        self.mem_usage = self.get_kv_size_bytes() / GB
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        result = super().get_cpu_copy(indices, mamba_indices, req_pool_index)
+        if req_pool_index is not None:
+            result["index_tail"] = self.index_tail.cpu_copy(req_pool_index)
+        return result
+
+    def load_cpu_copy(
+        self, kv_cache_cpu_dict, indices, mamba_indices=None, req_pool_index=None
+    ):
+        super().load_cpu_copy(kv_cache_cpu_dict, indices, mamba_indices, req_pool_index)
+        if req_pool_index is not None:
+            self.index_tail.load_cpu_copy(
+                req_pool_index, kv_cache_cpu_dict["index_tail"]
+            )
+
+    def _clear_buffers(self):
+        super()._clear_buffers()
+        self.index_tail = None
+
+    def get_kv_size_bytes(self):
+        size = super().get_kv_size_bytes()
+        if self.index_tail is not None:
+            size += self.index_tail.keys.nbytes + self.index_tail.positions.nbytes
+        return size
 
 
 def move_kv_cache_native(

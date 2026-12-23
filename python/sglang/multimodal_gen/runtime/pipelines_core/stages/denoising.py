@@ -45,6 +45,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2PipelineConfig,
     FluxPipelineConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import HunyuanConfig
 from sglang.multimodal_gen.configs.pipeline_configs.zimage import ZImagePipelineConfig
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     quality_allows,
@@ -1159,8 +1160,10 @@ class DenoisingStage(PipelineStage):
     @lru_cache(maxsize=8)
     def _build_guidance(self, batch_size, target_dtype, device, guidance_val):
         """Builds a guidance tensor. This method is cached."""
+        # Hunyuan and FLUX.1 embed guidance on the same 1000-scaled axis as
+        # diffusion timesteps. FLUX.2 applies this scaling inside its model.
         if isinstance(
-            self.server_args.pipeline_config, FluxPipelineConfig
+            self.server_args.pipeline_config, (FluxPipelineConfig, HunyuanConfig)
         ) and not isinstance(self.server_args.pipeline_config, Flux2PipelineConfig):
             guidance_val = guidance_val * 1000.0
         return torch.full(
@@ -2305,6 +2308,19 @@ class DenoisingStage(PipelineStage):
             cfg_parallel=server_args.enable_cfg_parallel,
         )
 
+    def _next_ab_plan_epoch(self, step_index: int) -> int:
+        """Serial that increments once per request so AB plan caches reset.
+
+        The AB attention impls cache per-layer sampling plans keyed by the
+        anchor step; a new request (warmup or real) must not reuse the
+        previous request's plans even when the step indices repeat. Every
+        request starts at step_index 0, which is exactly the per-request
+        boundary.
+        """
+        if step_index == 0:
+            self._ab_epoch = getattr(self, "_ab_epoch", 0) + 1
+        return getattr(self, "_ab_epoch", 0)
+
     def _build_attn_metadata(
         self,
         i: int,
@@ -2429,6 +2445,43 @@ class DenoisingStage(PipelineStage):
                 prompt_length=prompt_length,
                 cache=cache,
                 calculate_density=False,  # only need density when doing head load balancing
+            )
+        elif self.attn_backend.get_enum() == AttentionBackendEnum.AB_ATTN:
+            ab_cfg = server_args.attention_backend_config or {}
+            patch_size = server_args.pipeline_config.dit_config.patch_size
+            if isinstance(patch_size, list):
+                patch_size = tuple(patch_size)
+            if isinstance(patch_size, int):
+                patch_size_t = getattr(
+                    server_args.pipeline_config.dit_config, "patch_size_t", None
+                )
+                if patch_size_t is not None:
+                    patch_size = (patch_size_t, patch_size, patch_size)
+            # LTX-2 keeps batch.raw_latent_shape in packed token space
+            # [B, S, C]; its prep stages stash the ready-to-use (T, H, W)
+            # token grid in batch.extra (LTX packs tokens with patch 1 even
+            # though dit_config.patch_size is 2, so the grid needs no
+            # further division). Wan2.2's raw_latent_shape is already the
+            # unpacked (B, C, T, H, W) grid with a matching dit patch.
+            raw_latent_shape = batch.raw_latent_shape
+            ab_token_grid = (batch.extra or {}).get("ab_token_grid")
+            if ab_token_grid is not None:
+                raw_latent_shape = ab_token_grid
+                patch_size = (1, 1, 1)
+            attn_metadata = self.attn_metadata_builder.build(
+                step_index=i,
+                current_timestep=(
+                    int(timestep_value) if timestep_value is not None else 0
+                ),
+                raw_latent_shape=raw_latent_shape,
+                patch_size=patch_size,
+                dense_steps=ab_cfg.get("ab_dense_steps", 10),
+                dense_layers=ab_cfg.get("ab_dense_layers", -1),
+                refresh_interval=ab_cfg.get("ab_refresh_interval", 4),
+                sample_pages=ab_cfg.get("ab_sample_pages", 64),
+                min_tokens=ab_cfg.get("ab_min_tokens", 16384),
+                use_cube_order=ab_cfg.get("ab_use_cube_order", True),
+                plan_epoch=self._next_ab_plan_epoch(i),
             )
         elif self.attn_backend.get_enum() == AttentionBackendEnum.VMOBA_ATTN:
             moba_params = server_args.attention_backend_config.moba_config.copy()

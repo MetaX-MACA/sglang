@@ -12,6 +12,8 @@ from transformers import PretrainedConfig
 
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     DUAL_STREAM_TOKEN_THRESHOLD,
+    _INDEXER_LOGITS_KWARGS,
+    BaseIndexerMetadata,
     rotate_activation,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
@@ -173,7 +175,14 @@ class IndexerKPool(MultiPlatformOp):
         self.index_topk = index_topk
         self.q_lora_rank = q_lora_rank
         self.layer_id = layer_id
-        self.alt_stream = alt_stream
+        self.alt_stream = (
+            None
+            if (
+                envs.MX_DISABLE_INDEXER_ALT_STREAM.get()
+                or envs.MX_DISABLE_INDEXER_POLL_ALT_STREAM.get()
+            )
+            else alt_stream
+        )
         self.compress_gate_stream = None
         self.skip_rope = skip_rope
 
@@ -985,7 +994,13 @@ class IndexerKPool(MultiPlatformOp):
             return logits
 
         return deep_gemm.fp8_mqa_logits(
-            q_fp8, (k_fp8, k_scale), weights, starts, ends, clean_logits=clean_logits
+            q_fp8,
+            (k_fp8, k_scale),
+            weights,
+            starts,
+            ends,
+            clean_logits=clean_logits,
+            **_INDEXER_LOGITS_KWARGS,
         )
 
     @staticmethod
@@ -1144,6 +1159,7 @@ class IndexerKPool(MultiPlatformOp):
                 pool_schedule_metadata,
                 pool_max_seq_len,
                 clean_logits=False,
+                **(_INDEXER_LOGITS_KWARGS if kv_cache.dtype == torch.uint8 else {}),
             )
 
         page_table_1, topk_offsets, _ = self._kpool_fused_topk_mapping(metadata)
@@ -1190,7 +1206,8 @@ class IndexerKPool(MultiPlatformOp):
             else:
                 assert logits_starts is not None
                 k_fp8, k_scale = kv_fp8
-                if k_fp8.dtype == torch.float8_e4m3fn:
+                if k_fp8.dtype in (torch.uint8, torch.float8_e4m3fn):
+                    k_fp8 = k_fp8.view(torch.float8_e4m3fn)
                     fn = self._fp8_mqa_logits
                 elif k_fp8.dtype == torch.int8:
                     fn = self._int8_mqa_logits
@@ -1637,7 +1654,10 @@ class IndexerKPool(MultiPlatformOp):
         if not return_indices:
             return None
 
-        return self._full_topk_for_short_sequence(metadata, x.device)
+        result = self._full_topk_for_short_sequence(metadata, x.device)
+        if result.shape[0] < x.shape[0]:
+            result = F.pad(result, (0, 0, 0, x.shape[0] - result.shape[0]), value=-1)
+        return result
 
     def _forward_cuda_target_verify(
         self,
@@ -1734,6 +1754,11 @@ class IndexerKPool(MultiPlatformOp):
         return_indices: bool = True,
         use_cuda_graph: bool = True,
     ) -> Optional[torch.Tensor]:
+        # Compression and head gates consume the preserved BF16 side outputs.
+        if isinstance(x, tuple) and len(x) == 3:
+            x = x[2]
+        if isinstance(q_lora, tuple) and len(q_lora) == 3:
+            q_lora = q_lora[2]
         if (
             use_cuda_graph
             and is_in_breakable_cuda_graph()
@@ -1797,11 +1822,14 @@ class IndexerKPool(MultiPlatformOp):
 
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
 
+        q_lora_shape0 = (
+            q_lora[0].shape[0] if isinstance(q_lora, tuple) else q_lora.shape[0]
+        )
         enable_dual_stream = (
             self.alt_stream is not None
             and get_is_capture_mode()
-            and q_lora.shape[0] > 0
-            and q_lora.shape[0] <= DUAL_STREAM_TOKEN_THRESHOLD
+            and q_lora_shape0 > 0
+            and q_lora_shape0 <= DUAL_STREAM_TOKEN_THRESHOLD
             # The BCG eager break must finish its indexer work before starting
             # the next capture segment; keep its projections on one stream.
             and not (

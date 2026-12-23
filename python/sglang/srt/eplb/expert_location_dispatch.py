@@ -123,15 +123,32 @@ def topk_ids_logical_to_physical(
 def topk_ids_logical_to_physical_and_record(
     topk_ids: torch.Tensor,
     info: Optional[ExpertLocationDispatchInfo],
-    load_buffer: torch.Tensor,
+    load_buffer: Optional[torch.Tensor],
     num_token_non_padded: Optional[torch.Tensor],
+    *,
+    mask_output: bool = False,
 ) -> Optional[torch.Tensor]:
     if info is not None and info.ep_dispatch_algorithm != "static":
         return None
     dispatch = (
         info.partial_logical_to_rank_dispatch_physical_map if info is not None else None
     )
-    return eplb_map_and_record(topk_ids, dispatch, load_buffer, num_token_non_padded)
+    if (mask_output or load_buffer is None) and (
+        dispatch is None
+        or not dispatch.is_contiguous()
+        or dispatch.device != topk_ids.device
+        or (
+            num_token_non_padded is not None
+            and (
+                num_token_non_padded.device != topk_ids.device
+                or num_token_non_padded.numel() != 1
+            )
+        )
+    ):
+        return None
+    return eplb_map_and_record(
+        topk_ids, dispatch, load_buffer, num_token_non_padded, mask_output=mask_output
+    )
 
 
 def _topk_ids_logical_to_physical_static(

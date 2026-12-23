@@ -52,21 +52,61 @@ def builds_confidence_head(draft_hf_config: Any) -> bool:
     return True
 
 
-def draft_uses_compressed_kv_attention() -> bool:
-    from sglang.srt.configs.model_config import uses_compressed_kv_attention
+def _get_draft_hf_config() -> Any:
     from sglang.srt.hf_transformers import get_config
 
     draft_model_path = get_spec().speculative_draft_model_path
     if not draft_model_path:
-        return False
-    draft_hf_config = get_config(
+        return None
+    return get_config(
         draft_model_path,
         trust_remote_code=get_model().trust_remote_code,
         revision=get_spec().speculative_draft_model_revision,
         model_override_args=json.loads(get_model().json_model_override_args),
         model_config_parser=get_model().model_config_parser,
     )
+
+
+def draft_uses_compressed_kv_attention() -> bool:
+    from sglang.srt.configs.model_config import uses_compressed_kv_attention
+
+    draft_hf_config = _get_draft_hf_config()
     return draft_hf_config is not None and uses_compressed_kv_attention(draft_hf_config)
+
+
+def get_dspark_draft_num_logical_experts() -> int:
+    return resolve_dspark_num_logical_experts(_get_draft_hf_config())
+
+
+def resolve_dspark_num_logical_experts(draft_hf_config: Any) -> int:
+    text_config = _get_text_config(draft_hf_config)
+    # Bundled checkpoints keep the target count in n_routed_experts.
+    num_experts = (
+        _cfg_get(text_config, "dspark_n_routed_experts")
+        or _cfg_get(text_config, "n_routed_experts")
+        or _cfg_get(text_config, "num_experts")
+    )
+    if num_experts is None or int(num_experts) <= 0:
+        raise ValueError(
+            "Cannot resolve a positive routed-expert count for the DSpark draft."
+        )
+    return int(num_experts)
+
+
+def resolve_dspark_num_redundant_experts(
+    *, num_logical_experts: int, num_physical_experts: int, ep_size: int
+) -> int:
+    if num_physical_experts < num_logical_experts:
+        raise ValueError(
+            "SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS must be at least the draft's "
+            f"{num_logical_experts} logical experts, got {num_physical_experts}."
+        )
+    if num_physical_experts % ep_size:
+        raise ValueError(
+            "SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS must be divisible by the draft "
+            f"EP size ({ep_size}), got {num_physical_experts}."
+        )
+    return num_physical_experts - num_logical_experts
 
 
 def dspark_gamma_from_num_draft_tokens(num_draft_tokens: int) -> int:

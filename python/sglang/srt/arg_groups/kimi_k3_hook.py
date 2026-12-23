@@ -23,8 +23,12 @@ def apply_kimi_k3_spec_backend_defaults(server_args: ServerArgs) -> None:
     # Use the fused Kimi-K3/DSPARK CuTeDSL kernel for KDA target verification.
     # Decode is left free (its bf16-ssm SM100+ flashinfer default is fine -- the
     # target only verifies under spec); the verify backend is pinned directly.
-    # CuTeDSL is CUDA-only; gfx950 keeps the Triton verify kernel.
-    if cfg.linear_attn_verify_backend is None and not get_platform().is_gfx95:
+    # CuTeDSL is CUDA-only; gfx950 and MACA keep the Triton verify kernel.
+    if (
+        cfg.linear_attn_verify_backend is None
+        and not get_platform().is_gfx95
+        and not get_platform().is_maca
+    ):
         declare_resolution(
             server_args,
             "apply_kimi_k3_spec_backend_defaults",

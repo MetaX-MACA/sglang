@@ -61,6 +61,7 @@ from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     require_attn_tp_gather,
     require_mlp_tp_gather,
+    requires_engram_dp_token_counts,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
@@ -606,6 +607,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             num_dp_ranks=self.num_dp_ranks,
             source=self.buffers,
         )
+        self._small_copy_warmed_shapes = set()
         if self.dllm_input_preparation is not None:
             width = self.buffers.input_embeds.shape[-1]
             self.buffer_registry.register_slot(
@@ -864,12 +866,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     @classmethod
     def decode_graph_gather_requirements(cls, model_runner) -> tuple[bool, bool]:
-        """(mlp_tp_gather, attn_tp_gather) needed by this runner's decode graphs.
+        """Per-DP token metadata and attention gathers needed by decode graphs.
 
         Startup sizing (logits rows, reduction workspaces) asks the runner class
         so it aligns capture buckets exactly as the runner itself will."""
+        require_dp_token_counts = require_mlp_tp_gather() or (
+            not model_runner.is_draft_worker
+            and requires_engram_dp_token_counts(model_runner.model_config)
+        )
         return (
-            require_mlp_tp_gather() and not cls._forward_is_dp_local(model_runner),
+            require_dp_token_counts and not cls._forward_is_dp_local(model_runner),
             require_attn_tp_gather(),
         )
 
@@ -975,6 +981,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.uocr_graph_io.record_tail if self.uocr_graph_io is not None else None
         )
 
+    def _replay_batch_size(self, forward_batch: ForwardBatch) -> int:
+        if self.require_mlp_tp_gather:
+            return self._max_dp_batch_size(forward_batch)
+        return forward_batch.batch_size
+
     def can_run_graph(self, forward_batch: ForwardBatch):
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
             return False
@@ -1005,10 +1016,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if forward_batch.beam is not None:
             return False
 
-        if self.require_mlp_tp_gather:
-            cuda_graph_bs = self._max_dp_batch_size(forward_batch)
-        else:
-            cuda_graph_bs = forward_batch.batch_size
+        cuda_graph_bs = self._replay_batch_size(forward_batch)
 
         graph_key = self._with_logits_variant(
             self._make_graph_key(
@@ -1457,6 +1465,29 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         with forward_context(
             ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
         ):
+            small_copy_warmup_key = (bs, num_tokens)
+            if small_copy_warmup_key not in self._small_copy_warmed_shapes:
+                # try_small_copy specializes on the ordered buffer dtype tuple,
+                # pointer alignments, and sizes/cols. Warm every unique capture
+                # shape so online batches do not trigger a per-rank Triton compile.
+                small_copy_used = self.buffer_registry.fill_from(
+                    forward_batch,
+                    raw_bs=bs,
+                    padded_bs=bs,
+                    raw_num_tokens=num_tokens,
+                    padded_num_tokens=num_tokens,
+                    pp_proxy_tensors=pp_proxy_tensors,
+                    warm_small_copy_alignments=True,
+                )
+                self._small_copy_warmed_shapes.add(small_copy_warmup_key)
+                if small_copy_used:
+                    torch.get_device_module(self.device).synchronize(self.device)
+                    if get_parallel().tp_rank == 0:
+                        logger.info(
+                            "Warmed try_small_copy Triton variant: "
+                            f"bs={bs}, num_tokens={num_tokens}"
+                        )
+
             self.tbo_plugin.capture_one_batch_size(forward_batch, num_tokens=num_tokens)
 
             if forward_batch.lora_ids is not None:
@@ -1694,11 +1725,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
         else:
             raw_num_token = raw_bs * self.captured_req_width
-            if self.require_mlp_tp_gather:
-                max_batch_size = self._max_dp_batch_size(forward_batch)
-                bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
-            else:
-                bs = self._pad_to_bucket(raw_bs, self.capture_bs)
+            bs = self._pad_to_bucket(
+                self._replay_batch_size(forward_batch), self.capture_bs
+            )
             padded_num_tokens = bs * self.captured_req_width
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens
@@ -2250,7 +2279,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     dtype=self.model_runner.dtype,
                     device=self.model_runner.device,
                 )
-        elif self.model_runner.spec_algorithm.is_dflash_family():
+        elif self.model_runner.spec_algorithm.uses_block_verify():
             from sglang.srt.speculative.dflash_info import DFlashVerifyInput
             from sglang.srt.speculative.dflash_utils import (
                 resolve_dflash_verify_mask_policy,

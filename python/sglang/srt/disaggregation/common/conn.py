@@ -52,6 +52,7 @@ from sglang.srt.disaggregation.utils import (
     filter_kv_indices_for_shard_rank,
     get_dsv41_spec_layout,
     get_spec_kv_layout,
+    spec_kv_layout_mismatch,
     state_wire,
 )
 from sglang.srt.environ import envs
@@ -75,6 +76,7 @@ from sglang.srt.utils.network import (
     get_local_ip_auto,
     get_zmq_socket_on_host,
 )
+from sglang.srt.utils.common import unpack_room_id
 
 logger = logging.getLogger(__name__)
 
@@ -1582,18 +1584,12 @@ class CommonKVManager(BaseKVManager):
                     "servers (including prefill CP ranks for MLA)"
                 )
 
-        # None (draftless PP stage, state-only draft) skips the check.
-        if (
-            info.spec_kv_layout is not None
-            and self.spec_kv_layout is not None
-            and info.spec_kv_layout != self.spec_kv_layout
-        ):
+        if spec_kv_layout_mismatch(info.spec_kv_layout, self.spec_kv_layout):
             raise RuntimeError(
                 f"Speculative KV layout mismatch: prefill server has "
                 f"spec_kv_layout={info.spec_kv_layout}, but decode server has "
-                f"spec_kv_layout={self.spec_kv_layout}. DSpark and DFLASH decode "
-                "read the draft KV their prefill writes, so both servers must use "
-                "the same speculative algorithm and draft KV layout."
+                f"spec_kv_layout={self.spec_kv_layout}. Both servers must agree "
+                "on the draft KV source and layout."
             )
 
         # Every send path rejects head-sharded MXFP8 block scales across
@@ -2785,7 +2781,15 @@ class CommonKVReceiver(BaseKVReceiver):
                 and self.prefill_info.attn_tp_size != self.kv_mgr.attn_tp_size
             )
 
-        self.prefill_dp_rank = prefill_dp_rank
+        if prefill_dp_rank is not None:
+            logger.debug(f"Targeting DP rank: {prefill_dp_rank}")
+            self.prefill_dp_rank = prefill_dp_rank
+        elif mgr.server_args.load_balance_method == "shortest_queue":
+            prefill_room_id, _ = unpack_room_id(self.bootstrap_room)
+            self.prefill_dp_rank = prefill_room_id % self.prefill_info.dp_size
+        else:
+            self.prefill_dp_rank = self.bootstrap_room % self.prefill_info.dp_size
+
         self._setup_bootstrap_infos()
         if self.conclude_state == KVPoll.Failed:
             return
@@ -3359,10 +3363,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 text="DeepSeek-V4.1 DSpark PD layout differs across prefill ranks",
                 status=400,
             )
-        if (
-            self.spec_kv_layout is not None
-            and spec_kv_layout is not None
-            and self.spec_kv_layout != spec_kv_layout
+        if self._registered_count and spec_kv_layout_mismatch(
+            self.spec_kv_layout, spec_kv_layout
         ):
             return web.Response(
                 text="Speculative KV layout differs across prefill ranks", status=400

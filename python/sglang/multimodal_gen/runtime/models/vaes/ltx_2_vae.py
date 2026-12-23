@@ -1,4 +1,5 @@
 import math
+import os
 from collections.abc import Callable
 from functools import lru_cache
 from typing import Optional, Tuple, Union
@@ -1812,6 +1813,22 @@ class AutoencoderKLLTX2Video(ParallelTiledVAE):
         self.tile_sample_stride_height = 448
         self.tile_sample_stride_width = 448
         self.tile_sample_stride_num_frames = 8
+        self._tile_parallel = False
+        if os.getenv("SGLANG_LTX2_TILE_PARALLEL_DECODE") == "1":
+            from sglang.multimodal_gen.runtime.platforms import current_platform
+
+            if current_platform.is_maca() and self.use_parallel_decode:
+                self._tile_parallel = True
+                for axis in ("height", "width"):
+                    for key in ("min", "stride"):
+                        name = f"tile_sample_{key}_{axis}"
+                        env = f"SGLANG_LTX2_VAE_TILE_{key}_{axis}".upper()
+                        value = int(os.getenv(env, getattr(self, name)))
+                        if value <= 0 or value % self.spatial_compression_ratio:
+                            raise ValueError(f"Invalid {env}={value}")
+                        if key == "stride" and value > getattr(self, f"tile_sample_min_{axis}"):
+                            raise ValueError(f"{env} exceeds the tile size")
+                        setattr(self, name, value)
 
     def _should_use_spatial_parallel_decode(self, z: torch.Tensor) -> bool:
         return (
@@ -2201,7 +2218,7 @@ class AutoencoderKLLTX2Video(ParallelTiledVAE):
         Every decode-parallel rank runs the decode once spatial parallel decode
         is installed, so without the split each of them decodes every tile.
         """
-        if not self._spatial_parallel_decode_enabled:
+        if not (self._spatial_parallel_decode_enabled or self._tile_parallel):
             return 0, 1
         world_size = get_decode_parallel_world_size()
         if num_tiles < world_size:

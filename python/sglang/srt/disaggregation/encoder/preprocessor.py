@@ -768,7 +768,13 @@ class EncoderPreprocessor:
             ),
         )
 
-        if (
+        if self.model_type == "glm5_next":
+            metadata = processor_input.get("video_metadata")
+            grid = processor_input.get("video_grid_thw")
+            if metadata is None or grid is None or len(metadata) != len(grid):
+                raise ValueError("GLM EPD needs one metadata record per video grid")
+            processor_input["glm_video_metadata"] = [dict(item) for item in metadata]
+        elif (
             self.model_type
             in [
                 "qwen3_vl",

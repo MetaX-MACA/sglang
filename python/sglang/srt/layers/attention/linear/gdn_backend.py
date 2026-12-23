@@ -1655,6 +1655,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     forward_metadata.state_checkpoint_cu_starts
                 ),
                 num_state_checkpoints=forward_metadata.num_state_checkpoints,
+                state_checkpoint_indices=forward_metadata.track_ssm_h_src,
                 state_checkpoint_every_n_tokens=(
                     forward_metadata.state_checkpoint_every_n_tokens
                 ),

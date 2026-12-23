@@ -37,6 +37,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_maca
 from sglang.multimodal_gen.runtime.utils.precision import (
     autocast_context,
     autocast_enabled_for_device,
@@ -460,7 +461,10 @@ class MiniMaxH3DecodingStage(DecodingStage):
             # CUDA, as in the video decode path.
             with (
                 set_forward_context(current_timestep=0, attn_metadata=None),
-                use_vae_fast_path(video_vae, quality_allows(batch.quality, "lossless")),
+                use_vae_fast_path(
+                    video_vae,
+                    quality_allows(batch.quality, "lossless") and not is_maca(),
+                ),
             ):
                 pixels = video_vae.decode_image_raw(raw)
         # decode_image_raw already applies the ImageNet inverse normalization.
@@ -561,7 +565,8 @@ class MiniMaxH3DecodingStage(DecodingStage):
                     with (
                         use_vae_fast_path(
                             selected_video_vae,
-                            quality_allows(batch.sampling_params.quality, "lossless"),
+                            quality_allows(batch.sampling_params.quality, "lossless")
+                            and not is_maca(),
                         ),
                         set_forward_context(current_timestep=0, attn_metadata=None),
                     ):

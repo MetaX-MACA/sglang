@@ -11,6 +11,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     amax_topk_blocks,
+    block_amax_causal,
     candidate_block_mask,
     candidate_row_lens,
     candidate_topk,
@@ -226,11 +227,22 @@ class DenseBlocksBackend:
         if data is None:
             return
         assert published is not None
+        kv = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
+            inputs.layer_id, data.k_slots
+        )
+        if (
+            max(data.lens_per_request, default=0)
+            <= published.blocks.shape[1] * self.block_size
+            and inputs.out_raw_indices.shape[1] == inputs.indexer.index_topk
+        ):
+            # Every visible compressed block of every request was kept by the
+            # source layer; full ragged top-k matches candidate top-k directly.
+            dense_prefill_topk(data, kv, out=inputs.out_raw_indices[: data.num_rows])
+            data.write_page_indices(inputs)
+            return
         selected = _consume_prefill_blocks(
             data=data,
-            kv=self.token_to_kv_pool.get_low_ratio_index_k_fp4(
-                inputs.layer_id, data.k_slots
-            ),
+            kv=kv,
             topk=inputs.indexer.index_topk,
             blocks=published.blocks,
             block_size=self.block_size,
@@ -445,6 +457,22 @@ def _publish_tile_blocks(
     block_size: int,
 ) -> None:
     lens = data.compress_lens[tile]
+    if (
+        logits.is_cuda
+        and blocks.shape[1] > 0
+        and block_size > 0
+        and (block_size & (block_size - 1)) == 0
+    ):
+        max_lc = max((lc for _, lc in _requests_in_tile(data, tile)), default=0)
+        if max_lc == 0:
+            return
+        block_scores = block_amax_causal(logits[:, :max_lc], lens, block_size)
+        k = min(topk_blocks, block_scores.shape[1])
+        top = block_scores.topk(k, dim=-1, sorted=False)
+        blocks[:, :k].copy_(
+            top.indices.to(torch.int32).masked_fill_(~(top.values > -torch.inf), -1)
+        )
+        return
     for rows, lc in _requests_in_tile(data, tile):
         scores = logits[rows, :lc]
         scores.masked_fill_(
@@ -496,6 +524,21 @@ def _consume_tile_blocks(
 ) -> None:
     lens = data.compress_lens[tile]
     starts = data.request_starts[tile]
+    if (
+        logits.is_cuda
+        and block_size > 0
+        and (block_size & (block_size - 1)) == 0
+    ):
+        topk_among_blocks(
+            logits,
+            lens,
+            blocks,
+            out.shape[1],
+            block_size=block_size,
+            starts=starts,
+            out=out,
+        )
+        return
     for rows, lc in _requests_in_tile(data, tile):
         # Columns past a row's length hold garbage; topk_among_blocks drops them.
         # The slice is block-aligned (the tile is), so the op gathers in place.

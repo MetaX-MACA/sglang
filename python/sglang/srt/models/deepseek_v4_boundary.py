@@ -184,6 +184,18 @@ class HcReadCall(HcRead):
         ):
             return None
         hc = self.layer.attn_hc if self.attention else self.layer.ffn_hc
+        mode = self.batch.forward_mode
+        maca_mega_ok = bool(
+            hc is not None
+            and hc.cfg.maca_mega_mhc
+            and not mode.is_idle()
+            and (
+                mode.is_extend_without_speculative()
+                or mode.is_decode()
+                or mode.is_target_verify()
+                or mode.is_draft_extend_v2()
+            )
+        )
         return mhc.make_boundary(
             self.layer.input_layernorm
             if self.attention
@@ -192,13 +204,16 @@ class HcReadCall(HcRead):
             and self.layer.self_attn.accepts_mxfp8_swizzled_input(),
             hc=hc,
             accepts_mxfp8_deepgemm=self.attention
-            and self.layer.self_attn.accepts_deepgemm_mxfp8_input(),
+            and getattr(
+                self.layer.self_attn, "accepts_deepgemm_mxfp8_input", lambda: False
+            )(),
             mega_moe_input=(
                 None
                 if self.attention
                 else mhc.mega_moe_input_of(self.layer, self.batch)
             ),
             extend=mhc.is_local_extend(self.batch),
+            maca_mega_ok=maca_mega_ok,
         )
 
     def _after_post(self, residual, norm):
@@ -220,7 +235,8 @@ class HcReadCall(HcRead):
             streams = residual.residual
             stream = (
                 layer.hc_stats_stream
-                if mhc.use_stats_stream(layer.hc_cfg, self.batch, streams)
+                if residual.stats is None
+                and mhc.use_stats_stream(layer.hc_cfg, self.batch, streams)
                 else None
             )
             if (
@@ -233,12 +249,25 @@ class HcReadCall(HcRead):
                 mhc.fork_stats_stream(stream)
             quantized = (
                 []
-                if self.attention and layer.self_attn.accepts_mxfp8_swizzled_input()
+                if (
+                    (
+                        self.attention
+                        and layer.self_attn.accepts_mxfp8_swizzled_input()
+                    )
+                    or isinstance(residual.input, mhc.HcQuantized)
+                )
                 else None
             )
             hc = layer.attn_hc if self.attention else layer.ffn_hc
             x = mhc.combine(hc, residual, quantized)
-            if self.attention and isinstance(x, tuple):
+            if isinstance(x, tuple) and (
+                self.attention
+                or (
+                    len(x) == 3
+                    and isinstance(x[0], torch.Tensor)
+                    and x[0].dtype == torch.int8
+                )
+            ):
                 if quantized is None:
                     quantized = []
                 quantized.append((x[0], x[1]))
@@ -522,6 +551,17 @@ class MoeTransport(MoeRowTransport):
         if (rows.group is None) != (not get_moe_a2a_backend().is_none()):
             raise ValueError("MoE backend does not match its transport output contract")
         cp = TokenAxis.ATTN_CP in rows.source.sharded
+        written = residual_batch.written_residual(forward_batch)
+        pre_quant = written.quantized if written is not None else None
+        if not (
+            isinstance(pre_quant, tuple)
+            and len(pre_quant) == 2
+            and isinstance(pre_quant[0], torch.Tensor)
+            and pre_quant[0].dtype == torch.int8
+            and not isinstance(hidden_states, tuple)
+            and pre_quant[0].shape == rows_tensor.shape
+        ):
+            pre_quant = None
         super().__init__(
             layer.mlp,
             hidden_states,
@@ -534,6 +574,7 @@ class MoeTransport(MoeRowTransport):
             and TokenAxis.ATTN_DP in rows.source.sharded - rows.compute.sharded,
             attn_scatter=not cp
             and TokenAxis.ATTN_TP in rows.compute.sharded - rows.source.sharded,
+            pre_quant_input=pre_quant,
         )
         self.sum_in_return = self.mlp_reduce_scatter and rows.group is not None
         self.return_moe_output = self.defers_sum = (
@@ -548,6 +589,9 @@ class MoeTransport(MoeRowTransport):
 
     def prepare_output(self, hidden_states):
         self.input = None
+        self.pre_quant_input = None
+        self.precomputed_router_logits = None
+        self.pre_topk_output = None
         if isinstance(hidden_states, MoEOutput):
             completion = MoeFinalize(hidden_states)
             # Without a declared group, only an a2a combine that already summed

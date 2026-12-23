@@ -750,6 +750,7 @@ class TestVAELoader(unittest.TestCase):
             (Cosmos3Config, 4, "vae", True),
         ]
         with (
+            patch.object(vae_loader, "is_maca", return_value=False),
             patch.dict("os.environ", {}, clear=True),
             patch.object(vae_loader.current_platform, "is_cuda", return_value=True),
             patch.object(vae_loader.current_platform, "is_rocm", return_value=False),
@@ -801,6 +802,19 @@ class TestVAELoader(unittest.TestCase):
         ):
             self.assertEqual(_channels_last_3d_prefix(server_args), "decoder.")
 
+    def test_maca_channels_last_3d_requires_explicit_opt_in(self):
+        server_args = _FakeServerArgs(WanT2V480PConfig())
+        for mode, expected in (("auto", False), ("true", True), ("false", False)):
+            with (
+                self.subTest(mode=mode),
+                patch.dict("os.environ", {vae_loader.VAE_CHANNELS_LAST_3D_ENV: mode}),
+                patch.object(vae_loader.current_platform, "is_cuda", return_value=True),
+                patch.object(vae_loader, "is_maca", return_value=True),
+            ):
+                self.assertEqual(
+                    _should_use_channels_last_3d(server_args, "video_vae"), expected
+                )
+
     def test_channels_last_3d_can_be_disabled_by_env(self):
         with (
             patch.dict(
@@ -823,6 +837,7 @@ class TestVAELoader(unittest.TestCase):
 
     def test_channels_last_3d_auto_uses_model_policy(self):
         with (
+            patch.object(vae_loader, "is_maca", return_value=False),
             patch.dict("os.environ", {"SGLANG_DIFFUSION_VAE_CHANNELS_LAST_3D": "auto"}),
             patch.object(vae_loader.current_platform, "is_cuda", return_value=True),
             patch.object(vae_loader.current_platform, "is_rocm", return_value=False),
@@ -844,6 +859,7 @@ class TestVAELoader(unittest.TestCase):
 
     def test_channels_last_3d_skips_unsupported_platforms(self):
         with (
+            patch.object(vae_loader.current_platform, "is_cpu", return_value=False),
             patch.dict("os.environ", {}, clear=True),
             patch.object(vae_loader.current_platform, "is_cuda", return_value=False),
             patch.object(vae_loader.current_platform, "is_rocm", return_value=False),
@@ -872,6 +888,8 @@ class TestVAELoader(unittest.TestCase):
         )
 
         with (
+            patch.object(wanvae, "_IS_MACA", False),
+            patch.object(wanvae.current_platform, "is_cpu", return_value=False),
             patch.object(wanvae.current_platform, "is_cuda", return_value=False),
             patch.object(wanvae.current_platform, "is_rocm", return_value=False),
             patch.object(wanvae.current_platform, "is_xpu", return_value=False),
@@ -890,6 +908,7 @@ class TestVAELoader(unittest.TestCase):
         )
 
         with (
+            patch.object(wanvae, "_IS_MACA", False),
             patch.object(wanvae.current_platform, "is_cuda", return_value=False),
             patch.object(wanvae.current_platform, "is_rocm", return_value=False),
             patch.object(wanvae.current_platform, "is_xpu", return_value=True),
@@ -908,6 +927,7 @@ class TestVAELoader(unittest.TestCase):
         )
 
         with (
+            patch.object(wanvae, "_IS_MACA", False),
             patch.object(wanvae.current_platform, "is_cuda", return_value=True),
             patch.object(wanvae.current_platform, "is_rocm", return_value=False),
         ):

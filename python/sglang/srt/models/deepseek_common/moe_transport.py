@@ -10,6 +10,7 @@ from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
     _tbo_event,
+    attn_cp_all_gather_into_tensor,
     attn_tp_all_gather,
     attn_tp_all_gather_into_tensor,
     dp_gather_replicate,
@@ -35,7 +36,7 @@ from sglang.srt.layers.moe import (
     should_use_dp_reduce_scatterv,
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
-from sglang.srt.utils import get_bool_env_var, is_hip
+from sglang.srt.utils import get_bool_env_var, is_hip, is_maca
 
 _is_hip = is_hip()
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
@@ -107,7 +108,31 @@ def _attn_tp_all_gather_chunks(
     )
 
 
+_CP_PRE_QUANT_BUF_CACHE: dict = {}
+# Limit packing to the 64K trace's small tail payload. At the larger 3K
+# tail size the extra local copies cost more than the saved collective.
+_CP_TAIL_PACK_MAX_ACTIVATION_BYTES = 80 * 1024
+
+
+def _gather_cp_moe_tail(x_local, meta_parts, x_global):
+    """Exchange INT8 activations and FP32/INT32 routing words in one collective."""
+    x_words = x_local.contiguous().view(torch.int32)
+    payload = torch.cat(
+        (x_words, *(part.contiguous().view(torch.int32) for part in meta_parts)),
+        dim=-1,
+    )
+    gathered = attn_cp_interleave_gather(payload)
+    width = x_words.shape[1]
+    # Keep the expert GEMM's original contiguous INT8 row layout.
+    x_global.view(torch.int32).copy_(gathered[:, :width])
+    return gathered[:, width:].view(torch.float32)
+
+
 class MoeRowTransport(ComputeTransport):
+    pre_quant_input = None
+    precomputed_router_logits = None
+    pre_topk_output = None
+
     def __init__(
         self,
         moe,
@@ -120,6 +145,7 @@ class MoeRowTransport(ComputeTransport):
         use_cp=None,
         moe_gather=None,
         attn_scatter=None,
+        pre_quant_input=None,
     ):
         _use_cp = is_cp_active(forward_batch) if use_cp is None else use_cp
         _use_tp_moe_gather = (
@@ -176,10 +202,183 @@ class MoeRowTransport(ComputeTransport):
             # floating-point rows, so gather the actual normalized BF16 operand;
             # the no-A2A MoE runner performs its own activation quantization.
             hidden_states = hidden_states[1]
+        _pre_quant_out = None
+        _precomputed_router_logits = None
+        _pre_topk_output = None
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
             if moe_a2a_backend.is_none():
-                hidden_states = attn_cp_interleave_gather(hidden_states)
+                _can_cp_pre_route = (
+                    not isinstance(hidden_states, tuple)
+                    and hidden_states.shape[0] > 0
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.is_contiguous()
+                    and not do_shared_local
+                    and getattr(
+                        moe, "_can_cp_pre_quant_and_route", lambda: False
+                    )()
+                )
+                if _can_cp_pre_route:
+                    from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+                    parallel = get_parallel()
+                    cp_size = parallel.attn_cp_size
+                    cp_rank = parallel.attn_cp_rank
+                    local_m, hidden_dim = hidden_states.shape
+                    global_m = local_m * cp_size
+
+                    if pre_quant_input is not None:
+                        x_q_local, x_scale_local = pre_quant_input
+                        if x_scale_local.ndim == 1:
+                            x_scale_local = x_scale_local.unsqueeze(-1)
+                    else:
+                        from sglang.kernels.ops.quantization.int8_kernel import (
+                            per_token_quant_int8,
+                        )
+
+                        x_q_local, x_scale_local = per_token_quant_int8(hidden_states)
+
+                    router_logits_local = moe.gate(hidden_states)
+                    if moe.gate.e_score_correction_bias_vl is not None:
+                        from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
+
+                        _local_ids = input_ids
+                        if (
+                            _local_ids is not None
+                            and _local_ids.shape[0] != local_m
+                            and input_ids_global is not None
+                            and input_ids_global.shape[0] == global_m
+                        ):
+                            _local_ids = input_ids_global[
+                                cp_rank * local_m : (cp_rank + 1) * local_m
+                            ]
+                        elif (
+                            _local_ids is None
+                            and input_ids_global is not None
+                            and input_ids_global.shape[0] == global_m
+                        ):
+                            _local_ids = input_ids_global[
+                                cp_rank * local_m : (cp_rank + 1) * local_m
+                            ]
+                        topk_local = vision_topk(
+                            moe,
+                            router_logits_local,
+                            _local_ids,
+                        )
+                    else:
+                        topk_local = moe.topk(
+                            hidden_states,
+                            router_logits_local,
+                        )
+                    if (
+                        isinstance(topk_local, StandardTopKOutput)
+                        and topk_local.topk_weights.dtype == torch.float32
+                        and topk_local.topk_ids.dtype.itemsize == 4
+                    ):
+                        topk_k = topk_local.topk_weights.shape[1]
+                        ids_dtype = topk_local.topk_ids.dtype
+                        meta_parts = (
+                            x_scale_local,
+                            topk_local.topk_weights,
+                            topk_local.topk_ids.view(torch.float32),
+                        )
+                        _meta_cols = 1 + 2 * topk_k
+                        _buf_key = (
+                            hidden_states.device,
+                            hidden_dim,
+                            _meta_cols,
+                            hidden_states.dtype,
+                        )
+                        _cached = _CP_PRE_QUANT_BUF_CACHE.get(_buf_key)
+                        if _cached is None or _cached[0].shape[0] < global_m:
+                            _cached = (
+                                torch.empty(
+                                    (global_m, hidden_dim),
+                                    dtype=torch.int8,
+                                    device=hidden_states.device,
+                                ),
+                                torch.zeros(
+                                    (global_m, _meta_cols),
+                                    dtype=torch.float32,
+                                    device=hidden_states.device,
+                                ),
+                                torch.empty(
+                                    (global_m, hidden_dim),
+                                    dtype=hidden_states.dtype,
+                                    device=hidden_states.device,
+                                ),
+                            )
+                            _CP_PRE_QUANT_BUF_CACHE[_buf_key] = _cached
+                        x_q_global = _cached[0][:global_m]
+                        out_bf16_global = _cached[2][:global_m]
+                        cp_metadata = getattr(forward_batch, "attn_cp_metadata", None)
+                        if (
+                            x_q_local.numel() <= _CP_TAIL_PACK_MAX_ACTIVATION_BYTES
+                            and x_q_local.dtype == torch.int8
+                            and hidden_dim % 4 == 0
+                            and x_scale_local.dtype == torch.float32
+                            and getattr(cp_metadata, "gather_index", None) is not None
+                            and is_maca()
+                        ):
+                            meta_global = _gather_cp_moe_tail(
+                                x_q_local, meta_parts, x_q_global
+                            )
+                        else:
+                            meta_local = torch.cat(meta_parts, dim=-1)
+                            meta_global = _cached[1][:global_m]
+                            attn_cp_all_gather_into_tensor(
+                                x_q_global, x_q_local.contiguous()
+                            )
+                            attn_cp_all_gather_into_tensor(meta_global, meta_local)
+                        x_scale_global = meta_global[:, :1].contiguous()
+                        topk_weights_global = meta_global[
+                            :, 1 : 1 + topk_k
+                        ].contiguous()
+                        topk_ids_global = (
+                            meta_global[:, 1 + topk_k :].contiguous().view(ids_dtype)
+                        )
+                        _pre_quant_out = (x_q_global, x_scale_global)
+                        _pre_topk_output = StandardTopKOutput(
+                            topk_weights=topk_weights_global,
+                            topk_ids=topk_ids_global,
+                            router_logits=None,
+                        )
+                        hidden_states = out_bf16_global
+                    else:
+                        x_int8_g = attn_cp_interleave_gather(x_q_local)
+                        x_scale_g = attn_cp_interleave_gather(x_scale_local)
+                        router_logits_g = attn_cp_interleave_gather(router_logits_local)
+                        hidden_states = torch.empty(
+                            x_int8_g.shape,
+                            dtype=hidden_states.dtype,
+                            device=x_int8_g.device,
+                        )
+                        _pre_quant_out = (x_int8_g, x_scale_g)
+                        _precomputed_router_logits = router_logits_g
+                elif (
+                    pre_quant_input is not None
+                    and not isinstance(hidden_states, tuple)
+                    and hidden_states.shape[0] > 0
+                ):
+                    x_int8, x_scale = pre_quant_input
+                    if x_scale.ndim == 1:
+                        x_scale = x_scale.unsqueeze(-1)
+                    local_router_logits = moe.gate(hidden_states)
+                    x_int8_g = attn_cp_interleave_gather(x_int8)
+                    x_scale_g = attn_cp_interleave_gather(x_scale)
+                    router_logits_g = attn_cp_interleave_gather(local_router_logits)
+                    # All consumers of hidden_states on this path (shared_experts,
+                    # routed experts, topk) use pre_quant_input / precomputed_router_logits;
+                    # hidden_states itself serves only for shape/dtype/inplace output.
+                    hidden_states = torch.empty(
+                        x_int8_g.shape,
+                        dtype=hidden_states.dtype,
+                        device=x_int8_g.device,
+                    )
+                    _pre_quant_out = (x_int8_g, x_scale_g)
+                    _precomputed_router_logits = router_logits_g
+                else:
+                    hidden_states = attn_cp_interleave_gather(hidden_states)
             else:
                 assert (
                     moe_a2a_backend.is_deepep()
@@ -205,6 +404,17 @@ class MoeRowTransport(ComputeTransport):
             # self_attn has already reduced across attention TP, so these hidden
             # states are replicated and must not be summed by a partial gather.
             dp_gather_replicate(hidden_states, local_hidden_states, forward_batch)
+        elif (
+            pre_quant_input is not None
+            and not _use_tp_attn_a2a_scatter
+            and get_moe_a2a_backend().is_none()
+            and not isinstance(hidden_states, tuple)
+            and hidden_states.shape[0] > 0
+        ):
+            x_int8, x_scale = pre_quant_input
+            if x_scale.ndim == 1:
+                x_scale = x_scale.unsqueeze(-1)
+            _pre_quant_out = (x_int8, x_scale)
         _a2a_scatter_chunks = None
         if _use_tp_attn_a2a_scatter:
             s, r = get_parallel().attn_tp_size, get_parallel().attn_tp_rank
@@ -241,6 +451,9 @@ class MoeRowTransport(ComputeTransport):
             else nullcontext()
         )
         self.input = hidden_states
+        self.pre_quant_input = _pre_quant_out
+        self.precomputed_router_logits = _precomputed_router_logits
+        self.pre_topk_output = _pre_topk_output
         self.input_ids, self.input_ids_global = input_ids, input_ids_global
         self.batch = forward_batch
         self.cp_return_contiguous = cp_return_contiguous
@@ -465,6 +678,9 @@ class OverlappedMoeTransport(ComputeTransport):
     """
 
     is_overlapped = True
+    pre_quant_input = None
+    precomputed_router_logits = None
+    pre_topk_output = None
 
     def __init__(self, moe, hidden_states, batch, subbatch_index, rows):
         self.rows = rows

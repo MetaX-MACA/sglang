@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -486,7 +487,10 @@ class HiCacheController:
         return 0, 1
 
     def _create_sync_groups(self) -> List[torch.distributed.ProcessGroup]:
-        from sglang.srt.distributed.parallel_state import create_custom_parallel_group
+        from sglang.srt.distributed.parallel_state import (
+            create_custom_parallel_group,
+            get_world_group,
+        )
 
         groups: List[torch.distributed.ProcessGroup] = []
         seen_rank_sets = set()
@@ -507,7 +511,11 @@ class HiCacheController:
             seen_rank_sets.add(group_ranks)
             groups.append(
                 create_custom_parallel_group(
-                    group_ranks=list(group_ranks), backend="gloo"
+                    group_ranks=list(group_ranks),
+                    backend="gloo",
+                    # Exchanging CPU rank lists on the default device group can
+                    # initialize a GPU communicator before pipeline transfers.
+                    membership_group=get_world_group().cpu_group,
                 )
             )
         return groups
@@ -1377,6 +1385,25 @@ class HiCacheController:
         return count
 
     def _page_transfer(self, operation: PrefetchOperation) -> int:
+        pipe_store = (
+            envs.SGLANG_HICACHE_MOONCAKE_PIPELINE_READ.get()
+            and self.storage_backend_type == "mooncake"
+            and self.host_memory_mode == "cache"
+            and bool(envs.SGLANG_HICACHE_MOONCAKE_SHARED_READ_DIR.get())
+        )
+        if not pipe_store:
+            return self._page_transfer_batches(operation)
+        try:
+            return self._page_transfer_batches(operation, pipe_store=True)
+        finally:
+            self.storage_backend.finish_shared_read_pipeline()
+
+    def _prefetch_context(self, operation: PrefetchOperation) -> dict:
+        return {"request_id": operation.request_id}
+
+    def _page_transfer_batches(
+        self, operation: PrefetchOperation, *, pipe_store: bool = False
+    ) -> int:
         # Transfer batch by batch
         prefix_keys = operation.prefix_keys
         kv_derived_transfers = [
@@ -1384,19 +1411,35 @@ class HiCacheController:
             for transfer in getattr(operation, "pool_transfers", None) or []
             if transfer.indices_from_pool == PoolName.KV
         ]
+        cp_batches = None
+        if (
+            len(kv_derived_transfers) == 1
+            and kv_derived_transfers[0].name == PoolName.INDEXER
+            and self.storage_backend_type == "mooncake"
+            and getattr(self.storage_backend, "cp_reader", None) is not None
+            and not self.storage_backend.cp_read_failed
+        ):
+            # The CP reader owns lookahead and cancellation voting. Even a
+            # locally terminated rank must participate until the vote resolves.
+            cp_batches = self.storage_backend.read_cp_batches(
+                operation, self.storage_stop_event, self._prefetch_context(operation)
+            )
+
         all_success = True
         completed_pages = 0
         for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
             # When an error is occurred, we should keep looping and produce the same number of
             # PrefetchAck as other ranks do, because prefetch_sync_thread (i.e. consumer of
             # prefetch_sync_queue) perform reduce on the results.  This is so tricky.
-            # The stop event ends the backend reads the same way: the remaining
-            # acks still go out, carrying what completed.
-            if all_success and (
+            if cp_batches is not None:
+                # Keep emitting the same prefix after a miss, cancellation or
+                # protocol error so all ranks participate in every reduction.
+                completed_pages += next(cp_batches, 0)
+            elif all_success and (
                 operation.is_terminated() or self.storage_stop_event.is_set()
             ):
                 all_success = False
-            if all_success:
+            elif all_success:
                 batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
                 batch_host_indices = operation.host_indices[
                     i * self.page_size : (i + len(batch_hashes)) * self.page_size
@@ -1405,6 +1448,20 @@ class HiCacheController:
                 # Get one batch token, and update the completed_tokens if succeed
                 extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
 
+                pipeline_args = {}
+                if pipe_store:
+                    pipeline_args["shared_batch_id"] = i // STORAGE_BATCH_SIZE
+                    next_start = i + STORAGE_BATCH_SIZE
+                    next_end = min(
+                        next_start + STORAGE_BATCH_SIZE, len(operation.hash_value)
+                    )
+                    if next_start < next_end:
+                        pipeline_args["next_shared_batch"] = (
+                            operation.hash_value[next_start:next_end],
+                            operation.host_indices[
+                                next_start * self.page_size : next_end * self.page_size
+                            ],
+                        )
                 try:
                     hit_pages = self._page_transfer_kv_batch(
                         operation,
@@ -1412,6 +1469,7 @@ class HiCacheController:
                         batch_host_indices,
                         extra_info,
                         kv_derived_transfers,
+                        **pipeline_args,
                     )
                 except Exception:
                     logger.exception(
@@ -1440,6 +1498,9 @@ class HiCacheController:
         batch_host_indices: torch.Tensor,
         extra_info: HiCacheStorageExtraInfo,
         kv_derived_transfers: List[PoolTransfer],
+        *,
+        shared_batch_id: Optional[int] = None,
+        next_shared_batch: Optional[tuple[list[str], torch.Tensor]] = None,
     ) -> int:
         """Read a single batch from KV and KV-derived pools (e.g. indexer pool).
 
@@ -1448,6 +1509,38 @@ class HiCacheController:
 
         Here, "batch" means a single unit of L3 read, not a "batch" in model forward.
         """
+        if (
+            (
+                envs.SGLANG_HICACHE_MOONCAKE_COMBINE_READ.get()
+                or envs.SGLANG_HICACHE_MOONCAKE_SHARED_READ_DIR.get()
+            )
+            and self.storage_backend_type == "mooncake"
+            and len(kv_derived_transfers) == 1
+            and kv_derived_transfers[0].name == PoolName.INDEXER
+        ):
+            hits = self.storage_backend.try_batch_get_mla_and_index(
+                batch_hashes,
+                batch_host_indices,
+                request_id=operation.request_id,
+                shared_batch_id=shared_batch_id,
+                next_shared_batch=next_shared_batch,
+                is_terminated=lambda: (
+                    operation.is_terminated() or self.storage_stop_event.is_set()
+                ),
+                extra_info=extra_info,
+            )
+            if hits is not None:
+                first_miss = next(
+                    (i for i, hit in enumerate(hits) if not hit), len(hits)
+                )
+                if first_miss < len(hits):
+                    logger.warning(
+                        "Prefetch operation %s failed to retrieve MLA or DSA page %s.",
+                        operation.request_id,
+                        batch_hashes[first_miss],
+                    )
+                return first_miss
+
         # Read from KV pool.
         kv_hits = self.page_get_func(
             operation, batch_hashes, batch_host_indices, extra_info

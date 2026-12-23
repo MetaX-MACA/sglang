@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Config for convrot_int8: online or serialized ConvRot INT8 on the JIT ops or comfy_kitchen.
 
-Both backends implement the same quantization (arXiv:2512.03673): group-wise
+On MACA, serialized layers prefer comfy_kitchen and fall back to MACA for H256.
+
+The CUDA backends implement the same quantization (arXiv:2512.03673): group-wise
 regular Hadamard rotation, per-row dynamic INT8 activations and per-output-
 channel INT8 weights, with interchangeable weight and scale tensors. ``auto``
 picks SGLang's JIT-compiled fused ``convrot_int8`` ops where they build and run
@@ -37,6 +39,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 
@@ -44,6 +47,7 @@ logger = init_logger(__name__)
 
 COMFY_KITCHEN = "comfy_kitchen"
 JIT = "jit"
+MACA = "maca"  # Auto-selected for serialized H256 layers only.
 BACKENDS = ("auto", COMFY_KITCHEN, JIT)
 # Group widths each backend's kernels are instantiated for.
 BACKEND_GROUP_SIZES = {COMFY_KITCHEN: (16, 64, 256), JIT: JIT_GROUP_SIZES}
@@ -155,6 +159,7 @@ class ConvRotInt8Config(QuantizationConfig):
         self.selected_by_backend: dict[str, list[str]] = {
             COMFY_KITCHEN: [],
             JIT: [],
+            MACA: [],
         }
         self.skipped: list[str] = []
         self._processed = 0
@@ -193,6 +198,17 @@ class ConvRotInt8Config(QuantizationConfig):
         is never substituted."""
         group_size = self.group_size if group_size is None else group_size
         if self.backend == "auto":
+            if self.is_checkpoint_int8_serialized and current_platform.is_maca():
+                if (
+                    group_size in BACKEND_GROUP_SIZES[COMFY_KITCHEN]
+                    and _comfy_kitchen_available()
+                ):
+                    return COMFY_KITCHEN
+                if group_size != 256:
+                    raise ValueError(
+                        f"MACA ConvRot requires H256 without comfy_kitchen, got {group_size}"
+                    )
+                return MACA
             if group_size in BACKEND_GROUP_SIZES[JIT] and _jit_available():
                 return JIT
             if group_size in BACKEND_GROUP_SIZES[COMFY_KITCHEN]:
@@ -249,6 +265,12 @@ class ConvRotInt8Config(QuantizationConfig):
     ) -> QuantizeMethodBase:
         self.selected.append(prefix)
         self.selected_by_backend[backend].append(prefix)
+        if backend == MACA:
+            from sglang.multimodal_gen.runtime.layers.quantization.minimax_h3_convrot import (
+                ConvRotLinearMethod,
+            )
+
+            return ConvRotLinearMethod(self, group_size)
         if backend == JIT:
             from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
                 ConvRotInt8JitLinearMethod,
@@ -351,10 +373,11 @@ class ConvRotInt8Config(QuantizationConfig):
         if self._processed == len(self.selected) - len(self.selected_embeddings):
             logger.info(
                 "convrot_int8: loaded %d serialized INT8 linear layers "
-                "(jit %d, comfy_kitchen %d)",
+                "(jit %d, comfy_kitchen %d, maca %d)",
                 self._processed,
                 len(self.selected_by_backend[JIT]),
                 len(self.selected_by_backend[COMFY_KITCHEN]),
+                len(self.selected_by_backend[MACA]),
             )
 
     def quantizes_embedding(self, prefix: str) -> bool:

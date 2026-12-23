@@ -17,6 +17,13 @@ def _glm5_next_overrides(server_args: Any, hf_config: Any) -> dict:
 
     cfg = resolving_view(server_args)
     overrides: Dict[str, Any] = {}
+    # Decode can reuse the target KV prefix, but always takes the current
+    # KDA state from prefill, including when the prefix is a complete hit.
+    if (
+        getattr(cfg, "speculative_dspark_pd_draft_kv_source", None) == "random"
+        and cfg.disaggregation_mode == "decode"
+    ):
+        overrides["decode_state_free_radix_default"] = True
     if cfg.mamba_full_memory_ratio is None:
         overrides["mamba_full_memory_ratio"] = 0.25
     # Replaces the extra_buffer pick "auto" would make, where the lazy variant

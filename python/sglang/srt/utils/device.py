@@ -23,6 +23,7 @@ import os
 import platform
 import re
 import subprocess
+import threading
 from collections import defaultdict
 from contextlib import contextmanager
 from ctypes import byref
@@ -618,11 +619,73 @@ def is_pin_memory_available(device=None) -> bool:
     return current_platform.is_pin_memory_available(device)
 
 
+_ASYNC_H2D_CHUNK_SLOTS = 16
+_ASYNC_H2D_NUM_CHUNKS = 4
+_ASYNC_H2D_RING_SLOTS = _ASYNC_H2D_CHUNK_SLOTS * _ASYNC_H2D_NUM_CHUNKS
+_ASYNC_H2D_MAX_ELEMS = 4096
+_ASYNC_H2D_TLS = threading.local()
+
+
 def async_h2d(args: List, *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    """A host list on ``device``; staged in pinned memory so the copy is enqueued
-    on the current stream instead of synchronizing like a pageable copy."""
-    pin = is_pin_memory_available(device)
-    return torch.tensor(args, dtype=dtype, pin_memory=pin).to(device, non_blocking=pin)
+    """A host list on ``device``; staged in a pre-allocated pinned ring buffer so
+    the copy is enqueued asynchronously without per-call pinned host allocations."""
+    dev = torch.device(device)
+    pin = is_pin_memory_available(dev)
+    if not pin or dev.type != "cuda" or torch.cuda.is_current_stream_capturing():
+        return torch.tensor(args, dtype=dtype, pin_memory=pin).to(
+            dev, non_blocking=pin
+        )
+
+    cpu_tmp = torch.as_tensor(args, dtype=dtype)
+    if cpu_tmp.device.type != "cpu":
+        return cpu_tmp.to(dev, dtype=dtype, non_blocking=True)
+    numel = cpu_tmp.numel()
+    if numel == 0 or numel > _ASYNC_H2D_MAX_ELEMS:
+        return torch.tensor(args, dtype=dtype, pin_memory=pin).to(
+            dev, non_blocking=pin
+        )
+
+    rings = getattr(_ASYNC_H2D_TLS, "rings", None)
+    if rings is None:
+        rings = {}
+        _ASYNC_H2D_TLS.rings = rings
+
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    stream = torch.cuda.current_stream(dev_idx)
+    # Key by stream so chunk-boundary event ordering holds strictly per stream.
+    key = (dev_idx, stream.cuda_stream, dtype)
+    entry = rings.get(key)
+    if entry is None:
+        bufs = [
+            torch.empty((_ASYNC_H2D_MAX_ELEMS,), dtype=dtype, pin_memory=True)
+            for _ in range(_ASYNC_H2D_RING_SLOTS)
+        ]
+        events: List[Optional[torch.cuda.Event]] = [None] * _ASYNC_H2D_NUM_CHUNKS
+        entry = [bufs, events, 0]
+        rings[key] = entry
+
+    bufs, events, idx = entry
+    chunk = idx // _ASYNC_H2D_CHUNK_SLOTS
+    in_chunk = idx % _ASYNC_H2D_CHUNK_SLOTS
+    if in_chunk == 0:
+        ev = events[chunk]
+        if ev is not None and not ev.query():
+            ev.synchronize()
+
+    staged = bufs[idx][:numel].view(cpu_tmp.shape)
+    staged.copy_(cpu_tmp)
+
+    dst = torch.empty(cpu_tmp.shape, dtype=dtype, device=dev)
+    dst.copy_(staged, non_blocking=True)
+
+    if in_chunk == _ASYNC_H2D_CHUNK_SLOTS - 1:
+        ev = events[chunk]
+        if ev is None:
+            ev = torch.cuda.Event()
+            events[chunk] = ev
+        ev.record(stream)
+    entry[2] = (idx + 1) % _ASYNC_H2D_RING_SLOTS
+    return dst
 
 
 def async_h2d_stack(

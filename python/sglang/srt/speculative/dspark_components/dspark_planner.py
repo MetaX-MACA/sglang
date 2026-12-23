@@ -909,6 +909,9 @@ def alloc_verify_window(
     )
     if positions_2d is None:
         positions_2d = prefix_lens.unsqueeze(1) + block_pos_offsets
+    max_pos = getattr(getattr(model_runner, "model_config", None), "context_len", None)
+    if max_pos is not None and max_pos > 0:
+        positions_2d = positions_2d.clamp(0, max_pos - 1)
     verify_cache_loc = plan.write_virtual
     return VerifyWindow(
         positions_2d=positions_2d,

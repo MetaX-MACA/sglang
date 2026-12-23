@@ -32,6 +32,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.device import is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -61,7 +62,36 @@ class RetractionBackup(NamedTuple):
 
 
 def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
-    return (kv_indices[::page_size] // page_size).cpu().numpy()
+    pages = kv_indices[::page_size] // page_size
+    if (
+        not pages.is_cuda
+        or pages.numel() == 0
+        or not is_pin_memory_available(pages.device)
+    ):
+        return pages.cpu().numpy()
+    host = torch.empty(pages.shape, dtype=pages.dtype, pin_memory=True)
+    stream = torch.cuda.current_stream(pages.device)
+    host.copy_(pages, non_blocking=True)
+    pages.record_stream(stream)
+    ev = torch.cuda.Event()
+    ev.record(stream)
+    ev.synchronize()
+    return host.numpy().copy()
+
+
+def kv_to_page_indices_async(
+    kv_indices: torch.Tensor,
+    page_size: int,
+    dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    pages = kv_indices[::page_size] // page_size
+    if dtype is not None and pages.dtype != dtype:
+        pages = pages.to(dtype)
+    if not pages.is_cuda:
+        return pages
+    host_buf = torch.empty(pages.shape, dtype=pages.dtype, pin_memory=True)
+    host_buf.copy_(pages, non_blocking=True)
+    return host_buf
 
 
 def suffix_page_indices(
@@ -78,6 +108,19 @@ def suffix_page_indices(
     rows point at different physical pages.
     """
     return kv_to_page_indices(req_to_token[req_pool_idx, prefix_len:seq_len], page_size)
+
+
+def suffix_page_indices_async(
+    req_to_token: torch.Tensor,
+    req_pool_idx: int,
+    prefix_len: int,
+    seq_len: int,
+    page_size: int,
+    dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    return kv_to_page_indices_async(
+        req_to_token[req_pool_idx, prefix_len:seq_len], page_size, dtype=dtype
+    )
 
 
 def kv_to_page_num(num_kv_indices: int, page_size: int):

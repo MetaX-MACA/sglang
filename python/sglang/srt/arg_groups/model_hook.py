@@ -21,6 +21,7 @@ from sglang.srt.arg_groups.model_overrides.gemma4 import gemma4_attention_backen
 from sglang.srt.arg_groups.overrides import (
     _deepseek_moe_quant_resolution,
     _deepseek_spec_moe_resolution,
+    _dsa_index_cache_dtype_default,
     _dsa_kv_cache_dtype_default,
     _dsa_split_backend_resolution,
     _enforce_disable_allreduce_fusion,
@@ -285,6 +286,8 @@ def handle_model_specific_adjustments(server_args: Any):
         "Glm5NextForConditionalGeneration",
         "HYV4ForCausalLM",
         "HYV4ForCausalLMNextN",
+        "HYV4VLForConditionalGeneration",
+        "HYV4FlashForConditionalGeneration",
         "LongcatFlashForCausalLM",
         "Dots3NoteForCausalLM",
         "Xing4_0ForCausalLM",
@@ -354,10 +357,12 @@ def handle_model_specific_adjustments(server_args: Any):
                 major, _ = torch.cuda.get_device_capability()
 
                 run_post_process_pass(server_args, _dsa_kv_cache_dtype_default)
+                run_post_process_pass(server_args, _dsa_index_cache_dtype_default)
                 run_post_process_pass(server_args, _dsa_split_backend_resolution)
 
             elif get_platform().is_xpu:
                 run_post_process_pass(server_args, _dsa_kv_cache_dtype_default)
+                run_post_process_pass(server_args, _dsa_index_cache_dtype_default)
                 run_post_process_pass(server_args, _dsa_split_backend_resolution)
                 # Disable fused topk (requires sgl-kernel ops not available on XPU)
                 if (

@@ -69,6 +69,7 @@ from sglang.srt.utils import (
     freeze_gc,
     kill_itself_when_parent_died,
 )
+from sglang.srt.utils.byte_level import ByteLevelRecovery
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.network import get_zmq_socket
 from sglang.srt.utils.patch_tokenizer import decode_without_hf_kwargs
@@ -79,6 +80,8 @@ logger = logging.getLogger(__name__)
 
 class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
     """DetokenizerManager is a process that detokenizes the token ids."""
+
+    byte_recovery: ByteLevelRecovery | None = None
 
     def __init__(
         self,
@@ -122,6 +125,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 revision=get_model().revision,
                 tokenizer_backend=get_serving().tokenizer_backend,
             )
+            self.byte_recovery = ByteLevelRecovery.create(self.tokenizer)
             try:
                 self.vocab_size = len(self.tokenizer)
             except TypeError:
@@ -286,6 +290,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 s = self.detokenize_state_table.start(
                     rid=rid, header=header, vocab_size=vocab_size
                 )
+                if self.byte_recovery is not None:
+                    # A partial prompt byte must not swallow the first output byte.
+                    s.surr_offset = s.read_offset
             elif (s := self.detokenize_state_table.get(rid)) is None:
                 logger.warning(
                     f"Dropped the text of an output for {rid=}, which has no detokenize "
@@ -359,6 +366,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 self.detokenize_state_table.release(recv_obj.rids[i])
             output_strs.append(
                 s.step(
+                    byte_recovery=self.byte_recovery,
                     read_text=read_texts[i],
                     surr_text=surr_texts[i],
                     finished_reason=finished_reason,

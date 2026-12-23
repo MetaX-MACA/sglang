@@ -343,7 +343,7 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
         dispatch_output: DeepEPLLDispatchOutput,
     ) -> torch.Tensor:
         hidden_states, hidden_scales, topk_ids, _, masked_m, expected_m = (
-            dispatch_output
+            dispatch_output[:6]
         )
 
         if hidden_scales is None:

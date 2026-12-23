@@ -44,6 +44,7 @@ from torch.distributed import ProcessGroup
 
 import sglang.multimodal_gen.envs as envs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_maca
 
 from .group_coordinator import (
     GroupCoordinator,
@@ -248,7 +249,9 @@ def init_parallel_group_coordinator(
             local_rank=local_rank,
             torch_distributed_backend=backend,
             use_device_communicator=parallel_mode != "tensor",
-            use_srt_custom_allreduce=parallel_mode == "tensor",
+            # CUDA-compatible runtimes such as MetaX do not ship SGLang's
+            # custom all-reduce extension.
+            use_srt_custom_allreduce=parallel_mode == "tensor" and not is_maca(),
             group_name=group_name,
         )
 
@@ -564,6 +567,19 @@ def initialize_model_parallel(
                 backend=backend,
                 parallel_mode="replica",
             )
+
+    # A pure CFG x Ulysses replica already owns the joint communicator.
+    if (
+        classifier_free_guidance_degree > 1
+        and sequence_parallel_degree > 1
+        and ring_degree == tensor_parallel_degree == pipeline_parallel_degree == 1
+        and _REPLICA.world_size == classifier_free_guidance_degree * sequence_parallel_degree
+        and os.getenv("SGLANG_LTX2_REFINEMENT_SP_OVER_CFG") == "1"
+    ):
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if current_platform.is_maca():
+            _CFG_SP = SequenceParallelGroupCoordinator.over_group(_REPLICA, _SP.ring_group)
 
     global _ENCODER_DP
     assert _ENCODER_DP is None, "encoder data parallel group is already initialized"

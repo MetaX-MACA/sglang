@@ -1,9 +1,14 @@
+import gc
+import os
 from collections.abc import Callable
 
+import numpy as np
 import torch
 from diffusers.video_processor import VideoProcessor
 
+from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.distributed import (
+    get_decode_parallel_world_size,
     get_local_torch_device,
     get_replica_group,
     model_parallel_is_initialized,
@@ -22,6 +27,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding i
     can_encode_while_decoding,
     streamed_video_output_path,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
@@ -109,7 +115,50 @@ class LTX2AVDecodingStage(DecodingStage):
             latents, server_args, vae=module
         )
 
-    def _postprocess_video(self, video: torch.Tensor):
+    def _postprocess_video(
+        self,
+        video: torch.Tensor,
+        batch: Req | None = None,
+        server_args: ServerArgs | None = None,
+    ) -> np.ndarray:
+        if batch is not None and server_args is not None and video.shape[0] == 1:
+            # The worker encodes and discards the array for a file-only MP4.
+            # Other consumers retain the original singleton postprocess contract.
+            frames = video[0].permute(1, 0, 2, 3)
+            processor = self.video_processor
+            if (
+                video.device.type == "cuda"
+                and current_platform.is_maca()
+                and video.shape[1] == 3
+                and video.dtype in (torch.bfloat16, torch.float32)
+                and batch.save_output
+                and batch.return_file_paths_only
+                and not batch.return_raw_frames
+                and not batch.return_frames
+                and not batch.return_trajectory_decoded
+                and not batch.enable_frame_interpolation
+                and not batch.enable_upscaling
+                and not batch.use_diffusion_decoder
+                and not server_args.comfyui_mode
+                and batch.data_type == DataType.VIDEO
+                and (batch.output_file_name or "").lower().endswith(".mp4")
+                and not (batch.extra and "dynamic_batch_output_paths" in batch.extra)
+                and type(processor) is VideoProcessor
+                and not {
+                    "postprocess_video",
+                    "postprocess",
+                    "denormalize",
+                    "_denormalize_conditionally",
+                    "pt_to_numpy",
+                }.intersection(vars(processor))
+            ):
+                logger.info_once(
+                    "Packing LTX-2 file-only MP4 frames to RGB8 on MetaX "
+                    "(shape=%s, dtype=%s)",
+                    tuple(video.shape),
+                    video.dtype,
+                )
+                return self._postprocess_rgb8(frames)
         if not video.is_cuda:
             return self.video_processor.postprocess_video(video, output_type="np")
         batch_size, channels, num_frames, height, width = video.shape
@@ -146,6 +195,24 @@ class LTX2AVDecodingStage(DecodingStage):
             return self.video_processor.postprocess_video(video.cpu(), output_type="np")
         stream.synchronize()
         return host.numpy()
+
+    def _postprocess_rgb8(self, frames: torch.Tensor) -> np.ndarray:
+        """Return one host batch in the file writer's contiguous THWC layout."""
+        count, channels, height, width = frames.shape
+        output = torch.empty(
+            (1, count, height, width, channels), dtype=torch.uint8, device="cpu"
+        )
+        # Bound each float32 conversion to about 64 MiB at common resolutions.
+        frames_per_chunk = max(1, (64 << 20) // (height * width * channels * 4))
+        for start in range(0, count, frames_per_chunk):
+            stop = min(count, start + frames_per_chunk)
+            normalized = self.video_processor.postprocess(
+                frames[start:stop], output_type="pt"
+            )
+            # Match _sample_to_uint8_frames' float32 multiply and truncation.
+            rgb = (normalized.float().clamp(0, 1) * 255).to(torch.uint8)
+            output[0, start:stop].copy_(rgb.permute(0, 2, 3, 1).contiguous())
+        return output.numpy()
 
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         self.load_model()
@@ -199,7 +266,7 @@ class LTX2AVDecodingStage(DecodingStage):
             or not model_parallel_is_initialized()
             or get_replica_group().rank_in_group == 0
         ):
-            output_batch.output = self._postprocess_video(video)
+            output_batch.output = self._postprocess_video(video, batch, server_args)
         if not audio_first:
             self._decode_audio(batch, server_args, output_batch)
         return output_batch
@@ -210,6 +277,29 @@ class LTX2AVDecodingStage(DecodingStage):
         server_args: ServerArgs,
         on_frames: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
+        # Release cached denoising activations before the convolution library
+        # allocates workspaces outside the torch allocator on MACA.
+        decode_world_size = (
+            get_decode_parallel_world_size() if model_parallel_is_initialized() else 1
+        )
+        if (
+            current_platform.is_maca()
+            and torch.cuda.is_available()
+            and (
+                decode_world_size > 1
+                or os.environ.get("SGLANG_DECODE_MEM_RELEASE", "0") == "1"
+            )
+        ):
+            free_before, _ = torch.cuda.mem_get_info()
+            gc.collect(0)
+            torch.cuda.empty_cache()
+            free_after, _ = torch.cuda.mem_get_info()
+            logger.info(
+                "LTX2 decode memory release: world_size=%d free=%.2f -> %.2f GiB",
+                decode_world_size,
+                free_before / 2**30,
+                free_after / 2**30,
+            )
         vae_dtype = resolve_decode_precision(server_args, "vae")
         vae_autocast_enabled = autocast_enabled(vae_dtype, server_args.disable_autocast)
 

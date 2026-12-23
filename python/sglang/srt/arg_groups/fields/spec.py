@@ -76,6 +76,18 @@ class Spec(msgspec.Struct):
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",
     ] = 2048
+    speculative_dfly_block_size: A[
+        Optional[int],
+        "DFLY only. Block size (verify window length: the bonus token plus the drafts). Sets --speculative-num-draft-tokens. Omit to read it from the checkpoint config, else 6.",
+    ] = None
+    speculative_dspark_pd_draft_kv_source: A[
+        Optional[str],
+        Arg(
+            choices=["random"],
+            help="GLM5-Next Mooncake PD only. Set random on both roles to seed "
+            "a private sliding draft KV on decode. Prefill runs the target only.",
+        ),
+    ] = None
     speculative_dspark_block_size: A[
         Optional[int],
         "DSPARK only. Draft block size gamma (number of proposed draft tokens). The verify window is gamma + 1, so this sets --speculative-num-draft-tokens = gamma + 1. Omit to auto-infer gamma from the draft checkpoint block_size.",
@@ -171,15 +183,16 @@ class Spec(msgspec.Struct):
             "target lm_head; the weight is quantized once and cached (about one extra "
             "byte per lm_head parameter). 'fp8' runs torch._scaled_mm and requires "
             "gfx95x; 'mxfp8' runs FlashInfer's CuTe DSL mm_mxfp8 and requires "
-            "Blackwell. Target verify logits are unaffected. Default keeps the "
+            "Blackwell; 'int8' runs symmetric per-channel W8A8 cutlass_scaled_mm and "
+            "requires MACA. Target verify logits are unaffected. Default keeps the "
             "lm_head's own dtype.",
-            choices=["fp8", "mxfp8"],
+            choices=["fp8", "mxfp8", "int8"],
             resolvable=True,
         ),
     ] = None
     speculative_draft_window_size: A[
         Optional[int],
-        "Sliding window size for the draft model. Honored by Llama EAGLE-3 (`LlamaForCausalLMEagle3`), DFLASH, and the built-in EAGLE/MTP draft-decode path on the Triton and FlashInfer draft backends; other EAGLE-3 backends (e.g. MLA-based drafters) silently ignore it. For Llama EAGLE-3, the drafter only attends to the most recent N keys (verifier hidden states + its own outputs); the verifier is unaffected. For DFLASH, the draft worker keeps a recent target-token window in its local KV cache (paged backends may retain up to one extra page on the left for alignment). For the built-in EAGLE/MTP draft, each draft-decode step attends to a --speculative-draft-sink-size sink plus the most recent N tokens, leaving the target verify pass unchanged; it is ignored (with a warning) if the draft model has a native sliding window of its own. Default is full attention/context.",
+        "Sliding window size for the draft model. Required on decode for GLM DSpark PD with random draft KV. Honored by Llama EAGLE-3 (`LlamaForCausalLMEagle3`), DFLASH, and the built-in EAGLE/MTP draft-decode path on the Triton and FlashInfer draft backends; other EAGLE-3 backends (e.g. MLA-based drafters) silently ignore it. For Llama EAGLE-3, the drafter only attends to the most recent N keys (verifier hidden states + its own outputs); the verifier is unaffected. For DFLASH, the draft worker keeps a recent target-token window in its local KV cache (paged backends may retain up to one extra page on the left for alignment). For the built-in EAGLE/MTP draft, each draft-decode step attends to a --speculative-draft-sink-size sink plus the most recent N tokens, leaving the target verify pass unchanged; it is ignored (with a warning) if the draft model has a native sliding window of its own. Default is full attention/context.",
     ] = None
     speculative_dflash_draft_kv_ring: A[
         bool,

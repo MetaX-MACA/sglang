@@ -106,6 +106,27 @@ def test_npu_fused_scale_shift_accepts_broadcast_modulation_shapes():
     )
 
 
+def test_glm_image_packs_token_features():
+    """The token-based encoder splits one packed tensor at image boundaries."""
+    tokens = torch.arange(15).reshape(5, 3)
+    features = SimpleNamespace(pooler_output=tokens.split([2, 3]))
+    torch.testing.assert_close(glm_stage._prepare_image_features(features), tokens)
+
+
+def test_glm_image_preserves_spatial_features_per_image():
+    """Merging channels makes the VQ encoder iterate over channels as images."""
+    images = [torch.zeros(3, 2, 4), torch.ones(3, 2, 4)]
+    features = SimpleNamespace(pooler_output=images)
+    actual = glm_stage._prepare_image_features(features)
+    assert isinstance(actual, list)
+    torch.testing.assert_close(actual, images)
+
+
+def test_glm_image_passes_through_tensor_features():
+    tokens = torch.arange(6).reshape(2, 3)
+    assert glm_stage._prepare_image_features(tokens) is tokens
+
+
 def test_ar_stage_generates_one_prior_per_requested_output():
     stage = _RecordingGlmImageAR()
     batch = SimpleNamespace(

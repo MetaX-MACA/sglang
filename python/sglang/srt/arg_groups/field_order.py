@@ -94,6 +94,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_kv_cache_sharding",
     "enable_dp_attention_local_control_broadcast",
     "enable_dp_lm_head",
+    "lm_head_tp_size",
     "enable_tp_lm_head_all_to_all",
     "enable_attn_tp_input_scattered",
     "enable_shared_experts_attn_tp",
@@ -572,5 +573,7 @@ POSITIONAL_FIELD_ORDER = (
     "gc_freeze_on_idle_secs",
     "enable_dsa_fp4_indexer",
     "kda_dwdp_size",
+    "speculative_dfly_block_size",
+    "speculative_dspark_pd_draft_kv_source",
 )
 # fmt: on

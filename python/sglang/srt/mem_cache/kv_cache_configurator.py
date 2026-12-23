@@ -71,10 +71,12 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+from sglang.srt.mem_cache.index_key_cache import IndexPoolTail
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     HybridLinearKVPool,
     HybridReqToTokenPool,
+    IndexPoolDSATokenToKVPool,
     KVCache,
     MHATokenToKVPool,
     MHATokenToKVPoolMXFP8,
@@ -137,6 +139,20 @@ from sglang.srt.utils.device import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _get_index_pool_layers(kvc: KVCacheConfigurator) -> Optional[list[int]]:
+    """Global IDs of this pipeline stage's layers with grouped index keys."""
+    config = kvc.model_config.hf_config
+    if getattr(config, "model_type", None) != "hy_v4_flash":
+        return None
+    from sglang.srt.configs.hy_v4_flash import SPARSE_ATTENTION
+
+    return [
+        i
+        for i in range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
+        if config.text_config.layer_types[i] == SPARSE_ATTENTION
+    ]
 
 
 def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
@@ -211,6 +227,13 @@ def _pd_prefill_skips_mamba_spec_state() -> bool:
     )
 
 
+def _dspark_pd_decode() -> bool:
+    return (
+        get_spec().speculative_dspark_pd_draft_kv_source == "random"
+        and get_disagg().disaggregation_mode == "decode"
+    )
+
+
 def unified_fp8_for_dsv4_pool(*, is_draft_worker: bool, spec_algorithm) -> bool:
     """Per-pool fp8 layout. DSpark draft writers scatter bf16, so that pool
     stays a bf16 ring; MTP/EAGLE NextN follows the env."""
@@ -255,6 +278,9 @@ def mm_runtime_reservation_gb(
 MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO = 3
 MAMBA_CACHE_BASE_RATIO_DROP_ON_SKIP = 1
 MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_BUFFER = 1
+
+MIN_DEFAULT_MAX_RUNNING_REQUESTS = 2048
+MAX_AUTO_RUNNING_REQUESTS = 4096
 
 
 def _pp_local_per_request_bytes(
@@ -1909,6 +1935,7 @@ class KVCacheConfigurator:
                 )
         elif self.use_mla_backend and self.is_hybrid_swa:
             token_to_kv_pool = self._build_hybrid_mla_swa_kv_pool(
+                max_running_requests=req_to_token_pool.req_to_token.shape[0],
                 full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                 swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
                 is_dsa_model=is_dsa_model,
@@ -2514,6 +2541,14 @@ class KVCacheConfigurator:
             PoolCls = LayerSplitDSATokenToKVPool
             pool_kwargs["layer_shard_rank"] = dsa_cp_layer_shard_rank
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
+        elif (layers := _get_index_pool_layers(self)) is not None:
+            PoolCls = IndexPoolDSATokenToKVPool
+            pool_kwargs.update(
+                index_pool_layers=layers,
+                index_pool_ratio=(
+                    self.model_config.hf_config.text_config.compressed_indexer_compress_ratio
+                ),
+            )
         else:
             PoolCls = dsa_pool_class
         if self.loc_space_scale > 1:
@@ -2557,6 +2592,7 @@ class KVCacheConfigurator:
     def _build_hybrid_mla_swa_kv_pool(
         self,
         *,
+        max_running_requests: int,
         full_max_total_num_tokens: int,
         swa_max_total_num_tokens: int,
         is_dsa_model: bool,
@@ -2589,6 +2625,16 @@ class KVCacheConfigurator:
                 ),
                 use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             )
+            if (layers := _get_index_pool_layers(self)) is not None:
+                full_pool_class = IndexPoolDSATokenToKVPool
+                full_pool_kwargs.update(
+                    index_pool_layers=layers,
+                    index_pool_ratio=(
+                        self.model_config.hf_config.text_config.compressed_indexer_compress_ratio
+                    ),
+                    max_running_requests=max_running_requests,
+                    tail_extra_slots=max_speculative_num_draft_tokens() or 0,
+                )
 
         return SWAKVPool(
             size=full_max_total_num_tokens,
@@ -2946,6 +2992,9 @@ class KVCacheConfigurator:
                 qsa_token_topk=qsa_profile.budget,
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
+                qsa_dcp_size=(
+                    1 if self.is_draft_worker else get_parallel().attn_dcp_size
+                ),
             )
         if self.modelslim_cache_layout is not None:
             full_pool_class = partial(
@@ -2975,8 +3024,62 @@ class KVCacheConfigurator:
         )
         return token_to_kv_pool
 
+    def _dspark_pd_slots(self) -> int:
+        # GLM state-free decode has one live KDA slot per request. Use the same
+        # per-rank cap as resolve_max_num_reqs before the token budget is known.
+        schedule = get_schedule()
+        running = max(1, schedule.max_running_requests // self.attn_dp_size)
+        active = min(running, schedule.max_mamba_cache_size)
+        return self._req_pool_rows(active) + self._req_pool_pre_alloc_size()
+
+    def _dspark_pd_kv_ring_bytes(self) -> int:
+        from sglang.srt.speculative.dspark_components.dspark_pd_layout import (
+            ring_storage_bytes,
+            ring_stride,
+        )
+
+        cell = self.dflash_draft_cell_size_per_token
+        if (
+            not cell
+            or self.dflash_draft_loc_space_scale != 1
+            or self.hybrid_kda_config is None
+        ):
+            raise ValueError(
+                "GLM DSpark PD requires KDA and a resolved dense draft KV layout."
+            )
+        draft = self.spec_aux_config.draft_model_config
+        page_size = self.pool_page_size
+        spec = get_spec()
+        stride = ring_stride(
+            spec.speculative_draft_window_size,
+            spec.speculative_num_draft_tokens,
+            page_size,
+        )
+        slots = self._dspark_pd_slots()
+        reserved = ring_storage_bytes(
+            req_rows=slots + 1,
+            stride=stride,
+            page_size=page_size,
+            cell_bytes=cell,
+            hidden_size=draft.hidden_size,
+            dtype_bytes=draft.dtype.itemsize,
+        )
+        logger.info(
+            "DSpark PD draft ring: %d request slots, stride=%d, page=%d, "
+            "%.2f GiB reserved including table and seed bank.",
+            slots,
+            stride,
+            page_size,
+            reserved / (1 << 30),
+        )
+        return reserved
+
     def _dflash_draft_kv_ring_bytes(self) -> int:
-        if self.is_draft_worker or not get_spec().speculative_dflash_draft_kv_ring:
+        if self.is_draft_worker:
+            return 0
+        if _dspark_pd_decode():
+            return self._dspark_pd_kv_ring_bytes()
+        if not get_spec().speculative_dflash_draft_kv_ring:
             return 0
         from sglang.srt.speculative.dflash_draft_ring import (
             draft_kv_ring_pool_rows_from_config,
@@ -3000,6 +3103,61 @@ class KVCacheConfigurator:
             ring_bytes / (1 << 30),
         )
         return ring_bytes
+
+    def _index_pool_tail_bytes(self) -> int:
+        layers = _get_index_pool_layers(self)
+        if not layers:
+            return 0
+        config = self.model_config.hf_config
+        width = config.text_config.compressed_indexer_compress_ratio + (
+            max_speculative_num_draft_tokens() or 0
+        )
+        # When concurrency is automatic, reserve its upper bound until sizing.
+        requested = get_schedule().max_running_requests
+        running = (
+            max(1, requested // self.attn_dp_size)
+            if requested is not None
+            else MAX_AUTO_RUNNING_REQUESTS
+        )
+        rows = self._req_pool_rows(running) + self._req_pool_pre_alloc_size() + 1
+        return len(layers) * rows * width * IndexPoolTail.bytes_per_slot(
+            get_dsa_index_head_dim(config)
+        )
+
+    def _hyv4_dfly_buffer_bytes(self) -> int:
+        if self.is_draft_worker or not self.spec_algorithm.is_dfly():
+            return 0
+        from sglang.srt.configs.hy_v4 import HYV4VLConfig
+        from sglang.srt.configs.hy_v4_dfly import resolve_hyv4_dfly_spec
+        from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
+        from sglang.srt.speculative.hy4_dfly_utils import vl_dfly_buffer_bytes
+
+        hf_config = self.model_config.hf_config
+        if dfly_targets_hy4_flash(hf_config.architectures):
+            return 0
+        text_config = (
+            hf_config.text_config if isinstance(hf_config, HYV4VLConfig) else hf_config
+        )
+        max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
+        num_request_rows = (
+            self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
+        )
+        nbytes = vl_dfly_buffer_bytes(
+            spec=resolve_hyv4_dfly_spec(
+                text_config,
+                speculative_num_draft_tokens=get_spec().speculative_num_draft_tokens,
+            ),
+            hidden_size=text_config.hidden_size,
+            hidden_dtype=self.model_dtype,
+            num_request_rows=num_request_rows,
+        )
+        logger.info(
+            "DFLY request state and verify buffers: %d request rows, %.2f GB "
+            "charged to the KV budget.",
+            num_request_rows,
+            nbytes / (1 << 30),
+        )
+        return nbytes
 
     def _hybrid_full_attention_pool_class(
         self, *, mha_pool_class: type, mla_pool_class: type, dsa_pool_class: type
@@ -3346,12 +3504,21 @@ class KVCacheConfigurator:
             linear_state_reservation_gb = rest_memory - after_linear_state
             rest_memory = after_linear_state
         draft_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
-        rest_memory -= draft_ring_gb
+        hyv4_dfly_buffer_gb = self._hyv4_dfly_buffer_bytes() / (1 << 30)
+        index_tail_gb = self._index_pool_tail_bytes() / (1 << 30)
+        rest_memory -= draft_ring_gb + hyv4_dfly_buffer_gb + index_tail_gb
 
         # Fixed post-loading allocations also count against the static budget.
         if rest_memory <= 0:
+            # The multimodal reservation, draft KV ring, and DFLY buffers come
+            # out of the budget at any fraction, so the fraction has to leave
+            # room for them as well as for the weights.
             fixed_reservation_gb = (
-                mm_reservation_gb + linear_state_reservation_gb + draft_ring_gb
+                mm_reservation_gb
+                + linear_state_reservation_gb
+                + draft_ring_gb
+                + hyv4_dfly_buffer_gb
+                + index_tail_gb
             )
             minimum_mem_fraction_static = (
                 1
@@ -3383,6 +3550,8 @@ class KVCacheConfigurator:
                 f"multimodal reservation={mm_reservation_gb:.3f} GiB, "
                 f"linear-state/replay reservation={linear_state_reservation_gb:.3f} GiB, "
                 f"draft KV ring={draft_ring_gb:.3f} GiB, "
+                f"DFLY buffers={hyv4_dfly_buffer_gb:.3f} GiB, "
+                f"index tail={index_tail_gb:.3f} GiB, "
                 f"remaining KV budget={rest_memory:.3f} GiB. {advice}"
             )
 
@@ -3463,7 +3632,9 @@ class KVCacheConfigurator:
             return min(self._unified_sized.max_running_requests, token_capacity // 2)
         # Estimate pool size (used as upper bound when user specifies max_running_requests)
         estimated = int(token_capacity / self.model_config.context_len * 512)
-        estimated = max(min(estimated, 4096), 2048)
+        estimated = max(
+            min(estimated, MAX_AUTO_RUNNING_REQUESTS), MIN_DEFAULT_MAX_RUNNING_REQUESTS
+        )
 
         max_num_reqs = get_schedule().max_running_requests
         if max_num_reqs is not None:
@@ -3898,10 +4069,35 @@ class KVCacheConfigurator:
                 f"(4) use GPUs with more memory."
             )
 
+        mamba_slots = get_schedule().max_mamba_cache_size
+        if has_spec_dec and _dspark_pd_decode():
+            # HybridMambaDecodeReqToTokenPool grows the live pool to fit
+            # in-flight transfers. Its verify scratch follows all request rows.
+            slots = self._dspark_pd_slots()
+            mamba_slots = max(mamba_slots, slots)
+            if request_scoped:
+                ring_bytes = (slots + 1) * replayssm_ring_per_req
+                fixed_state_bytes += ring_bytes - replayssm_fixed_bytes
+            width = max_speculative_num_draft_tokens()
+            if reserves_spec_state:
+                # The regular snapshot charge above includes active slots only.
+                fixed_state_bytes += (
+                    self._req_pool_pre_alloc_size() * width * stage_per_req
+                )
+            else:
+                # ReplaySSM drops only the intermediate SSM. KDA still uses
+                # dense rollback windows for convolution at every verify step.
+                params = config.mamba2_cache_params
+                conv_bytes = (
+                    sum(math.prod(shape) for shape in params.shape.conv)
+                    * params.dtype.conv.itemsize
+                    * max_stage_mamba_layers
+                )
+                fixed_state_bytes += (slots + 1) * width * conv_bytes
+
         # +1 accounts for each pool's padding slot.
         mamba_state_memory = (
-            (get_schedule().max_mamba_cache_size + 1) * (stage_per_req + extra_per_slot)
-            + fixed_state_bytes
+            (mamba_slots + 1) * (stage_per_req + extra_per_slot) + fixed_state_bytes
         ) / (1 << 30)
         return total_rest_memory - mamba_state_memory
 

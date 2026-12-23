@@ -543,10 +543,31 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
         )
 
     kv_cache_dtype = view.kv_cache_dtype
+    if envs.MX_ENABLE_NSA_FP8_KV_STORE.get():
+        kv_cache_dtype = "fp8_e4m3"
+        logger.warning("MX_ENABLE_NSA_FP8_KV_STORE forces FP8 KV cache storage.")
     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
-    if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+    if has_attention_sinks and kv_cache_dtype == "int8" and (
+        get_platform().is_maca
+        and hf_config.architectures[0] in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration")
+    ):
+        # Only flashmla_sparse dequantizes selected INT8 rows before applying the sink.
+        if (getattr(view, "dcp_size", 1) or 1) > 1 or any(
+            backend not in (None, "flashmla_sparse")
+            for backend in (view.dsa_prefill_backend, view.dsa_decode_backend)
+        ):
+            raise ValueError(
+                "Hy4 INT8 KV with attention sinks requires flashmla_sparse "
+                "for prefill and decode and dcp_size=1."
+            )
+    elif has_attention_sinks and kv_cache_dtype not in (
+        "auto",
+        "bf16",
+        "bfloat16",
+        "fp8_e4m3",
+    ):
         raise ValueError(
-            "Learnable DSA attention sinks require a bfloat16 KV cache; "
+            "Learnable DSA attention sinks require a bfloat16 or fp8_e4m3 KV cache; "
             f"got kv_cache_dtype={kv_cache_dtype}."
         )
     if kv_cache_dtype == "auto":
@@ -588,12 +609,18 @@ def _dsa_index_cache_dtype_default(view: Any) -> dict:
     """Set dsa index cache by default according to model quantization method."""
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
-    hf_config = view.get_model_config().hf_config
+    hf_config = model_config_of(view).hf_config
     if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS:
         return {}
     if not is_deepseek_dsa(hf_config):
         return {}
 
+    if get_platform().is_maca:
+        from sglang.srt.layers.attention.dsa.utils import get_nsa_index_cache_dtype
+
+        # KPool must read the same dtype that DSATokenToKVPool allocates.
+        envs.SGLANG_DSA_INDEX_CACHE_TYPE.set(get_nsa_index_cache_dtype())
+        return {}
     if envs.SGLANG_DSA_INDEX_CACHE_TYPE.is_set():
         return {}
 
@@ -613,6 +640,7 @@ def _check_dsa_backend_constraints(
     hip: bool,
     dcp_size: int = 1,
     allow_tilelang_int8: bool = False,
+    allow_tilelang_fp8: bool = False,
 ) -> None:
     """Validate DSA backend / platform / kv-cache-dtype constraints."""
     chosen = {prefill_backend, decode_backend}
@@ -668,6 +696,9 @@ def _check_dsa_backend_constraints(
     if dcp_size > 1:
         raise ValueError("CUDA TileLang FP8 KV does not support --dcp-size > 1.")
 
+    if allow_tilelang_fp8:
+        return
+
     import torch
 
     major, minor = torch.cuda.get_device_capability()
@@ -689,6 +720,85 @@ def _check_tilelang_dsa_fp8_kv(
     )
 
 
+# FlashInfer v0.7.0.post1-v0.7.4 TllmGenFmhaRunner (fmhaRunner.cuh) accepts only these SMs;
+# SM12x has a separate sparse MLA backend that the DSA trtllm path does not request.
+_TRTLLM_GEN_CAPABILITIES = frozenset({(10, 0), (10, 3), (10, 7)})
+
+
+def _reject_unsupported_sink_fp8_kv(
+    view: Any, *, model_arch: str, capability: tuple[int, int]
+) -> None:
+    unsupported = []
+    if capability not in _TRTLLM_GEN_CAPABILITIES:
+        unsupported.append("SM{}{}".format(*capability))
+    if (getattr(view, "dcp_size", 1) or 1) > 1:
+        unsupported.append(f"dcp_size={view.dcp_size!r}")
+    if view.enable_prefill_cp:
+        unsupported.append("--enable-prefill-cp")
+    if unsupported:
+        raise ValueError(
+            f"--kv-cache-dtype fp8_e4m3 for {model_arch} with learnable attention "
+            "sinks is supported only on SM100, SM103 and SM107, where the TRT-LLM-gen "
+            "sparse MLA kernel reads the FP8 cache, and without decode or prefill "
+            "context parallelism. Got " + ", ".join(unsupported) + "."
+        )
+
+
+def _learnable_sink_dsa_backends(
+    view: Any, *, model_arch: str, kv_cache_dtype: str, capability: tuple[int, int]
+) -> dict:
+    fp8_kv = kv_cache_dtype == "fp8_e4m3"
+    if fp8_kv:
+        _reject_unsupported_sink_fp8_kv(
+            view, model_arch=model_arch, capability=capability
+        )
+    dcp = (getattr(view, "dcp_size", 1) or 1) > 1
+    # Only TRT-LLM returns the LSE that DCP merges the sink through, and it is the
+    # only sink backend that reads FP8 KV; flashmla_sparse decode reads it as bf16.
+    trtllm_only = dcp or fp8_kv
+    backend = "trtllm" if trtllm_only else "flashmla_sparse"
+    allowed = ("trtllm",) if trtllm_only else ("flashmla_sparse", "trtllm")
+    if dcp:
+        condition = " under --dcp-size > 1"
+    elif fp8_kv:
+        condition = " with --kv-cache-dtype fp8_e4m3"
+    else:
+        condition = ""
+    for field in ("dsa_prefill_backend", "dsa_decode_backend"):
+        value = getattr(view, field)
+        if value is not None and value not in allowed:
+            option = "--" + field.replace("_", "-")
+            raise ValueError(
+                f"{model_arch} uses learnable attention sinks and requires "
+                f"{option} in {allowed!r}{condition}; got {value!r}"
+            )
+    declared: Dict[str, Any] = {}
+    if view.dsa_prefill_backend is None:
+        declared["dsa_prefill_backend"] = backend
+    if view.dsa_decode_backend is None:
+        declared["dsa_decode_backend"] = backend
+    prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
+    decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
+    if "trtllm" in (prefill, decode) and capability not in _TRTLLM_GEN_CAPABILITIES:
+        remedy = (
+            "drop --dcp-size, since no other sink backend returns the LSE the DCP "
+            "merge needs"
+            if dcp
+            else "use the default flashmla_sparse DSA backends"
+        )
+        raise ValueError(
+            f"{model_arch} uses learnable attention sinks and resolved DSA backends "
+            f"prefill={prefill}, decode={decode}{condition}, but the TRT-LLM-gen "
+            "sparse MLA kernel runs only on SM100, SM103 and SM107. "
+            f"Got SM{capability[0]}{capability[1]}; {remedy}."
+        )
+    logger.warning(
+        "Set DSA backends for learnable attention sinks: "
+        f"prefill={prefill}, decode={decode}."
+    )
+    return declared
+
+
 @register_post_process
 def _dsa_split_backend_resolution(view: Any) -> dict:
     """Resolve DSA split backends from KV-cache dtype and device capability.
@@ -702,7 +812,14 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     model_arch = hf_config.architectures[0]
     glm53_flash_int8 = (
         view.kv_cache_dtype == "int8"
-        and model_arch == "Glm5NextForConditionalGeneration"
+        and model_arch
+        in (
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForConditionalGenerationNextN",
+        )
+    )
+    glm53_flash_int8_flashmla = (
+        glm53_flash_int8 and envs.MX_ENABLE_GLM53_INT8_KV_FLASHMLA.get()
     )
 
     kimi_k31 = is_kimi_k31(hf_config)
@@ -728,7 +845,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
 
     import torch
 
-    major, _ = torch.cuda.get_device_capability()
+    major, minor = torch.cuda.get_device_capability()
     if kimi_k31:
         return _kimi_k31_dsa_backends(view)
 
@@ -745,21 +862,12 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     )
 
     if getattr(hf_config, "learnable_sink", False):
-        backend = "flashmla_sparse"
-        declared = _pin_dsa_backends(
+        return _learnable_sink_dsa_backends(
             view,
-            backend,
-            lambda option, value: (
-                f"{model_arch} uses learnable attention sinks and requires "
-                f"{option} {backend!r}; got {value!r}"
-            ),
+            model_arch=model_arch,
+            kv_cache_dtype=kv_cache_dtype,
+            capability=(major, minor),
         )
-        logger.warning(
-            "Set DSA backends for learnable attention sinks: "
-            f"prefill={declared.get('dsa_prefill_backend', view.dsa_prefill_backend)}, "
-            f"decode={declared.get('dsa_decode_backend', view.dsa_decode_backend)}."
-        )
-        return declared
 
     if is_glm_sm12_fp8:
         backend = "flashinfer_sparse_mla"
@@ -813,9 +921,13 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             declared["dsa_decode_backend"] = "triton"
     elif glm53_flash_int8:
         if not user_set_prefill:
-            declared["dsa_prefill_backend"] = "tilelang"
+            declared["dsa_prefill_backend"] = (
+                "flashmla_sparse" if glm53_flash_int8_flashmla else "tilelang"
+            )
         if not user_set_decode:
-            declared["dsa_decode_backend"] = "tilelang"
+            declared["dsa_decode_backend"] = (
+                "flashmla_kv" if glm53_flash_int8_flashmla else "tilelang"
+            )
     elif kv_cache_dtype == "int8":
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = "flashmla_sparse"
@@ -851,6 +963,8 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         hip=get_platform().is_hip,
         dcp_size=getattr(view, "dcp_size", 1) or 1,
         allow_tilelang_int8=glm53_flash_int8,
+        # MetaX dequantizes selected FP8 rows before its BF16 TileLang kernel.
+        allow_tilelang_fp8=is_maca() and envs.MX_ENABLE_NSA_FP8_DEQUANT_TILELANG.get(),
     )
     logger.warning(
         f"Set DSA backends for {kv_cache_dtype} KV Cache: "
@@ -1009,6 +1123,8 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
         "Glm5NextForConditionalGeneration",
         "HYV4ForCausalLM",
         "HYV4ForCausalLMNextN",
+        "HYV4VLForConditionalGeneration",
+        "HYV4FlashForConditionalGeneration",
         "LongcatFlashForCausalLM",
         "LongcatFlashForCausalLMNextN",
         "Dots3NoteForCausalLM",
@@ -1592,14 +1708,22 @@ def _mla_kv_cache_dtype_checks(view: Any) -> dict:
     if (
         view.kv_cache_dtype == "int8"
         and model_config_of(view).hf_config.architectures[0]
-        == "Glm5NextForConditionalGeneration"
+        in (
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForConditionalGenerationNextN",
+        )
     ):
-        if (view.dsa_prefill_backend, view.dsa_decode_backend) != (
-            "tilelang",
-            "tilelang",
-        ):
+        backends = (view.dsa_prefill_backend, view.dsa_decode_backend)
+        tilelang_path = backends == ("tilelang", "tilelang")
+        flashmla_path = (
+            envs.MX_ENABLE_GLM53_INT8_KV_FLASHMLA.get()
+            and backends == ("flashmla_sparse", "flashmla_kv")
+        )
+        if not (tilelang_path or flashmla_path):
             raise ValueError(
-                "GLM-5.3-Flash INT8 KV requires TileLang prefill and decode"
+                "GLM-5.3-Flash INT8 KV requires either TileLang prefill/decode "
+                "or flashmla_sparse prefill + FlashMLA decode with "
+                "MX_ENABLE_GLM53_INT8_KV_FLASHMLA=1"
             )
 
     if (
@@ -1672,9 +1796,9 @@ def _mla_kv_cache_dtype_checks(view: Any) -> dict:
             raise ValueError(
                 "Kimi-K3 INT8 KV cache does not support --enable-kv-cache-sharding."
             )
-        if view.enable_hierarchical_cache or view.enable_lmcache:
+        if view.enable_lmcache:
             raise ValueError(
-                "Kimi-K3 INT8 KV cache does not support host-tiered KV cache."
+                "Kimi-K3 INT8 KV cache does not support LMCache."
             )
 
     if (
@@ -1943,6 +2067,7 @@ def _tp_lm_head_all_to_all_default(view: Any) -> dict:
         and view.attn_dp_size > 1
         and view.tp_size == view.attn_dp_size
         and view.attn_cp_size == 1
+        and view.lm_head_tp_size == 1
         and not view.enable_dp_lm_head
     )
     return {"enable_tp_lm_head_all_to_all": enable}
@@ -1950,7 +2075,30 @@ def _tp_lm_head_all_to_all_default(view: Any) -> dict:
 
 @register_post_process
 def _dp_lm_head_validation(view: Any) -> dict:
-    """Require DP attention for DP LM head and TP LM-head all-to-all."""
+    """Validate the LM-head layout and its replica communication."""
+    width = view.lm_head_tp_size
+    if width < 1 or view.tp_size % width:
+        raise ValueError("--lm-head-tp-size must be a positive divisor of --tp-size")
+    if width > 1:
+        if view.attn_cp_size > 1:
+            raise ValueError("--lm-head-tp-size cannot be used with --attn-cp-size > 1")
+        hf_config = model_config_of(view).hf_config
+        arch = hf_config.architectures[0]
+        if arch == "GlmMoeDsaForCausalLM":
+            head_config = hf_config
+        elif arch == "Glm5NextForConditionalGeneration":
+            head_config = getattr(hf_config, "text_config", None)
+        else:
+            head_config = None
+        if head_config is None or getattr(head_config, "tie_word_embeddings", False):
+            raise ValueError("--lm-head-tp-size requires an untied GLM DSA LM head")
+        ranks_per_dp = view.tp_size // view.attn_dp_size
+        if width % ranks_per_dp and ranks_per_dp % width:
+            raise ValueError("LM-head TP subgroups must align with attention DP replicas")
+        if view.enable_dp_lm_head or view.enable_tp_lm_head_all_to_all:
+            raise ValueError(
+                "--lm-head-tp-size requires its own vocabulary collective layout"
+            )
     if view.enable_dp_lm_head:
         assert attn_dp_enabled_of(view), (
             "--enable-dp-lm-head requires attention DP (--attn-dp-size)."

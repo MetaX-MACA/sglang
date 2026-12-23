@@ -106,11 +106,17 @@ class LTX2UpsampleStage(PipelineStage):
         batch: Req, latents: torch.Tensor, server_args: ServerArgs
     ) -> None:
         batch_size = latents.shape[0]
+        # (T, H, W) token grid for grid-aware attention backends;
+        # raw_latent_shape below is the packed [B, S, C] layout. LTX-2 packs
+        # tokens with patch 1 (S = T*H*W), so the grid is the latent dims.
+        unpacked_video_shape = tuple(latents.shape[2:5]) if latents.dim() == 5 else None
         latents = server_args.pipeline_config.maybe_pack_latents(
             latents, batch_size, batch
         )
         batch.latents = latents
         batch.raw_latent_shape = latents.shape
+        if unpacked_video_shape is not None:
+            batch.extra["ab_token_grid"] = unpacked_video_shape
 
     def _repack_audio_latents(self, batch: Req, server_args: ServerArgs) -> None:
         if batch.audio_latents is None or self.audio_vae is None:

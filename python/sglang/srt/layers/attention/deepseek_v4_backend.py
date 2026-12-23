@@ -114,6 +114,7 @@ from sglang.srt.layers.attention.verify_mask import (
     VerifyMask,
     maybe_create_verify_mask,
 )
+from sglang.srt.layers.cp.base import is_zigzag
 from sglang.srt.layers.cp.interleave import (
     InterleaveContextParallelMetadata,
     interleave_rows_per_request,
@@ -128,6 +129,11 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     get_server_return_hidden_states_mode,
@@ -816,6 +822,12 @@ class DSV4AttnMetadata:
     c2_sparse_raw_indices: Optional[torch.Tensor] = field(init=False, default=None)
     c1_plan: Optional[torch.Tensor] = None
     c2_plan: Optional[torch.Tensor] = None
+    _c2_decode_aux: Optional[Tuple[torch.Tensor, torch.Tensor]] = field(
+        init=False, default=None, repr=False
+    )
+    _c2_decode_freqs: dict[tuple[int, int, int], torch.Tensor] = field(
+        init=False, default_factory=dict, repr=False
+    )
 
     # Combined decode tables. Only the c4 tail and lens vary by layer.
     trtllm_swa_lens: Optional[torch.Tensor] = None
@@ -842,6 +854,33 @@ class DSV4AttnMetadata:
     @property
     def positions(self) -> torch.Tensor:
         return self.positions_casual
+
+    def get_c2_decode_aux(
+        self, pos: torch.Tensor, out_loc: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return ratio-2 group positions and clamped slots for this step."""
+        rows = pos.shape[0]
+        cached = self._c2_decode_aux
+        if cached is None or cached[0].numel() != rows:
+            from sglang.kernels.ops.attention.dsv4.low_ratio_state import (
+                build_c2_decode_aux,
+            )
+
+            cached = build_c2_decode_aux(pos, out_loc)
+            self._c2_decode_aux = cached
+            self._c2_decode_freqs.clear()
+        return cached
+
+    def get_c2_decode_freqs(
+        self, freqs_cis: torch.Tensor, group_pos: torch.Tensor
+    ) -> torch.Tensor:
+        """Gather group frequencies once for layers sharing one RoPE table."""
+        key = (id(freqs_cis), group_pos.data_ptr(), group_pos.numel())
+        freqs = self._c2_decode_freqs.get(key)
+        if freqs is None:
+            freqs = freqs_cis[group_pos]
+            self._c2_decode_freqs[key] = freqs
+        return freqs
 
     @property
     def has_c4(self) -> bool:
@@ -1062,6 +1101,8 @@ class DSV4AttnMetadata:
                 "trtllm_prefill_swa_lens",
                 "trtllm_prefill_c4_indices",
                 "trtllm_prefill_c128",
+                "_c2_decode_aux",
+                "_c2_decode_freqs",
             ],
         )
 
@@ -1093,11 +1134,26 @@ class DSV4AttnMetadata:
             "trtllm_c4_lens",
             "trtllm_c128_indices",
             "trtllm_c128_lens",
-        ]
-        reference_assign_fields = [
+            # DSV4.1 (c1/c2) sparse selection tables and plans: the captured
+            # kernels read them by address too, so a missed copy pins the graph to
+            # the sparse selection tables of the capture instant.
+            "c1_sparse_page_indices",
+            "c1_sparse_raw_indices",
+            "c2_sparse_page_indices",
+            "c2_sparse_raw_indices",
+            "c1_plan",
+            "c2_plan",
+            # The captured kernels take these three *by address*
+            # (straight into the flash_mla / SWA launch args), so rebinding them on replay
+            # leaves the graph reading the capture-time buffers, whose contents are never
+            # refreshed -> stale KV block mapping / SWA page+topk tables.
+            # Shapes are fixed per captured bucket, so copy in place.
             "page_table",
             "swa_page_indices",
             "swa_topk_lengths",
+        ]
+        reference_assign_fields = [
+            # V4 compress tables are still rebound; the DSV4.1 fix leaves them alone.
             "c128_page_indices",
             "c128_topk_lengths_clamp1",
             "c0_flashmla_metadata",
@@ -1110,6 +1166,8 @@ class DSV4AttnMetadata:
             "trtllm_prefill_swa_lens",
             "trtllm_prefill_c4_indices",
             "trtllm_prefill_c128",
+            "_c2_decode_aux",
+            "_c2_decode_freqs",
         ]
         if self.request_window_layout is not None:
             self.request_window_layout.copy_(other.request_window_layout)
@@ -1122,12 +1180,25 @@ class DSV4AttnMetadata:
                 continue
             assert dst_val is not None, f"{field_name=} {src_val=} {dst_val=}"
             shape_mismatch = dst_val.shape != src_val.shape
-            assert not shape_mismatch or field_name in self._CP_GLOBAL_FIELDS, (
+            # See _BREAKABLE_PADDED_FIELDS
+            _pad_allowed = (
+                field_name in self._CP_GLOBAL_FIELDS
+                or field_name in self._BREAKABLE_PADDED_FIELDS
+            )
+            assert not shape_mismatch or _pad_allowed, (
                 f"Only CP-global replay metadata may use a shorter live prefix, "
                 f"got {field_name=} {src_val.shape=} {dst_val.shape=}"
             )
+            # Block / slot index tables always pad the column tail with -1
+            _tail = -1 if field_name in (
+                "page_table", "swa_page_indices",
+                "c1_sparse_page_indices", "c2_sparse_page_indices",
+                "c1_sparse_raw_indices", "c2_sparse_raw_indices",
+            ) else 0
             _copy_tensor_allowing_storage_alias(
-                dst_val, src_val, pad_value=0 if shape_mismatch else None
+                dst_val, src_val,
+                pad_value=0 if shape_mismatch else None,
+                tail_value=_tail if shape_mismatch else None,
             )
 
         # Safe to replace: captured kernels read only the per-replay objects, or
@@ -1209,20 +1280,41 @@ class DSV4AttnMetadata:
                 n, dtype=torch.int16, device=dev
             )
             return plan
-        
+
+        fused_low_ratio_plans = None
+        if _is_maca and dsv4_index_cache_kind().is_int8:
+            from sglang.kernels.ops.attention.dsv4.low_ratio_state import (
+                build_low_ratio_plans,
+            )
+
+            fused_low_ratio_plans = build_low_ratio_plans(
+                self.seq_lens_casual, self.raw_out_loc
+            )
+
+        def _get_low_ratio_plan(
+            compress_ratio: int,
+            plan_out_loc: torch.Tensor,
+            plan_seq_lens: torch.Tensor,
+        ) -> torch.Tensor:
+            if fused_low_ratio_plans is not None:
+                return fused_low_ratio_plans[compress_ratio - 1]
+            return _make_low_ratio_plan(
+                compress_ratio, plan_out_loc, plan_seq_lens
+            )
+
         self.swa_page_indices = _pad_last_dim(self.swa_page_indices)
 
         if low_ratio_buffers is not None:
             self.c1_out_loc, self.c1_topk_lengths_clamp1 = low_ratio_buffers[:2]
             self.c2_out_loc, self.c2_topk_lengths_clamp1 = low_ratio_buffers[4:6]
             if dsv4_index_cache_kind().is_int8 and 1 in self.low_ratios:
-                self.c1_plan = _make_low_ratio_plan(
+                self.c1_plan = _get_low_ratio_plan(
                     1, self.raw_out_loc, self.seq_lens_casual
                 )
             if dsv4_index_cache_kind().is_int8 and 2 in self.low_ratios:
-                self.c2_plan = _make_low_ratio_plan(
+                self.c2_plan = _get_low_ratio_plan(
                     2, self.raw_out_loc, self.seq_lens_casual
-                )  
+                )
             return
         if 1 in self.low_ratios:
             self.c1_out_loc, self.c1_topk_lengths_clamp1 = (
@@ -1231,7 +1323,7 @@ class DSV4AttnMetadata:
                 )
             )
             if dsv4_index_cache_kind().is_int8:
-                self.c1_plan = _make_low_ratio_plan(
+                self.c1_plan = _get_low_ratio_plan(
                     1, self.raw_out_loc, self.seq_lens_casual
                 )
         if 2 in self.low_ratios:
@@ -1241,7 +1333,7 @@ class DSV4AttnMetadata:
                 )
             )
             if dsv4_index_cache_kind().is_int8:
-                self.c2_plan = _make_low_ratio_plan(
+                self.c2_plan = _get_low_ratio_plan(
                     2, self.raw_out_loc, self.seq_lens_casual
                 )
 
@@ -1270,6 +1362,15 @@ class DSV4AttnMetadata:
         "c128_out_loc",
         "c1_out_loc",
         "c2_out_loc",
+    ]
+
+    # These three follow the live token count (shorter than the captured bucket
+    # under chunked prefill), so a copy may be "short src -> long dst + tail fill";
+    # they share _copy_tensor_allowing_storage_alias with _CP_GLOBAL_FIELDS.
+    _BREAKABLE_PADDED_FIELDS = [
+        "page_table",
+        "swa_page_indices",
+        "swa_topk_lengths",
     ]
 
     def apply_cp_reindex(
@@ -1404,8 +1505,20 @@ class LateLayerTail(msgspec.Struct, frozen=True):
     real_rows_count: Optional[int] = None
     # prefill CP: the tail rows indexed into the FULL extend, and the row count of
     # the CP all-gather the late layers' MoE runs on (one max_local chunk per rank).
-    cp_extend_indices: Optional[torch.Tensor] = None
     cp_packed_rows: int = 0
+    cp_extend_indices: Optional[torch.Tensor] = None
+
+    @property
+    def output_token_indices(self) -> torch.Tensor:
+        return (
+            self.global_token_indices
+            if self.global_token_indices is not None
+            else (
+                self.token_indices[: self.real_rows_count]
+                if self.real_rows_count is not None
+                else self.token_indices
+            )
+        )
 
     def rows(self, t: torch.Tensor) -> torch.Tensor:
         rows = self.real_rows(t)
@@ -1503,7 +1616,11 @@ def _prefill_graph_max_seq_len() -> Optional[int]:
 
 
 def _copy_tensor_allowing_storage_alias(
-    dst: torch.Tensor, src: torch.Tensor, *, pad_value: Optional[int] = None
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    *,
+    pad_value: Optional[int] = None,
+    tail_value: Optional[int] = None,
 ) -> None:
     """Copy replay metadata while preserving capture-stable destination addresses."""
     if dst is src:
@@ -1516,11 +1633,13 @@ def _copy_tensor_allowing_storage_alias(
     assert (
         pad_value is not None
         and dst.ndim == src.ndim
-        and dst.shape[0] >= src.shape[0]
-        and dst.shape[1:] == src.shape[1:]
+        and all(d >= s for d, s in zip(dst.shape, src.shape))
     ), f"Cannot copy replay metadata from {src.shape=} to {dst.shape=}"
     dst.fill_(pad_value)
-    dst[: src.shape[0]].copy_(src)
+    # Sentinel for the column tail: 0 is a valid block id, -1 means "no such block".
+    if tail_value is not None and dst.shape[-1] > src.shape[-1]:
+        dst[..., src.shape[-1]:].fill_(tail_value)
+    dst[tuple(slice(0, s) for s in src.shape)].copy_(src)
 
 
 @dataclass
@@ -1845,6 +1964,13 @@ class DeepseekV4AttnBackend(
                 )
         self._q8kv8_qpad_buf = None
         self._q8kv8_attn_sink_pad = None
+        # Pre-allocated read-only False mask for MACA flash_mla_with_kvcache to
+        # avoid launching torch.full(..., False, dtype=torch.bool) on every layer.
+        self._maca_indices_all_valid_false: Optional[torch.Tensor] = (
+            torch.zeros((2048, 1, 1), dtype=torch.bool, device=self.device)
+            if _is_maca
+            else None
+        )
         self._q8kv8_identity_scale = None
         self.topk = get_spec().speculative_eagle_topk or 0
         assert self.topk in [0, 1], "MTP Topk > 1 not supported for DeepSeek V4"
@@ -1875,6 +2001,39 @@ class DeepseekV4AttnBackend(
         self.shared_compressed_prefill_workspaces = {
             ratio: SparsePrefillKVBuffer(self.device) for ratio in (1, 2)
         }
+        # Prefill CP: the fold rewrites the extend in folded (global) row order and
+        # the CP tail publishes that same order through LateLayerTail
+        # .global_token_indices, so drop_folded_rows maps the tail back to
+        # scheduled rows without a per-rank translation. The fold therefore stays
+        # on under CP; SGLANG_OPT_DSV41_CP_FOLD_ENCODER_SWA=0 restores the older
+        # separate replay forward for a deployment that cannot take the fold.
+        if not envs.SGLANG_OPT_DSV41_CP_FOLD_ENCODER_SWA.get():
+            self.folds_encoder_swa_replay = False
+            logger.info(
+                "encoder SWA bounded replay: folding is disabled by "
+                "SGLANG_OPT_DSV41_CP_FOLD_ENCODER_SWA=0; using the separate "
+                "replay forward"
+            )
+        elif get_parallel().attn_cp_size > 1 and is_zigzag():
+            if _is_maca:
+                raise ValueError(
+                    "encoder SWA bounded replay does not support zigzag prefill CP "
+                    "on MACA; use --cp-strategy interleave."
+                )
+            # The fold's tail hand-off is interleave-shaped: it maps a tail row
+            # to its owner rank by row % cp_size (LateLayerTail.cp_extend_indices
+            # / gather_index). Zigzag owns contiguous chunks, so keep the
+            # separate replay forward there until it has its own mapping.
+            self.folds_encoder_swa_replay = False
+            logger.info(
+                "encoder SWA bounded replay: folding is interleave-only and stays "
+                "off under zigzag prefill CP; using the separate replay forward"
+            )
+        elif get_parallel().attn_cp_size > 1:
+            logger.info(
+                "encoder SWA bounded replay: folding the replay into the prefill "
+                "extend under prefill CP"
+            )
         self._online_c128_metadata_keep_alive = []
         spec_alg = model_runner.spec_algorithm
         self.needs_cpu_seq_lens = not spec_alg.is_dspark() and (
@@ -2266,6 +2425,17 @@ class DeepseekV4AttnBackend(
             return True
         if max_seq_len is not None and int(seq_lens_cpu.max().item()) > max_seq_len:
             return False
+        # The captured page_table is as wide as the bucket's token count; when the
+        # context (prefix included) is longer than this batch's token count, the
+        # graph's table cannot hold it -> leave this batch to eager.
+        if not self.has_c4 and not self.has_c128:
+            _tokens = (
+                int(forward_batch.positions.shape[0])
+                if forward_batch.positions is not None
+                else None
+            )
+            if _tokens is not None and int(seq_lens_cpu.max().item()) > _tokens:
+                return False
         if self.enable_decoder_swa_bounded_replay:
             extend_lens_cpu = forward_batch.extend_seq_lens_cpu
             if extend_lens_cpu is not None and not self._prefill_graph_fits_late_tail(
@@ -2353,6 +2523,75 @@ class DeepseekV4AttnBackend(
             )
         return self._bcg_tail_buffers
 
+    def _should_skip_late_layers_for_intermediate_chunk(
+        self, forward_batch: ForwardBatch
+    ) -> bool:
+        """Whether this whole TP rank set can omit the bounded-replay tail.
+
+        Intermediate chunks only need layers before the first bounded-replay
+        layer (plus the last kv_source layer's compressed KV write). The final
+        chunk recomputes the tail rows, including the complete SWA window, so
+        earlier chunks need not materialize their late layers. Keep a batch
+        where any request finishes in this chunk, needs whole-extend outputs,
+        or runs mixed prefill/decode.
+        """
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+            is_in_breakable_cuda_graph,
+        )
+
+        if (
+            not self.enable_decoder_swa_bounded_replay
+            or not envs.MX_ENABLE_DSV41_SKIP_INTERMEDIATE_CHUNK_TAIL.get()
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+            # Fast CPU-side short-circuit before touching orig_seq_lens (avoids
+            # a D2H sync on every single-chunk prefill and final chunk).
+            or forward_batch.contains_last_prefill_chunk
+            # ``is_extend_in_batch`` is also true for an ordinary EXTEND
+            # batch. Only a genuinely mixed prefill/decode batch requires the
+            # decode rows to execute the bounded-replay tail.
+            or forward_batch.forward_mode.is_mixed()
+            or is_in_breakable_cuda_graph()
+            or late_layer_whole_extend(
+                forward_batch, dspark=self.model_runner.spec_algorithm.is_dspark()
+            )
+            is not None
+            or forward_batch.orig_seq_lens is None
+            or forward_batch.extend_prefix_lens_cpu is None
+            or forward_batch.extend_seq_lens_cpu is None
+        ):
+            return False
+
+        bs = forward_batch.batch_size
+        if bs <= 0:
+            return False
+        orig_lens_cpu = forward_batch.orig_seq_lens[:bs].tolist()
+        if len(orig_lens_cpu) != bs:
+            return False
+
+        local_skip = all(
+            prefix + extend < orig and orig - (prefix + extend) >= SWA_WINDOW
+            for prefix, extend, orig in zip(
+                forward_batch.extend_prefix_lens_cpu,
+                forward_batch.extend_seq_lens_cpu,
+                orig_lens_cpu,
+            )
+        )
+
+        # DP-attention ranks may have different requests. All ranks must make
+        # the same choice because the tail path participates in collectives.
+        # TP/CP ranks share the scheduler metadata, so their local decision is
+        # identical and does not require a per-prefill-chunk collective.
+        parallel = get_parallel()
+        if not parallel.attn_dp_enabled:
+            return local_skip
+        vote = torch.tensor(
+            [int(local_skip)],
+            dtype=torch.int32,
+            device=forward_batch.seq_lens.device,
+        )
+        vote = parallel.tp_group.all_reduce(vote)
+        return int(vote.item()) == parallel.tp_size
+
     def _build_late_layer_tail_metadata(
         self,
         forward_batch: ForwardBatch,
@@ -2361,6 +2600,10 @@ class DeepseekV4AttnBackend(
         max_seq_len_override: Optional[int] = None,
     ) -> DSV4Metadata:
         extend_lens_cpu = forward_batch.extend_seq_lens_cpu
+        cp_encoder_replay = (
+            is_cp_active(forward_batch)
+            and get_exec().features.enable_encoder_swa_bounded_replay
+        )
         seq_lens_cpu = forward_batch.seq_lens_cpu
         assert extend_lens_cpu is not None and seq_lens_cpu is not None
         device = forward_batch.out_cache_loc.device
@@ -2438,7 +2681,7 @@ class DeepseekV4AttnBackend(
             )
         tail_lens = async_h2d(tail_lens_cpu, dtype=torch.int32, device=device)
         cp_tail = (
-            self._late_layer_tail_cp_layout(forward_batch, token_indices, tail_lens)
+            self._late_layer_tail_cp_layout(forward_batch, token_indices, tail_lens_cpu)
             if is_cp_active(forward_batch)
             else None
         )
@@ -2537,29 +2780,39 @@ class DeepseekV4AttnBackend(
                 cp_extend_indices=cp_tail["extend_token_indices"],
                 cp_packed_rows=cp_tail["packed_rows"],
             )
-        # Same requests as the extend in use, so the same index-K slots; other rows,
-        # so its own plans.
-        if self.low_ratios and self.forward_metadata.low_ratio_k_slots is not None:
-            metadata.low_ratio_k_slots = self.forward_metadata.low_ratio_k_slots
-            metadata.low_ratio_index_plans = {}
         return metadata
 
     def _late_layer_tail_cp_layout(
         self,
         forward_batch: ForwardBatch,
         token_indices: torch.Tensor,
-        tail_lens: torch.Tensor,
+        tail_lens_cpu: list[int],
     ) -> dict:
         cp_rank = get_parallel().attn_cp_rank
         cp_size = get_parallel().attn_cp_size
         device = token_indices.device
         total = token_indices.shape[0]
-        owner_rank = token_indices % cp_size
-        counts = torch.bincount(owner_rank, minlength=cp_size).tolist()
+        # Each request contributes a contiguous suffix of its extend. Derive
+        # the interleave counts from these host lengths, before touching indices.
+        counts = [0] * cp_size
+        local_lens_cpu = []
+        extend_end = 0
+        for extend_len, tail_len in zip(
+            forward_batch.extend_seq_lens_cpu, tail_lens_cpu
+        ):
+            extend_end += extend_len
+            first_rank = (extend_end - tail_len) % cp_size
+            base, extra = divmod(tail_len, cp_size)
+            local_lens_cpu.append(base + ((cp_rank - first_rank) % cp_size < extra))
+            for rank in range(cp_size):
+                counts[rank] += base + ((rank - first_rank) % cp_size < extra)
+
         max_local = max(counts)
+        owner_rank = token_indices % cp_size
         order = torch.argsort(owner_rank, stable=True)
-        rank_starts = torch.tensor(
-            [sum(counts[:r]) for r in range(cp_size)],
+        starts = [sum(counts[:r]) for r in range(cp_size)]
+        rank_starts = async_h2d(
+            starts,
             dtype=torch.int64,
             device=device,
         )
@@ -2569,20 +2822,15 @@ class DeepseekV4AttnBackend(
         )
         gather_index = owner_rank * max_local + slot
 
-        local_tail_rows = (owner_rank == cp_rank).nonzero().squeeze(1)
+        local_tail_rows = order.narrow(0, starts[cp_rank], counts[cp_rank])
         pad_rows = max_local - counts[cp_rank]
         # Give each rank distinct padding rows in the compact tail metadata.
-        pad_start = total + sum(max_local - c for c in counts[:cp_rank])
+        pad_start = total + cp_rank * max_local - starts[cp_rank]
         local_metadata_rows = torch.cat(
             [
                 local_tail_rows,
                 torch.arange(pad_start, pad_start + pad_rows, device=device),
             ]
-        )
-        tail_request_ids = torch.repeat_interleave(
-            torch.arange(forward_batch.batch_size, device=device),
-            tail_lens.to(torch.int64),
-            output_size=total,
         )
         local_positions = torch.cat(
             [
@@ -2603,9 +2851,7 @@ class DeepseekV4AttnBackend(
             cp_metadata=cp_metadata,
             local_token_indices=(token_indices[local_tail_rows] - cp_rank) // cp_size,
             local_positions=local_positions,
-            local_lens_cpu=torch.bincount(
-                tail_request_ids[local_tail_rows], minlength=forward_batch.batch_size
-            ).tolist(),
+            local_lens_cpu=local_lens_cpu,
             pad_rows=pad_rows,
             # A per-token tensor the late MoE reads must follow the all-gather
             # layout: one max_local-row chunk per rank, indexed this way.
@@ -2860,6 +3106,8 @@ class DeepseekV4AttnBackend(
             c128_compress_metadata = create(compress_ratio=128)
         low = core_attn_metadata.low_ratios
         rows_per_request = 1 if is_ragged else num_draft_tokens
+        if _is_maca and rows_per_request > 2:
+            rows_per_request = 1 
         return DSV4Metadata(
             core_attn_metadata,
             indexer_metadata,
@@ -3285,8 +3533,9 @@ class DeepseekV4AttnBackend(
         chosen_max_seq_len = self.MAX_SEQ_LEN_FOR_CAPTURE
         if seq_lens_cpu is not None:
             seq_lens_cpu = seq_lens_cpu[:bs]
-            actual_max_seq_len = seq_lens_cpu.max().item()
-            assert actual_max_seq_len <= chosen_max_seq_len
+            if seq_lens_cpu.numel() > 0:
+                actual_max_seq_len = int(seq_lens_cpu.numpy().max())
+                assert actual_max_seq_len <= chosen_max_seq_len
 
         graph_key = bs
         if bucket == _GraphBucket.DECODE_OR_IDLE:
@@ -3297,11 +3546,15 @@ class DeepseekV4AttnBackend(
                 req_pool_indices,
                 seq_lens,
             )
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, bs - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            out_cache_loc_padded = (
+                out_cache_loc
+                if len(out_cache_loc) == bs
+                else torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, bs - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
             )
             temp_metadata = self.init_forward_metadata_decode(
                 max_seq_len=chosen_max_seq_len,
@@ -3313,11 +3566,35 @@ class DeepseekV4AttnBackend(
             block_size = self.speculative_num_draft_tokens - 1
             num_tokens_block = block_size * bs
             assert out_cache_loc is not None
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, num_tokens_block - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            captured_metadata = self.cuda_graph_metadata_of_bucket_and_bs[bucket].get(
+                bs
+            )
+            if (
+                not in_capture
+                and captured_metadata is not None
+                and actual_forward_mode != ForwardMode.IDLE
+                and self.token_to_kv_pool.request_window is None
+                and not self.trtllm_attn
+                and not self.online_c128_mtp.enabled()
+            ):
+                # During replay, the captured DSpark draft graph rebuilds
+                # swa_out_cache_loc, swa_page_indices, and swa_topk_lengths
+                # in-graph from live ForwardBatch graph buffers, and SWA-only
+                # draft attention never reads out-of-graph causal/page_table
+                # buffers.
+                self.forward_metadata = captured_metadata
+                return
+            if out_cache_loc.ndim != 1:
+                out_cache_loc = out_cache_loc.reshape(-1)
+            out_cache_loc_padded = (
+                out_cache_loc
+                if len(out_cache_loc) == num_tokens_block
+                else torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, num_tokens_block - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
             )
             self.online_c128_mtp.prepare_forward(
                 actual_forward_mode,
@@ -3325,9 +3602,6 @@ class DeepseekV4AttnBackend(
                 seq_lens,
             )
             dspark_swa_buffers = None
-            captured_metadata = self.cuda_graph_metadata_of_bucket_and_bs[bucket].get(
-                bs
-            )
             if not in_capture and captured_metadata is not None:
                 # Reuse only storage: the draft graph rebuilds both tensors from
                 # live inputs before attention. copy_ onto itself is a no-op.
@@ -3361,11 +3635,15 @@ class DeepseekV4AttnBackend(
                 f"({num_tokens_v}), got {len(out_cache_loc)}; the decode graph "
                 "runner does not yet route token-keyed ragged captures."
             )
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, num_tokens_v - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            out_cache_loc_padded = (
+                out_cache_loc
+                if len(out_cache_loc) == num_tokens_v
+                else torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, num_tokens_v - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
             )
             online_c128_state_slot_offset = self.online_c128_mtp.prepare_forward(
                 actual_forward_mode,
@@ -3400,7 +3678,10 @@ class DeepseekV4AttnBackend(
                 seq_lens,
             )
             num_tokens_per_req = self.draft_extend_num_tokens_per_req
-            if out_cache_loc is not None:
+            if (
+                out_cache_loc is not None
+                and len(out_cache_loc) != num_tokens_per_req * bs
+            ):
                 # Pad the real write locations to the captured token count so
                 # raw_out_loc reflects the actual replay out_cache_loc.
                 out_cache_loc = torch.nn.functional.pad(
@@ -3457,10 +3738,17 @@ class DeepseekV4AttnBackend(
                 forward_batch, real_num_tokens=real_num_tokens
             )
             self.init_forward_metadata_in_graph(forward_batch)
+            skip_intermediate_tail = (
+                self._should_skip_late_layers_for_intermediate_chunk(forward_batch)
+            )
+            forward_batch.skip_late_layers_for_intermediate_chunk = (
+                skip_intermediate_tail
+            )
             self.tail_forward_metadata = (
                 self._build_late_layer_tail_metadata(forward_batch)
                 if self.enable_decoder_swa_bounded_replay
                 and forward_batch.forward_mode.is_extend_without_speculative()
+                and not skip_intermediate_tail
                 else None
             )
 
@@ -3513,7 +3801,16 @@ class DeepseekV4AttnBackend(
         cp_sparse_prefill = (
             cp_active
             and self.is_dsv41
-            and get_platform().is_sm90
+            and (
+                get_platform().is_sm90
+                # Paged FlashMLA decode metadata runs out of shared memory on
+                # long MACA CP chunks. Keep the sparse-prefill route for eager
+                # interleave CP.
+                or (
+                    _is_maca
+                    and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+                )
+            )
             and not self.mega_attn
             and self.token_to_kv_pool.request_window is None
             and isinstance(
@@ -4289,9 +4586,7 @@ class DeepseekV4AttnBackend(
         if layer.compress_ratio == 1:
             core = self.forward_metadata.core_metadata
             kv, _ = layer.compressor.project(x)
-            slots = torch.where(
-                core.c1_out_loc >= 0, core.c1_out_loc, torch.zeros_like(core.c1_out_loc)
-            )
+            slots = core.c1_out_loc.clamp_min(0)
             self._low_ratio_write_group(
                 layer,
                 kv,
@@ -4454,23 +4749,46 @@ class DeepseekV4AttnBackend(
             )
             return
 
-        partner_kv, partner_score = self._low_ratio_pair_partners(
-            layer_id=layer.layer_id,
-            kv=kv,
-            score=score,
-            req=req,
-            pos=pos,
-            pad=core.raw_out_loc[:num_tokens] == 0,
-        )
-        pooled = layer.compressor.pool_pairs(
-            torch.stack([partner_kv, kv], dim=1),
-            torch.stack([partner_score, score], dim=1),
-        )
-        group_pos = torch.where(pos % 2 == 1, pos - 1, pos)
+        pad = core.raw_out_loc[:num_tokens] == 0
+        state = self.token_to_kv_pool.get_attention_compress_states(layer.layer_id)
+        state_buffer = state.kv_score_buffer.kv_score
+        if _is_maca and state_buffer.shape[1] == 2 * score.shape[1]:
+            from sglang.kernels.ops.attention.dsv4.low_ratio_state import (
+                pool_pairs_with_state,
+            )
+
+            pooled = pool_pairs_with_state(
+                kv,
+                score,
+                req,
+                pos,
+                pad,
+                state_buffer,
+                state.ring_size,
+            )
+        else:
+            partner_kv, partner_score = self._low_ratio_pair_partners(
+                layer_id=layer.layer_id,
+                kv=kv,
+                score=score,
+                req=req,
+                pos=pos,
+                pad=pad,
+            )
+            pooled = layer.compressor.pool_pairs(
+                torch.stack([partner_kv, kv], dim=1),
+                torch.stack([partner_score, score], dim=1),
+            )
         out_loc = core.c2_out_loc[:num_tokens]
-        slots = torch.where(out_loc >= 0, out_loc, torch.zeros_like(out_loc))
+        group_pos, slots = core.get_c2_decode_aux(pos, out_loc)
+        freqs = core.get_c2_decode_freqs(layer.freqs_cis, group_pos)
         self._low_ratio_write_group(
-            layer, pooled, slots, group_pos, fuse_index_store=fuse_index_store
+            layer,
+            pooled,
+            slots,
+            group_pos,
+            freqs=freqs,
+            fuse_index_store=fuse_index_store,
         )
 
     def _low_ratio_pair_partners(
@@ -4541,11 +4859,13 @@ class DeepseekV4AttnBackend(
         slots,
         group_pos,
         *,
+        freqs: Optional[torch.Tensor] = None,
         fuse_index_store=False,
     ) -> None:
         pool = self.token_to_kv_pool
         latent = layer.compressor.finish(pooled)
-        freqs = layer.freqs_cis[group_pos]
+        if freqs is None:
+            freqs = layer.freqs_cis[group_pos]
         # Index keys come from the pre-RoPE latent, so publish them first: the fp4
         # kind stores the packed fp4 rows (per-32 ue8m0, no hadamard), the int8
         # kind the MACA norm+rope rows with no hadamard (matching the no-rotation
@@ -5203,6 +5523,17 @@ class DeepseekV4AttnBackend(
                         extra_indices=extra_indices,
                         extra_topk_length=extra_topk_lengths,
                     )
+                maca_valid_kwargs = {}
+                if (
+                    _is_maca
+                    and self._maca_indices_all_valid_false is not None
+                    and q.shape[1] == 1
+                    and q.shape[0] <= self._maca_indices_all_valid_false.shape[0]
+                    and q.device == self._maca_indices_all_valid_false.device
+                ):
+                    maca_valid_kwargs["indices_all_valid_per_q"] = (
+                        self._maca_indices_all_valid_false[: q.shape[0]]
+                    )
                 o = flash_mla_with_kvcache(
                     q=q,
                     k_cache=swa_k_cache,
@@ -5224,6 +5555,7 @@ class DeepseekV4AttnBackend(
                     extra_k_cache=extra_k_cache,
                     extra_indices_in_kvcache=extra_indices,
                     extra_topk_length=extra_topk_lengths,
+                    **maca_valid_kwargs,
                 )[0]
 
             o = o.squeeze(1)
@@ -5698,7 +6030,9 @@ class DeepseekV4AttnBackend(
                 swa_replay_start = _pad_rows(
                     self.encoder_row_floor, num_rows=raw_positions.shape[0]
                 )
-            live = request_window_live_rows
+            # CP gathers KV in logical sequence order. Its window writes and
+            # history stay global; only the attention queries are reindexed.
+            live = num_tokens if num_tokens is not None else request_window_live_rows
             request_layout = window_layout(
                 req_pool_indices_repeated[:live],
                 raw_positions[:live],
@@ -5706,10 +6040,27 @@ class DeepseekV4AttnBackend(
                 capacity=self.token_to_kv_pool.request_window.capacity,
                 floor=None if swa_replay_start is None else swa_replay_start[:live],
                 num_groups=num_groups,
-                padded_rows=None if live is None else raw_positions.numel(),
+                padded_rows=(
+                    raw_positions.numel()
+                    if request_window_live_rows is not None
+                    else None
+                ),
             )
-            swa_page_indices = _pad_last_dim(request_layout.indices)
+            # CP pads raw_positions past the live tokens (6 -> 8 with cp_size 2),
+            # so the layout above covers only the live rows. The read-side tables
+            # keep a row per padded query; the padding rows read nothing (-1) and
+            # must not be treated as live queries that commit window writes.
+            padding = raw_positions.numel() - request_layout.pos.numel()
+            window_indices = request_layout.indices
             swa_topk_lengths = request_layout.lengths
+            if padding > 0:
+                window_indices = torch.nn.functional.pad(
+                    window_indices, (0, 0, 0, padding), value=-1
+                )
+                swa_topk_lengths = torch.nn.functional.pad(
+                    swa_topk_lengths, (0, padding), value=0
+                )
+            swa_page_indices = _pad_last_dim(window_indices)
             swa_out_cache_loc = request_layout.write_loc
         elif dspark_block_size is not None:
             assert (

@@ -67,6 +67,7 @@ def _make_pipeline(layer: BaseLayerWithLoRA) -> _TestLoRAPipeline:
     pipeline.lora_layers_transformer_2 = {}
     pipeline.lora_layers_critic = {}
     pipeline.is_lora_merged = {}
+    pipeline.auto_merge_rounding_loss = {}
 
     pipeline.lora_adapters["adapter"]["linear.lora_A"] = torch.ones(1, 2)
     pipeline.lora_adapters["adapter"]["linear.lora_B"] = torch.ones(2, 1)
@@ -790,3 +791,153 @@ def test_merge_cache_key_uses_the_fingerprint_taken_at_load(tmp_path, monkeypatc
     stat = adapter.stat()
     pipeline.loaded_adapter_fingerprints["adapter"] = (stat.st_size, stat.st_mtime_ns)
     assert cache_root() != before
+
+
+def _make_bf16_pipeline(
+    delta_scale: float,
+    rank: int = 16,
+    alpha: int = 1,
+    stacked_groups: int | None = None,
+) -> tuple[_TestLoRAPipeline, BaseLayerWithLoRA]:
+    out_dim = 64 * stacked_groups if stacked_groups else 64
+    base = torch.nn.Linear(64, out_dim, bias=False, dtype=torch.bfloat16)
+    base.weight.data.fill_(0.125)
+    layer = BaseLayerWithLoRA(base)
+    pipeline = _make_pipeline(layer)
+    pipeline.server_args.lora_alpha = alpha
+    pipeline.server_args.lora_merge_mode = "auto"
+    pipeline.loaded_adapter_alphas["adapter"] = alpha
+    pipeline._temporarily_disable_offload = lambda *args, **kwargs: nullcontext([])
+
+    a_shape = (stacked_groups, rank, 64) if stacked_groups else (rank, 64)
+    b_shape = (stacked_groups, 64, rank) if stacked_groups else (64, rank)
+    pipeline.lora_adapters["adapter"]["linear.lora_A"] = torch.full(
+        a_shape, delta_scale, dtype=torch.bfloat16
+    )
+    pipeline.lora_adapters["adapter"]["linear.lora_B"] = torch.full(
+        b_shape, delta_scale, dtype=torch.bfloat16
+    )
+    return pipeline, layer
+
+
+@pytest.mark.parametrize("stacked_groups", [None, 3])
+def test_auto_mode_uses_dynamic_lora_when_bf16_merge_underflows(stacked_groups):
+    # delta = rank * delta_scale^2 * (alpha / rank) = 1 * 0.01^2 = 1e-4 << 0.125 bf16 half-ULP (4.9e-4)
+    pipeline, layer = _make_bf16_pipeline(
+        delta_scale=0.01, rank=16, alpha=1, stacked_groups=stacked_groups
+    )
+
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora(
+            "adapter", "/adapter", target="transformer", merge_mode="auto"
+        )
+    assert not layer.merged
+    assert not layer.disable_lora
+
+    assert list(pipeline.auto_merge_rounding_loss.values()) == pytest.approx(
+        [1.0], abs=1e-4
+    )
+
+    # Subsequent merge_lora_weights() call (e.g. generate_with_lora) must respect auto fallback.
+    pipeline.merge_lora_weights(target="transformer", strength=1.0)
+    assert not layer.merged
+    assert not layer.disable_lora
+
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora(
+            "adapter", "/adapter", target="transformer", merge_mode="merge"
+        )
+    assert layer.merged
+
+
+@pytest.mark.parametrize("stacked_groups", [None, 3])
+def test_auto_mode_merges_normal_scale_bf16_lora(stacked_groups):
+    # delta = rank * delta_scale^2 * (alpha / rank) = 1 * 0.15^2 = 0.0225 >> 0.125 bf16 half-ULP
+    pipeline, layer = _make_bf16_pipeline(
+        delta_scale=0.15, rank=16, alpha=1, stacked_groups=stacked_groups
+    )
+
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora(
+            "adapter", "/adapter", target="transformer", merge_mode="auto"
+        )
+    assert layer.merged
+    assert next(iter(pipeline.auto_merge_rounding_loss.values())) < 0.05
+
+    # Measure the combined update when multiple adapters target this layer.
+    pipeline.loaded_adapter_paths["second"] = "/second"
+    pipeline.loaded_adapter_alphas["second"] = 1
+    pipeline.lora_adapters["second"] = dict(pipeline.lora_adapters["adapter"])
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora(
+            ["adapter", "second"],
+            ["/adapter", "/second"],
+            strength=[0.5, 0.5],
+            target="transformer",
+            merge_mode="auto",
+        )
+    assert layer.merged
+    assert len(pipeline.auto_merge_rounding_loss) == 2
+    assert all(loss < 0.05 for loss in pipeline.auto_merge_rounding_loss.values())
+
+
+@pytest.mark.parametrize("stacked_groups", [None, 3])
+def test_auto_remerge_measures_unmerged_base_and_reuses_cached_loss(stacked_groups):
+    pipeline, layer = _make_bf16_pipeline(0.01, stacked_groups=stacked_groups)
+    base = layer.weight.detach().clone()
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora("adapter", strength=100.0, merge_mode="auto")
+    assert layer.merged
+    merged = layer.weight.detach().clone()
+    assert not torch.equal(merged, base)
+    pipeline.merge_lora_weights(strength=1.0)
+    assert not layer.merged
+    assert not layer.disable_lora
+    assert torch.equal(layer.weight, base)
+    with patch.object(
+        layer, "merge_rounding_norms", side_effect=AssertionError("cache miss")
+    ):
+        pipeline.merge_lora_weights(strength=100.0)
+        assert layer.merged
+        assert torch.equal(layer.weight, merged)
+
+
+def test_auto_merge_synchronizes_cached_decisions_only_with_tp_peers():
+    from sglang.multimodal_gen.runtime.pipelines_core.lora import pipeline as module
+
+    pipeline, layer = _make_bf16_pipeline(0.01)
+    tp = SimpleNamespace(world_size=1, cpu_group=object())
+    with (
+        patch.object(module, "model_parallel_is_initialized", return_value=True),
+        patch.object(module, "get_tp_group", return_value=tp),
+        patch.object(module.dist, "all_reduce") as reduce,
+        patch(_RANK_PATCH, return_value=0),
+    ):
+        pipeline.set_lora("adapter", merge_mode="auto")
+        reduce.assert_not_called()
+        # Another TP shard missed its local cache. Both ranks must enter the
+        # loss reduction even though our own cached decision already matches.
+        tp.world_size = 2
+        reduce.side_effect = lambda value, **kw: value.fill_(1.0)
+        pipeline.set_lora("adapter", merge_mode="auto")
+        assert reduce.call_count == 2
+        assert all(
+            call.kwargs["group"] is tp.cpu_group for call in reduce.call_args_list
+        )
+        assert not layer.merged
+
+
+def test_inference_adapter_parameters_are_mutable_after_warmup():
+    layer = _make_layer()
+    with torch.inference_mode():
+        layer.set_lora_weights(
+            torch.ones(1, 2),
+            torch.ones(2, 1),
+            output_offset=torch.ones(2),
+            merge_weights=False,
+        )
+    with torch.no_grad():
+        for param in (layer.lora_A, layer.lora_B, layer.lora_output_offset):
+            assert not param.is_inference()
+            param.view(-1).add_(1)
+            assert torch.equal(param, torch.full_like(param, 2))

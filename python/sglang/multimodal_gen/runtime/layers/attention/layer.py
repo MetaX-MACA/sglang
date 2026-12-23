@@ -1849,6 +1849,7 @@ class USPAttention(nn.Module):
                 "K/V-gather SP masked attention does not support a KV-only prefix."
             )
 
+        local_key_shape = k.shape[:2]
         kv_prefix = num_replicated_prefix or num_replicated_kv_prefix
         k = self._gather_sharded_sequence(
             k,
@@ -1867,7 +1868,7 @@ class USPAttention(nn.Module):
         explicit_mask = attn_mask is not None
         if attn_mask is None:
             local_pad = int(attn_mask_meta.get("local_pad", 0))
-            attn_mask = torch.ones(q.shape[:2], dtype=torch.bool, device=q.device)
+            attn_mask = torch.ones(local_key_shape, dtype=torch.bool, device=q.device)
             if local_pad:
                 attn_mask[:, -local_pad:] = False
         elif attn_mask.dim() != 2:
@@ -1886,8 +1887,14 @@ class USPAttention(nn.Module):
                 )
             attn_mask = attn_mask.to(dtype=torch.bool)
 
+        # Cross-attention masks describe K/V, not Q. In LTX audio/video
+        # attention the two modalities have different sequence lengths, and
+        # even equal lengths do not imply matching padding positions.
+        query_mask = None if self.is_cross_attention else attn_mask
         cache_key = (
             tuple(attn_mask.shape),
+            tuple(q.shape[:2]),
+            self.is_cross_attention,
             num_replicated_prefix,
             num_replicated_suffix,
             explicit_mask,
@@ -1917,7 +1924,22 @@ class USPAttention(nn.Module):
             and q.device.type == "cuda"
             and q.dtype in (torch.float16, torch.bfloat16)
         ):
-            if (
+            batch_size, query_len = q.shape[:2]
+            if query_mask is None:
+                query_meta = cached.get("query_meta")
+                if query_meta is None:
+                    query_meta = {
+                        "cu_seqlens": torch.arange(
+                            0,
+                            (batch_size + 1) * query_len,
+                            query_len,
+                            dtype=torch.int32,
+                            device=q.device,
+                        ),
+                        "max_seqlen": query_len,
+                    }
+                    cached["query_meta"] = query_meta
+            elif (
                 explicit_mask
                 and attn_mask_meta is not None
                 and all(
@@ -1941,8 +1963,9 @@ class USPAttention(nn.Module):
                 key_meta = build_varlen_mask_meta(key_mask)
                 cached["key_meta"] = key_meta
 
-            batch_size, query_len = q.shape[:2]
-            q_unpad = q.reshape(-1, *q.shape[2:]).index_select(0, query_meta["indices"])
+            q_unpad = q.reshape(-1, *q.shape[2:])
+            if query_mask is not None:
+                q_unpad = q_unpad.index_select(0, query_meta["indices"])
             k_unpad = k.reshape(-1, *k.shape[2:]).index_select(0, key_meta["indices"])
             v_unpad = v.reshape(-1, *v.shape[2:]).index_select(0, key_meta["indices"])
             out_unpad = flash_attn_varlen_func(
@@ -1957,6 +1980,10 @@ class USPAttention(nn.Module):
                 causal=False,
                 ver=_fa_backend.fa_ver,
             )
+            if query_mask is None:
+                return out_unpad.reshape(
+                    batch_size, query_len, *out_unpad.shape[1:]
+                )
             return fused_scatter_to_padded(
                 out_unpad,
                 query_meta["inv_indices"],
@@ -1992,7 +2019,7 @@ class USPAttention(nn.Module):
                 is_causal=False,
                 scale=self.softmax_scale,
             ).transpose(1, 2)
-        return out * attn_mask[:, :, None, None]
+        return out if query_mask is None else out * query_mask[:, :, None, None]
 
     def _forward_with_replicated_prefix(
         self,

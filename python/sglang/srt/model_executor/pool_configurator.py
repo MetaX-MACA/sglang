@@ -121,14 +121,14 @@ logger = logging.getLogger(__name__)
 
 
 def _charges_dflash_draft_kv_per_token(kvc: KVCacheConfigurator) -> bool:
-    """A DFLASH draft KV ring is charged as a fixed pool instead
-    (KVCacheConfigurator._dflash_draft_kv_ring_bytes)."""
+    """DFLASH and decode-seeded DSpark rings have a fixed per-request budget."""
     return (
         not kvc.is_draft_worker
         and kvc.spec_algorithm.is_dflash_family()
         # DFLASH and DSPARK only build the draft on the final PP stage.
         and (kvc.pp_size == 1 or kvc.pp_group.is_last_rank)
         and not get_spec().speculative_dflash_draft_kv_ring
+        and get_spec().speculative_dspark_pd_draft_kv_source != "random"
     )
 
 
@@ -649,12 +649,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             hf_config=model_config.hf_config,
             num_layers=num_layers,
             kv_shard_size=kvc.kv_shard_size,
+            dcp_size=1 if kvc.is_draft_worker else dcp_size,
         )
         return cell_size
 
     @staticmethod
     def _compute_qsa_cell_size(
-        *, hf_config, num_layers: int, kv_shard_size: int
+        *, hf_config, num_layers: int, kv_shard_size: int, dcp_size: int = 1
     ) -> int:
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,
@@ -669,14 +670,20 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         qsa_profile = parse_qsa_profile(hf_config)
         if qsa_profile is None:
             return 0
-        # Under KV sharding the compressed keys stay replicated over the
-        # N-times widened logical slot space (see QSATokenToKVPool).
-        return kv_shard_size * QSATokenToKVPool.qsa_bytes_per_token(
-            kv_heads=qsa_profile.kv_heads,
-            head_dim=qsa_profile.head_dim,
-            compress_ratio=qsa_profile.compress_ratio,
-            num_layers=num_layers,
-            compressed_dtype=resolve_qsa_indexer_dtype(get_model().qsa_indexer_dtype),
+        # Full K/V are sharded, while compressed index keys cover every logical
+        # slot. Draft sizing passes 1 here and widens the entire draft pool later.
+        return (
+            kv_shard_size
+            * dcp_size
+            * QSATokenToKVPool.qsa_bytes_per_token(
+                kv_heads=qsa_profile.kv_heads,
+                head_dim=qsa_profile.head_dim,
+                compress_ratio=qsa_profile.compress_ratio,
+                num_layers=num_layers,
+                compressed_dtype=resolve_qsa_indexer_dtype(
+                    get_model().qsa_indexer_dtype
+                ),
+            )
         )
 
     def _compute_dsa_indexer_cell_size(
@@ -1091,6 +1098,13 @@ def compute_swa_request_cap(
     """Worst-case SWA slots the scheduler holds live at max_running_requests."""
     draft_tokens = get_spec().speculative_num_draft_tokens or 1
     eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
+    pd_decode = get_disagg().disaggregation_mode == "decode"
+    if pd_decode:
+        from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
+
+        if not windows_retire_by_forward():
+            # Token-cadence eviction bounds the retired-but-live window in rows.
+            draft_tokens = 1
 
     # __________[padding][eviction_interval][window]
     # Padding to make sure eviction point is page-aligned.
@@ -1104,9 +1118,9 @@ def compute_swa_request_cap(
     if max_running_requests is None:
         max_running_requests = get_schedule().max_running_requests
     num_reqs = max(1, max_running_requests // attn_dp_size)
-    if get_disagg().disaggregation_mode == "decode":
+    if pd_decode:
         return (
-            per_request * num_reqs
+            ceil_align(per_request, page_size) * num_reqs
             + (window + page_size) * get_disagg().disaggregation_decode_extra_slots
         )
     else:

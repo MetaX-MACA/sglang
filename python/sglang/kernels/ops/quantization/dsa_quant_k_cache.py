@@ -5,41 +5,18 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.attention.dsa.kv_cache_layout import (
-    QUANT_GROUP_SIZE,
-    validate_int8_kv_cache,
-)
 from sglang.srt.utils import is_gfx95_supported
 
 
 def quantize_k_cache_int8_separate(
     k_nope: torch.Tensor, k_rope: Optional[torch.Tensor]
 ):
-    """Pack [INT8 NoPE | FP32 scales] and BF16 RoPE as separate byte tensors."""
-    nope = k_nope.squeeze(1) if k_nope.ndim == 3 else k_nope
-    if k_rope is None:
-        rope = nope.new_empty((nope.shape[0], 0))
-    else:
-        rope = k_rope.squeeze(1) if k_rope.ndim == 3 else k_rope
-    if nope.ndim != 2 or rope.ndim != 2:
-        raise ValueError("DSA INT8 writer expects [tokens, dim] or [tokens, 1, dim]")
-    validate_int8_kv_cache(nope.shape[1], rope.shape[1])
-    if nope.shape[0] != rope.shape[0] or nope.device != rope.device:
-        raise ValueError("DSA INT8 NoPE and RoPE must have matching rows and devices")
-    if nope.dtype is not torch.bfloat16 or rope.dtype is not torch.bfloat16:
-        raise TypeError("DSA INT8 writer expects BF16 NoPE and RoPE inputs")
-
-    num_tokens, dim_nope = nope.shape
-    packed = torch.empty(
-        (num_tokens, dim_nope + dim_nope // QUANT_GROUP_SIZE * 4),
-        dtype=torch.uint8,
-        device=nope.device,
+    """Use the shared packed MLA writer with the existing DSA numeric policy."""
+    from sglang.kernels.ops.kvcache.mla_int8 import (
+        quantize_k_cache_int8_separate as quantize_mla_int8,
     )
-    if num_tokens:
-        quant, scales = act_quant_int8(nope.contiguous(), QUANT_GROUP_SIZE)
-        packed[:, :dim_nope] = quant.view(torch.uint8)
-        packed[:, dim_nope:] = scales.contiguous().view(torch.uint8)
-    return packed.unsqueeze(1), rope.contiguous().view(torch.uint8).unsqueeze(1)
+
+    return quantize_mla_int8(k_nope, k_rope, policy="dsa")
 
 
 def fp8_ds_mla_row_width(d_nope: int, d_rope: int) -> int:
@@ -373,6 +350,8 @@ def _act_quant_int8_kernel(
     N,
     group_size: tl.constexpr,
     round_scale: tl.constexpr,
+    y_row_stride: tl.constexpr,
+    scale_row_stride: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -423,16 +402,20 @@ def _act_quant_int8_kernel(
     y = tl.minimum(tl.maximum(y, int8_min), int8_max)
     y_int8 = y.to(tl.int8)
 
-    y_ptrs = Y_ptr + rows[:, None] * N + cols[None, :]
+    y_ptrs = Y_ptr + rows[:, None] * y_row_stride + cols[None, :]
     tl.store(y_ptrs, y_int8, mask=mask)
 
-    s_ptrs = S_ptr + rows * (N // group_size) + pid_n
+    s_ptrs = S_ptr + rows * scale_row_stride + pid_n
     tl.store(s_ptrs, scale, mask=rows < M)
 
 
 # launch
 def act_quant_int8(
-    x: torch.Tensor, block_size: int = 128, scale_fmt: Optional[str] = None
+    x: torch.Tensor,
+    block_size: int = 128,
+    scale_fmt: Optional[str] = None,
+    *,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Quantizes the input tensor `x` using block-wise quantization with Triton.
@@ -457,12 +440,16 @@ def act_quant_int8(
     x_flat = x.view(-1, N)
     M = x_flat.size(0)
 
-    y = torch.empty_like(x_flat, dtype=torch.int8)
-    y_flat = y.view(-1, N)
-    # scale shape
-    # s = torch.empty((*x.size()[:-1], N // block_size), dtype=torch.float32, device=x.device)
-    s = x.new_empty(*x.size()[:-1], N // block_size, dtype=torch.float32)
-    s_flat = s.view(-1, N // block_size)
+    if out is None:
+        y_flat = torch.empty_like(x_flat, dtype=torch.int8)
+        s_flat = x.new_empty((M, N // block_size), dtype=torch.float32)
+    else:
+        # The CP caller writes K and its scale into adjacent columns of one buffer.
+        y_flat, s_flat = out
+        assert y_flat.shape == (M, N) and y_flat.dtype == torch.int8
+        assert s_flat.shape == (M, N // block_size) and s_flat.dtype == torch.float32
+        assert y_flat.device == s_flat.device == x.device
+        assert y_flat.stride(-1) == s_flat.stride(-1) == 1
 
     BLOCK_M = 32
     BLOCK_N = block_size
@@ -476,12 +463,14 @@ def act_quant_int8(
         M=M,
         N=N,
         group_size=block_size,
-        round_scale=scale_fmt is not None,
+        round_scale=round_scale,
+        y_row_stride=y_flat.stride(0),
+        scale_row_stride=s_flat.stride(0),
         BLOCK_M=BLOCK_M,
         BLOCK_N=block_size,
         num_stages=0 if round_scale else 2,
     )
 
-    y = y.view(*x.shape)
-    s = s.view(*x.shape[:-1], N // block_size)
+    y = y_flat.view(*x.shape)
+    s = s_flat.view(*x.shape[:-1], N // block_size)
     return y, s

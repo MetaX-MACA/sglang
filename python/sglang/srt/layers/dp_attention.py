@@ -36,7 +36,9 @@ from sglang.srt.runtime_context import (
     get_resources,
     get_spec,
     get_stream,
+    process_model_config,
 )
+from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
 from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_xpu
 from sglang.srt.utils.common import ceil_align
 
@@ -66,6 +68,34 @@ def deployment_attn_dp_size() -> int:
     """
     parallel = get_parallel()
     return parallel.num_dp_ranks if parallel.attn_dp_enabled else 1
+
+
+def requires_engram_dp_token_counts(model_config: ModelConfig) -> bool:
+    """Whether row-sharded Engram needs per-rank token counts for its DP gather."""
+    if not getattr(model_config, "use_engram", False):
+        return False
+    parallel = get_parallel()
+    if parallel.tp_size <= 1 or parallel.attn_dp_size <= 1:
+        return False
+    from sglang.srt.arg_groups.engram_config import (
+        EngramLookup,
+        EngramPlacement,
+        EngramReplication,
+    )
+
+    cfg = get_exec().offload.engram_config
+    if cfg is None:
+        return True
+    if cfg.replication == EngramReplication.GROUP_SHARDS:
+        return False
+    if cfg.lookup == EngramLookup.PEER_READ:
+        return False
+    if (
+        cfg.placement == EngramPlacement.CPU
+        and cfg.replication == EngramReplication.PER_NODE
+    ):
+        return False
+    return True
 
 
 def dp_gather_width() -> int:
@@ -665,6 +695,8 @@ def _dp_gather_via_all_reduce(
     forward_batch: ForwardBatch,
     is_partial: bool,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    group=None,
 ):
     local_start_pos, local_num_tokens = get_dp_local_info(forward_batch)
 
@@ -691,7 +723,9 @@ def _dp_gather_via_all_reduce(
             start, length = _cp_shard_rows(forward_batch, cp_shard_counts)
             global_tokens[start : start + length].copy_(local_tokens[:length])
 
-    if world_dp_gather_enabled():
+    if group is not None:
+        global_tokens.copy_(group.all_reduce(global_tokens))
+    elif world_dp_gather_enabled():
         torch.distributed.all_reduce(
             global_tokens,
             op=torch.distributed.ReduceOp.SUM,
@@ -1063,7 +1097,14 @@ def dp_gather_replicate(
     local_tokens: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    group=None,
 ):
+    if group is not None:
+        _dp_gather_via_all_reduce(
+            global_tokens, local_tokens, forward_batch, is_partial=False, group=group
+        )
+        return
     _dp_gather(
         global_tokens,
         local_tokens,
@@ -1317,6 +1358,12 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
         assert get_parallel().num_dp_ranks > 1, (
             "attention DP needs more than one DP rank"
         )
+        if moe_a2a_backend.is_deepep() and dfly_targets_hy4_flash(
+            process_model_config().hf_config.architectures
+        ):
+            # Sharded Engram gathers token hashes across TP even without DFLY.
+            # Idle ranks must use the same padded row count as active ranks.
+            return True
         if get_exec().moe.elastic_ep_backend is not None:
             from sglang.srt.elastic_ep.elastic_ep import (
                 elastic_expanded_world_enabled,

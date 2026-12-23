@@ -635,6 +635,8 @@ class Envs:
     # plane; off, or no such plane, keeps the NCCL all-gather.
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
+    # Optional physical expert capacity for a DeepSeek-V4 DSpark draft.
+    SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS = EnvInt(0)
     # Load draft-local vocabulary weights from quantized DSpark checkpoints.
     # whether dspark share embed and lmhead with target model
     SGLANG_DSPARK_SEPARATE_EMBED_AND_LMHEAD = EnvBool(False)
@@ -770,6 +772,8 @@ class Envs:
     # in seconds. Set if you observe high memory accumulation over a long serving period.
     SGLANG_EMPTY_CACHE_INTERVAL = EnvFloat(-1)
     SGLANG_SCHEDULER_MAX_RECV_PER_POLL = EnvInt(-1)
+    # Fuse group-GEMM down-projection epilogue with DeepEP combine.
+    SGLANG_ENABLE_SBO_MASK_COMBINE = EnvBool(False)
     SGLANG_SCHEDULER_SKIP_ALL_GATHER = EnvBool(False)
     SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION = EnvBool(False)
     SGLANG_REQ_WAITING_TIMEOUT = EnvFloat(-1)  # in seconds
@@ -818,6 +822,7 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
+    SGLANG_DISABLE_MULTIMEM_ALL_GATHER = EnvBool(False)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
@@ -888,14 +893,11 @@ class Envs:
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
-    # DeepSeek-V4 PD only: declare the DECODE peer's speculative draft-token
-    # count on the PREFILL node. The prefill node does not load a draft model,
-    # but its compress-state rings (c4/c128) and SWA ring must have the same
-    # shape as the decode peer's, or the state transfer stride mismatches and
-    # the peer is rejected ("swa item length mismatch"). Set this to the same
-    # value as decode's --speculative-num-draft-tokens; 0 keeps today's
-    # behavior (rings sized from this process's own spec config).
-    SGLANG_PD_PEER_SPECULATIVE_NUM_DRAFT_TOKENS = EnvInt(5)
+    # DeepSeek-V4 PD: when only decode runs speculative decoding, set this on
+    # prefill to the decode peer's resolved draft-token count. The transfer
+    # requires matching compressor-state and SWA strides. By default each
+    # process sizes its rings from its own speculative decoding configuration.
+    SGLANG_PD_PEER_SPECULATIVE_NUM_DRAFT_TOKENS = EnvInt(0)
     # Deferred decode-side KV release: on abort, hold an in-flight request's KV
     # pages/slot until the prefill acks the transfer drained, or the timeout
     # below fires. Only applies to backends that ack the drain
@@ -909,12 +911,58 @@ class Envs:
     # ===================================================================
     # PD disaggregation optimization (Metax)
     # ===================================================================
+    MX_ENABLE_FUSE_MHC_PRE = EnvBool(False)
+    MX_ENABLE_DSV41_MEGA_MHC = EnvBool(False)
     MX_ENABLE_FUSE_RMSNORM_QUANT = EnvBool(False)
+    MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL = EnvBool(False)
+    MX_ENABLE_STRIDED_RMSNORM_INT8 = EnvBool(False)
+    SGLANG_QWEN38_ENABLE_MASKED_INT8_PACK = EnvBool(False)
+    MX_ENABLE_GLM5_NEXT_MEGA_MHC = EnvBool(False)
+    MX_ENABLE_GLM5_NEXT_MEGA_MHC_ATTN_INPUT = EnvBool(False)
+    MX_ENABLE_GLM5_NEXT_TILELANG_MHC_RMSNORM = EnvBool(False)
     MX_ENABLE_FUSE_SILUMUL_QUANT = EnvBool(False)
     MX_ENABLE_DEQUANT_BF16 = EnvBool(False)
     MX_DEEPEP_DISPATCH_PACK_ALIGN_SIZE = EnvInt(256)
+    # Guarded TileLang Split-KV sparse-attention kernels (MACA, BF16,
+    # H64/D512/TopK2112, no-LSE path only); falls back to the original
+    # v1/v2 kernels when off or shapes are unsupported.
+    MX_ENABLE_TILELANG_SPLITKV = EnvBool(False)
+    # GLM5.3 KDA: reuse CPU-side extend_seq_lens to derive the logical token
+    # count and skip a GPU scalar read; guarded to plain target-EXTEND without
+    # mamba tracking. Opt-in: combining with projection fusion regressed with
+    # Triton MoE.
+    MX_ENABLE_TILELANG_INT8_MQA_LOGITS = EnvStr("triton")
+    MX_ENABLE_FLASH_MLA_METADATA_CACHE = EnvBool(False)
+    MX_ENABLE_DSA_INDEXER_GEMM_BF16 = EnvBool(False)
+    MX_USE_INDEXER_LOGITS_OPT = EnvBool(True)
+    MX_ENABLE_KDA_PROJECTION_FUSION = EnvBool(False)
+    MX_ENABLE_KDA_CPU_TOKENS = EnvBool(False)
+    # GLM5.3 KDA (MACA): use mcoplib fused_sigmoid_gating_delta_rule_update
+    # (recurrent/verify) and chunk_gated_delta_rule_fwd_h (chunk-H) kernels.
+    # Off falls back to the native sglang Triton kernels; requires a recent
+    # mcoplib build.
+    MX_USE_MCOPLIB_KDA = EnvBool(False)
+    # DSA sparse attention via mcoplib's tilelang_sparse_fwd instead of the
+    # in-tree tilelang kernels (MACA).
+    MX_ENABLE_MCOPLIB_TILELANG_DSA = EnvBool(False)
+    # GLM5.3 MoE router (n_group=1, topk<=8): mcoplib._moe_C.grouped_topk.
+    MX_USE_MCOPLIB_GROUPED_TOPK = EnvBool(False)
+    # GLM5.3 MoE (MACA): mcoplib persistent silu_mul_quant_varlen for the
+    # masked experts activation+quant.
+    MX_USE_MCOPLIB_SILU_MUL_QUANT_VARLEN = EnvBool(False)
+    # FP8 weight/activation scale layout switched to column-major so a later
+    # scale.T.contiguous() becomes a no-op. Affects all FP8 models when on;
+    # PD decode with this on is known to trap, keep off by default.
+    MX_TRANS_FP8_SCALE_LAYOUT = EnvBool(False)
     MX_ENABLE_SBO_OVERLAP_DISPATCH = EnvBool(False)
     MX_ENABLE_DSV4_SBO_MOE_SEPARATE_STREAM = EnvBool(False)
+    # Override the MACA W4A8 masked down-GEMM grid size in SBO mode.
+    # A non-positive value preserves the runtime-selected number of SMs.
+    MX_MASKED_INT8_INT4_GEMM_NUM_BLOCKS = EnvInt(0)
+    # Skip bounded-replay late layers for intermediate chunked-prefill chunks.
+    # The final chunk recomputes the complete SWA tail.
+    MX_ENABLE_DSV41_SKIP_INTERMEDIATE_CHUNK_TAIL = EnvBool(False)
+    MX_ENABLE_DEEP_GEMM_OPS = EnvBool(False)
     MX_ENABLE_WARMUP_OUTPUT = EnvBool(True)
     MX_DSV4_PAGED_MQA_LOGITS_BACKEND = EnvStr("maca_c")
     MX_OPT_DSV4_PREFILL_ATTN = EnvBool(True)
@@ -922,7 +970,45 @@ class Envs:
     MX_OPT_MHC_PRE = EnvBool(True)
     MX_OPT_MHC_POST = EnvBool(True)
     MX_ENABLE_FUSE_ACT_FP8_QUANT = EnvBool(False)
-    MX_TRANS_FP8_SCALE_LAYOUT = EnvBool(False)
+    MX_ENABLE_FUSE_MHC_PRE = EnvBool(False)
+    MX_ENABLE_FUSE_CANDIDATE_BLOCKS = EnvBool(False)
+    MX_FP8_MM_FORCE_DEEPGEMM = EnvBool(False)
+    # Opt-in single-stream gate: disable the DSA indexer's alternate stream.
+    MX_DISABLE_INDEXER_ALT_STREAM = EnvBool(False)
+    MX_INDEXER_CP_QUANT_BEFORE_GATHER = EnvBool(False)
+    # Dedup the query-expanded tilelang decode/verify FP8 KV dequant to
+    # one row per request (target-verify / draft-extend repeat each request's
+    # shared top-k slots once per draft token).
+    MX_ENABLE_NSA_FP8_KV_UNIQUE_SLOTS = EnvBool(False)
+    # Dequantize FP8 KV rows selected by top-k before the TileLang decode/verify
+    # kernel on platforms without a native-FP8 TileLang build (e.g. MACA C550).
+    MX_ENABLE_NSA_FP8_DEQUANT_TILELANG = EnvBool(False)
+    # GLM-5.3-Flash INT8 packed KV master switch:
+    # 1 = flashmla_sparse prefill + selected-row dequant FlashMLA decode
+    # 0 = TileLang prefill + TileLang decode.
+    MX_ENABLE_GLM53_INT8_KV_FLASHMLA = EnvBool(False)
+    # Use the one-program-per-token optimized FP8 KV quant/dequant Triton
+    # kernels in place of the grid-per-block originals.
+    MX_ENABLE_NSA_FP8_KV_STORE = EnvBool(False)
+    MX_ENABLE_NSA_FP8_KV_OPTIMIZED_QDQ = EnvBool(False)
+    # Use the mcoplib AOT kpool_topk_transform kernel instead of the CUDA-JIT
+    # build. Requires an mcoplib version providing the op.
+    MX_KPOOL_TOPK_TRANSFORM = EnvBool(False)
+    # Before chunking DSA MQA logits, return unused PyTorch allocator blocks to
+    # the driver and re-measure the logits memory budget once.
+    MX_SGLANG_OPT_MQA_CHUNK = EnvBool(False)
+    # GLM5.3FLASH kill-switches for alternate-stream overlap.
+    MX_DISABLE_GLM_5_3_FLASHMULTI_STREAM = EnvBool(False)
+    MX_DISABLE_INDEXER_POLL_ALT_STREAM = EnvBool(False)
+    # Keep the draft CUDA graph on admission of a seedless request by
+    # zero-padding its missing DSA top-k seed rows (verification stays exact).
+    MX_DRAFT_SEED_GRAPH = EnvBool(True)
+    # GLM5.3 prefill MoE: fuse top-k reduction with the shared-expert add.
+    MX_FUSE_MOE_SUM_ADD = EnvBool(False)
+    # Quantize compatible shared and routed expert inputs once per token.
+    MX_ENABLE_MOE_INT8_QUANT_ONCE = EnvBool(False)
+    MX_MOE_CP_INT8_GATHER = EnvBool(False)
+    MX_MOE_CP_INT8_VERIFY = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
@@ -1060,6 +1146,11 @@ class Envs:
     # ===================================================================
     SGLANG_HICACHE_MOONCAKE_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_MOONCAKE_REUSE_TE = EnvBool(True)
+    SGLANG_HICACHE_MOONCAKE_COMBINE_READ = EnvBool(False)
+    SGLANG_HICACHE_MOONCAKE_DEDUP_PREFETCH = EnvBool(False)
+    SGLANG_HICACHE_MOONCAKE_SHARED_READ_DIR = EnvStr(None)
+    SGLANG_HICACHE_MOONCAKE_PIPELINE_READ = EnvBool(False)
+    SGLANG_HICACHE_MOONCAKE_CP_INTERLEAVED_READ = EnvBool(False)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")
@@ -1427,6 +1518,9 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
+    # GLM-5.3 Flash: quantize BF16 KDA projections on load. The fused input
+    # requires qkv_proj,f_a_proj,g_a_proj together. o_proj is independent.
+    SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(())
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
     # since the block-scale MoE kernel lacks SwiGLU-OAI
@@ -1713,6 +1807,8 @@ class Envs:
     # read by several call sites; do not use in new code.
     SGLANG_DEEPEP_BF16_DISPATCH = EnvBool(False)
     SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
+    # Size the shared low-latency buffer for the largest model using it.
+    SGLANG_DEEPEP_MAX_NUM_EXPERTS = EnvInt(0)
     # Per-rank buffer capacity, not a model token limit.
     SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     # 0 lets ElasticBuffer select its theoretical communication SM/QP counts.
@@ -1790,6 +1886,12 @@ class Envs:
     SGLANG_FORCE_FUSED_OP_BACKEND = EnvStr(None)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
+    # HYV4 iHC backend policy: hpc | triton | mode (hpc for prefill, Triton/Torch
+    # for decode) | batch (Triton pre below the T threshold, hpc otherwise).
+    SGLANG_HY4_IHC_DECODE_POLICY = EnvStr("hpc")
+    # Token count at which the batch policy switches standalone pre to hpc.
+    # Measured H200 D=6144 crossover with 156 cycled weight matrices: ~130.
+    SGLANG_HY4_IHC_PRE_T_THRESHOLD = EnvInt(128)
 
     # ===================================================================
     # Logits and log-probability processing
@@ -1956,6 +2058,8 @@ class Envs:
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
+    # Optional role assertion for GLM5.3 DSpark PD launch scripts.
+    SGLANG_GLM53_DSPARK_PD = EnvStr("")
     SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE = EnvBool(False)
     # Skip draft_extend while adaptive spec is at steps=0 (drafting disabled).
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
@@ -2017,6 +2121,9 @@ class Envs:
     # ===================================================================
     # Multimodal CUDA IPC transport
     # ===================================================================
+    SGLANG_DISABLE_CUDA_IPC = EnvBool(False)
+    # Older ComfyUI launchers use the diffusion-specific spelling.
+    SGLANG_DIFFUSION_DISABLE_CUDA_IPC = EnvBool(False)
     # Reuse the mapping for the already-allocated bounded CUDA IPC pool. This
     # has no effect unless CUDA IPC feature transport is explicitly selected.
     SGLANG_USE_IPC_POOL_HANDLE_CACHE = EnvBool(True)
@@ -2071,6 +2178,9 @@ class Envs:
     # breaking the graph at every KDA layer (layers/attention/linear/
     # kda_prefill_graph.py); this kill-switch restores the eager break.
     SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND = EnvBool(False)
+    # MACA PP workaround for Kimi-K3.1 INT4: host-wait on the forward
+    # stream after eager prefill or the complete breakable prefill replay.
+    SGLANG_ENABLE_PREFILL_HOST_SYNC = EnvBool(True)
     # Sequences a captured KDA extend bucket accepts; a larger prefill batch on
     # any dp rank runs the step eagerly. Bounds the padded grids and scratch.
     SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS = EnvInt(128)
@@ -2227,6 +2337,12 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    # Encoder SWA bounded replay under prefill CP: fold the replay rows into the
+    # prefill extend (one forward) instead of the separate replay forward.
+    # 0 restores the two-pass path for a deployment that needs it.
+    SGLANG_OPT_DSV41_CP_FOLD_ENCODER_SWA = EnvBool(True)
+    # Print every folded encoder SWA replay batch (debug only).
+    SGLANG_DEBUG_DSV41_CP_FOLD_ENCODER_SWA = EnvBool(False)
     # engram debug env, make server start up faster, just for debug
     SGLANG_DEBUG_ENGRAM_USE_PIN_MEM = EnvBool(False)
 

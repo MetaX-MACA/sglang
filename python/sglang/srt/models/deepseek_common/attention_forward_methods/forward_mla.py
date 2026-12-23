@@ -13,6 +13,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     per_token_group_quant_mla_deep_gemm_masked_fp8,
 )
 from sglang.srt.environ import envs
+from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.dsa.utils import is_graph_dsa_split_op_surface
 from sglang.srt.layers.attention.dsa_backend import (
@@ -84,6 +85,14 @@ if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
 
+def _indexer_tensor(value):
+    # MACA fused RMSNorm passes (quantized, scale, BF16). Only the projections
+    # consume the quantized pair. The KPool indexer needs the BF16 tensor.
+    if _is_maca and isinstance(value, tuple) and len(value) == 3:
+        return value[2]
+    return value
+
+
 def is_kv_b_lora_active(attn_module: DeepseekV2AttentionMLA) -> bool:
     return getattr(getattr(attn_module, "kv_b_proj", None), "set_lora", False)
 
@@ -143,7 +152,39 @@ if _is_cuda:
         from mctlassEx import ScaledGEMM
         from sgl_kernel import scaled_int8_quant
 
-        scaled_gemm_int8 = ScaledGEMM()
+        _scaled_gemm_int8 = ScaledGEMM()
+
+        def _scaled_gemm_int8_fake_impl(
+            M: int,
+            N: int,
+            K: int,
+            A: torch.Tensor,
+            B: torch.Tensor,
+            C: torch.Tensor,
+            scale_a: torch.Tensor,
+            scale_b: torch.Tensor,
+            bias: Optional[torch.Tensor],
+        ) -> None:
+            return
+
+        @register_custom_op(
+            mutates_args=["C"], fake_impl=_scaled_gemm_int8_fake_impl
+        )
+        def scaled_gemm_int8(
+            M: int,
+            N: int,
+            K: int,
+            A: torch.Tensor,
+            B: torch.Tensor,
+            C: torch.Tensor,
+            scale_a: torch.Tensor,
+            scale_b: torch.Tensor,
+            bias: Optional[torch.Tensor],
+        ) -> None:
+            gemm_shapes = [M, N, K]
+            _scaled_gemm_int8(gemm_shapes, A, B, C, scale_a, scale_b, bias)
+            return
+
     from sglang.kernels.ops.gemm import bmm_fp8
 
 
@@ -422,8 +463,8 @@ class DeepseekMLAForwardMixin:
     ) -> Optional[torch.Tensor]:
         """Run the shared MLA / dense MHA indexer; MLA_ROCM bypasses this hook."""
         return self.indexer(
-            x=hidden_states,
-            q_lora=q_lora,
+            x=_indexer_tensor(hidden_states),
+            q_lora=_indexer_tensor(q_lora),
             positions=positions,
             forward_batch=forward_batch,
             layer_id=self.layer_id,
@@ -464,7 +505,11 @@ class DeepseekMLAForwardMixin:
         self._q8kv8_qprep_overlap_pending = False
         self._kv_cache_saved_early = False
         attention_output_gate = (
-            self.prepare_attention_output_gate(hidden_states)
+            self.prepare_attention_output_gate(
+                hidden_states[2]
+                if isinstance(hidden_states, tuple) and len(hidden_states) == 3
+                else hidden_states
+            )
             if hasattr(self, "prepare_attention_output_gate")
             else None
         )
@@ -493,6 +538,15 @@ class DeepseekMLAForwardMixin:
         if q_replicate_active:
             # force standard absorb so the full-head w_kc bmm runs
             fuse_bmm_attention = False
+        if isinstance(hidden_states, tuple):
+            q_len = hidden_states[0].shape[0]
+            q_input = torch.empty([q_len, self.num_local_heads, self.kv_lora_rank + self.qk_rope_head_dim],
+                                dtype=torch.bfloat16, device=hidden_states[0].device)
+        else:
+            q_len = hidden_states.shape[0]
+            q_input = hidden_states.new_empty(
+                q_len, self.num_local_heads, self.kv_lora_rank + self.qk_rope_head_dim
+            )
         q_lora = None
         topk_indices = None
         q_nope = None
@@ -516,6 +570,7 @@ class DeepseekMLAForwardMixin:
             if (
                 overlap_qk_norm
                 and self.alt_stream is not None
+                and not envs.MX_DISABLE_INDEXER_ALT_STREAM.get()
                 and get_is_capture_mode()
             ):
                 current_stream = torch.cuda.current_stream()
@@ -531,11 +586,12 @@ class DeepseekMLAForwardMixin:
             # q_lora needed by indexer
             if self.use_dsa:
                 if q_lora is None:
-                    q_lora = q
+                    q_lora = q[2] if isinstance(q, tuple) and len(q) == 3 else q
 
             # Q projection/absorb is independent of the indexer in decode and verify.
             if (
                 self.alt_stream is not None
+                and not envs.MX_DISABLE_INDEXER_ALT_STREAM.get()
                 and get_is_capture_mode()
                 and (
                     forward_batch.forward_mode.is_decode_or_idle()
@@ -637,6 +693,7 @@ class DeepseekMLAForwardMixin:
                     and _ENABLE_DSA_Q8KV8_BORN_FP8_Q
                     and fusion_plan is None
                     and self.alt_stream is not None
+                    and not envs.MX_DISABLE_INDEXER_ALT_STREAM.get()
                     and q_lora is not None
                     and self.rotary_emb is not None
                     and getattr(self.prepare_mla_qkv, "__func__", None)
@@ -669,8 +726,8 @@ class DeepseekMLAForwardMixin:
                     if self.should_run_indexer(prev_topk_indices):
                         if cp_overlap is not None:
                             topk_indices = cp_overlap.run_indexer(
-                                x=hidden_states,
-                                q_lora=q_lora,
+                                x=_indexer_tensor(hidden_states),
+                                q_lora=_indexer_tensor(q_lora),
                                 positions=positions,
                                 forward_batch=forward_batch,
                                 layer_id=self.layer_id,
@@ -1248,7 +1305,9 @@ class DeepseekMLAForwardMixin:
                 device=attn_output.device,
             )
             scaled_gemm_int8(
-                [num_tokens, v_head_dim, kv_lora],
+                num_tokens,
+                v_head_dim,
+                kv_lora,
                 attn_output_quant_val,
                 self.w_vc,
                 attn_bmm_output,

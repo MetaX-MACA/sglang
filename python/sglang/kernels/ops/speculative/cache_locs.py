@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Optional
 
 import torch
@@ -37,6 +37,79 @@ def _get_oot_speculative_cache_locs_fn() -> Callable[..., torch.Tensor] | None:
     if not current_platform.is_out_of_tree():
         return None
     return current_platform.get_speculative_cache_locs_fn()
+
+
+def warmup_assign_extend_cache_locs(
+    *,
+    req_to_token: torch.Tensor,
+    batch_sizes: Iterable[int],
+    draft_token_nums: Iterable[int],
+) -> int:
+    """Compile all cache-location kernel variants needed by decode.
+
+    The ordinary kernel specializes on ``next_power_of_2(batch_size)`` and the
+    uniform kernel specializes on ``draft_token_num``. Warm both here so a
+    request cannot trigger a per-rank Triton compile while peer ranks are
+    entering a collective.
+    """
+    if not (_is_cuda or _is_hip or _is_musa or _is_xpu):
+        return 0
+    if req_to_token.ndim != 2 or req_to_token.shape[1] == 0:
+        return 0
+
+    pool_len = req_to_token.shape[1]
+    batch_sizes = sorted({int(bs) for bs in batch_sizes if int(bs) > 0})
+    draft_token_nums = sorted(
+        {
+            int(width)
+            for width in draft_token_nums
+            if 0 < int(width) <= pool_len
+        }
+    )
+    if not batch_sizes or not draft_token_nums:
+        return 0
+
+    bs_buckets = sorted({next_power_of_2(bs) for bs in batch_sizes})
+    max_bs = max(bs_buckets)
+    max_width = max(draft_token_nums)
+    device = req_to_token.device
+    req_pool_indices = torch.zeros(max_bs, dtype=torch.int64, device=device)
+    start_offset = torch.zeros(max_bs, dtype=torch.int64, device=device)
+    out_cache_loc = torch.empty(max_bs * max_width, dtype=torch.int64, device=device)
+
+    launches = 0
+    with torch.inference_mode():
+        # bs_upper is the only batch-dependent constexpr in the ordinary
+        # kernel. Launching the bucket itself avoids duplicate compiles for
+        # every configured batch size.
+        for bs in bs_buckets:
+            end_offset = start_offset[:bs] + draft_token_nums[0]
+            assign_extend_cache_locs[(bs,)](
+                req_pool_indices[:bs],
+                req_to_token,
+                start_offset[:bs],
+                end_offset,
+                out_cache_loc[: bs * draft_token_nums[0]],
+                pool_len,
+                bs,
+            )
+            launches += 1
+
+        # Grid size is not part of the Triton specialization key; exercise each
+        # draft-token constexpr once on the largest batch bucket.
+        for draft_token_num in draft_token_nums:
+            assign_extend_cache_locs_uniform[(max_bs,)](
+                req_pool_indices,
+                req_to_token,
+                start_offset,
+                out_cache_loc[: max_bs * draft_token_num],
+                pool_len,
+                draft_token_num,
+            )
+            launches += 1
+
+    torch.get_device_module(device).synchronize(device)
+    return launches
 
 
 @triton.jit(do_not_specialize=["BS"])

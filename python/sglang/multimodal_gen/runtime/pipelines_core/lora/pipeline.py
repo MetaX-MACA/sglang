@@ -16,7 +16,11 @@ from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     invalidate_conditioning_caches,
 )
-from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.distributed import (
+    get_local_torch_device,
+    get_tp_group,
+    model_parallel_is_initialized,
+)
 from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
     replace_submodule,
@@ -65,6 +69,18 @@ logger = init_logger(__name__)
 # (Wan Arcane-Jinx loses 14%, a Z-Image anime LoRA 31%) and would pay the
 # dynamic path's cost, up to +50% per step on small models, for little
 AUTO_MERGE_MAX_ROUNDING_LOSS = 0.5
+
+
+def _tp_max(value: float) -> float:
+    """Synchronize auto-merge decisions only within this tensor-parallel group."""
+    if not model_parallel_is_initialized():
+        return value
+    tp = get_tp_group()
+    if tp.world_size == 1:
+        return value
+    result = torch.tensor(value, dtype=torch.float64, device="cpu")
+    dist.all_reduce(result, op=dist.ReduceOp.MAX, group=tp.cpu_group)
+    return result.item()
 
 
 def merge_rounding_loss(lora_layers: dict) -> float | None:
@@ -986,6 +1002,8 @@ class LoRAPipeline(ComposedPipelineBase):
             return bool(self.cur_adapter_name)
         return target in self.cur_adapter_name
 
+    @torch.inference_mode(False)
+    @torch.no_grad()
     def load_lora_adapter(
         self,
         lora_path: str,
@@ -1222,7 +1240,7 @@ class LoRAPipeline(ComposedPipelineBase):
                     )
                 )
 
-            if all(
+            matches = all(
                 self._check_lora_config_matches(
                     module_name,
                     tgt_nicknames,
@@ -1244,7 +1262,12 @@ class LoRAPipeline(ComposedPipelineBase):
                     adapter_updated,
                 )
                 for module_name, lora_layers_dict in target_modules
-            ):
+            )
+            # Even with asymmetric cache hits, either every TP rank skips or
+            # every rank participates in measuring the new configuration.
+            if merge_mode == "auto":
+                matches = not _tp_max(float(not matches))
+            if matches:
                 logger.info("LoRA configuration matches exactly, skipping")
                 continue
 
@@ -1357,9 +1380,11 @@ class LoRAPipeline(ComposedPipelineBase):
             tuple(strengths),
             tuple(self.loaded_adapter_alphas.get(n) for n in nicknames),
         )
-        if key not in self.auto_merge_rounding_loss:
-            if not measure:
-                return False
+        loss = self.auto_merge_rounding_loss.get(key)
+        if not measure:
+            return loss is not None and loss > AUTO_MERGE_MAX_ROUNDING_LOSS
+        uncached = key not in self.auto_merge_rounding_loss
+        if uncached:
             self._apply_lora_to_layers(
                 lora_layers,
                 nicknames,
@@ -1369,19 +1394,22 @@ class LoRAPipeline(ComposedPipelineBase):
                 clear_existing=True,
                 merge_weights=False,
             )
-            self.auto_merge_rounding_loss[key] = merge_rounding_loss(lora_layers)
-            loss = self.auto_merge_rounding_loss[key]
-            if rank == 0 and loss is not None and loss > AUTO_MERGE_MAX_ROUNDING_LOSS:
-                logger.info(
-                    "LoRA %s stays unmerged on %s: merging it into the base weights "
-                    "would round away %.0f%% of its update. Pass "
-                    "--lora-merge-mode merge to merge anyway.",
-                    ",".join(str(p) for p in paths),
-                    module_name,
-                    100 * loss,
-                )
-        loss = self.auto_merge_rounding_loss[key]
-        return loss is not None and loss > AUTO_MERGE_MAX_ROUNDING_LOSS
+            loss = merge_rounding_loss(lora_layers)
+        # Cached ranks still participate if another shard needs measurement.
+        worst = _tp_max(-1.0 if loss is None else loss)
+        loss = None if worst < 0 else worst
+        self.auto_merge_rounding_loss[key] = loss
+        rounds_away = loss is not None and loss > AUTO_MERGE_MAX_ROUNDING_LOSS
+        if uncached and rank == 0 and rounds_away:
+            logger.info(
+                "LoRA %s stays unmerged on %s: merging it into the base weights "
+                "would round away %.0f%% of its update. Pass "
+                "--lora-merge-mode merge to merge anyway.",
+                ",".join(str(p) for p in paths),
+                module_name,
+                100 * loss,
+            )
+        return rounds_away
 
     def _merge_via_cache(self, name, layer, merge_cache) -> None:
         """Merge one layer through the cache instead of in place.
@@ -1516,9 +1544,22 @@ class LoRAPipeline(ComposedPipelineBase):
 
         with self._weight_update_context(target_modules):
             for module_name, lora_layers_dict in target_modules:
-                if not self._should_merge_lora_for_layers(
-                    module_name, lora_layers_dict, self.server_args.lora_merge_mode
-                ):
+                mode = self.server_args.lora_merge_mode
+                should_merge = self._should_merge_lora_for_layers(
+                    module_name, lora_layers_dict, mode
+                )
+                config = self.cur_adapter_config.get(module_name)
+                if should_merge and mode == "auto" and config:
+                    nicknames = config[0]
+                    should_merge = not self._auto_merge_rounds_away(
+                        module_name,
+                        lora_layers_dict,
+                        nicknames,
+                        [self.loaded_adapter_paths.get(n) for n in nicknames],
+                        dist.get_rank() if dist.is_initialized() else 0,
+                        [strength] * len(nicknames),
+                    )
+                if not should_merge:
                     for layer in lora_layers_dict.values():
                         if layer.lora_A is None:
                             continue
@@ -1536,13 +1577,18 @@ class LoRAPipeline(ComposedPipelineBase):
                     continue
                 if self.is_lora_merged.get(module_name, False):
                     # Check if strength is the same - if so, skip (idempotent)
-                    config = self.cur_adapter_config.get(module_name)
                     current = (
                         config[1]
                         if config
                         else [self.cur_adapter_strength.get(module_name)]
                     )
-                    if all(s == strength for s in current):
+                    # Measuring an uncached auto configuration unmerges the
+                    # layers to recover the pristine base before sampling.
+                    if all(s == strength for s in current) and all(
+                        layer.merged
+                        for layer in lora_layers_dict.values()
+                        if layer.lora_A is not None
+                    ):
                         logger.warning(
                             "LoRA weights are already merged for %s with same strength",
                             module_name,

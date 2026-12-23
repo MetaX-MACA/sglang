@@ -31,9 +31,6 @@ class LTX2TextConnectorStage(PipelineStage):
 
         prompt_embeds = batch.prompt_embeds
         prompt_attention_mask = batch.prompt_attention_mask
-        neg_prompt_embeds = batch.negative_prompt_embeds
-        neg_prompt_attention_mask = batch.negative_attention_mask
-
         if isinstance(prompt_embeds, list):
             prompt_embeds = prompt_embeds[0] if len(prompt_embeds) > 0 else None
 
@@ -42,24 +39,27 @@ class LTX2TextConnectorStage(PipelineStage):
                 prompt_attention_mask[0] if len(prompt_attention_mask) > 0 else None
             )
 
-        if isinstance(neg_prompt_embeds, list):
-            neg_prompt_embeds = (
-                neg_prompt_embeds[0] if len(neg_prompt_embeds) > 0 else None
-            )
-
-        if isinstance(neg_prompt_attention_mask, list):
-            neg_prompt_attention_mask = (
-                neg_prompt_attention_mask[0]
-                if len(neg_prompt_attention_mask) > 0
-                else None
-            )
-
         if prompt_embeds is None or prompt_attention_mask is None:
             raise ValueError(
                 "LTX2TextConnectorStage requires prompt embeddings and attention mask."
             )
 
         if batch.do_classifier_free_guidance:
+            neg_prompt_embeds = batch.negative_prompt_embeds
+            neg_prompt_attention_mask = batch.negative_attention_mask
+
+            if isinstance(neg_prompt_embeds, list):
+                neg_prompt_embeds = (
+                    neg_prompt_embeds[0] if len(neg_prompt_embeds) > 0 else None
+                )
+
+            if isinstance(neg_prompt_attention_mask, list):
+                neg_prompt_attention_mask = (
+                    neg_prompt_attention_mask[0]
+                    if len(neg_prompt_attention_mask) > 0
+                    else None
+                )
+
             if neg_prompt_embeds is None or neg_prompt_attention_mask is None:
                 raise ValueError(
                     "LTX2TextConnectorStage requires negative prompt embeddings "

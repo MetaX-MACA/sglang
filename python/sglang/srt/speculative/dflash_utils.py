@@ -1079,6 +1079,7 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_for_final_sampling: Optional[torch.Tensor] = None,
     use_sparse_topk: bool = True,
+    draft_active: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute DFlash accept lengths and bonus tokens for non-greedy sampling.
 
@@ -1151,6 +1152,10 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
         draft_token_num=draft_token_num,
         device=device,
     )
+
+    if draft_active is not None:
+        # End inactive chains at the anchor without changing the cached links.
+        retrieve_next_token = retrieve_next_token.masked_fill(~draft_active[:, None], -1)
 
     # The full-vocabulary matrices die with this step, so their bytes may come
     # from the graph pool's idle storage. Anything outliving the scope is not.
@@ -1317,8 +1322,25 @@ def build_speculative_verify_target_probs(
     return target_probs.view(bs, draft_token_num, -1).contiguous()
 
 
-def validate_dflash_request(req: Req, enable_overlap: bool) -> Optional[str]:
+def commit_accept(candidates, accept_len, bonus_tokens):
+    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
+    out_tokens[:, :-1].copy_(candidates[:, 1:])
+    out_tokens[:, -1].fill_(0)
+    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
+    return out_tokens, accept_len.to(torch.int32) + 1
+
+
+def validate_dflash_request(
+    req: Req, enable_overlap: bool, supports_grammar: bool = True
+) -> Optional[str]:
     if enable_overlap and req.return_hidden_states:
         return "DFLASH speculative decoding does not support return_hidden_states yet."
+
+    params = req.sampling_params
+    if not supports_grammar and any(
+        x is not None
+        for x in (params.json_schema, params.regex, params.ebnf, params.structural_tag)
+    ):
+        return "This speculative algorithm does not support constrained decoding."
 
     return None

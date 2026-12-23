@@ -1617,13 +1617,17 @@ def append_state_component(
 
 
 def get_dsa_tail_state_indices(pool, req_pool_idx: int, seq_len: int) -> List[int]:
-    if getattr(pool, "use_dsa", False):
-        pool = pool.full_kv_pool
-    if not pool.kpool_use_compress:
+    pool = getattr(pool, "full_kv_pool", pool)
+    tail = getattr(pool, "index_tail", None)
+    if tail is not None:
+        # IndexPool groups keys without changing the physical DSA page size.
+        pool_size, tail_size = tail.ratio, tail.width
+    elif pool.kpool_use_compress:
+        pool_size = int(pool.index_kpool)
+        tail_size = pool_size + int(getattr(pool, "tail_extra_slots", 0))
+    else:
         return []
 
-    pool_size = int(pool.index_kpool)
-    tail_size = pool_size + int(getattr(pool, "tail_extra_slots", 0))
     if pool_size <= 1 or tail_size < pool_size:
         raise ValueError(
             "DSA kpool-compress requires pool_size > 1 and "
@@ -1652,7 +1656,14 @@ def slice_dsa_tail_dst_ptrs_for_pp(
     dst_ptrs: List[int],
     start_layer: int,
     end_layer: Optional[int],
+    src_layer_ids: Optional[List[int]] = None,
+    dst_layer_ids: Optional[List[int]] = None,
 ) -> List[int]:
+    if src_layer_ids or dst_layer_ids:
+        pairs = build_transfer_entry_pairs(
+            src_layer_ids or [], dst_layer_ids or [], len(src_ptrs), len(dst_ptrs)
+        )
+        return [dst_ptrs[j] for _, j in pairs]
     if len(src_ptrs) == len(dst_ptrs):
         return list(dst_ptrs)
     if len(src_ptrs) % 2 != 0 or len(dst_ptrs) % 2 != 0:
@@ -1966,10 +1977,24 @@ def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
 
 
 def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
-    """{} without injected draft KV; None when this rank has no draft KV entries."""
+    """Describe the draft KV contract, including target-only DSpark transfers."""
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
     spec = get_spec()
+    if spec.speculative_dspark_pd_draft_kv_source == "random":
+        from sglang.srt.disaggregation.base.conn import StateType
+
+        if kv_args.num_draft_entries or StateType.DRAFT_RING in getattr(
+            kv_args, "state_types", ()
+        ):
+            raise ValueError("Decode-seeded DSpark must keep all draft KV local")
+        # Prefill runs the target alone. Both roles explicitly advertise the same
+        # contract so a legacy or misconfigured peer cannot silently skip validation.
+        return {
+            "algorithm": "DSPARK",
+            "draft_kv_source": "random",
+            "num_draft_entries": 0,
+        }
     algorithm = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
     if not algorithm.is_dflash_family():
         return {}
@@ -1980,6 +2005,14 @@ def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
         "algorithm": algorithm.name,
         "num_draft_entries": kv_args.num_draft_entries,
     }
+
+
+def spec_kv_layout_mismatch(left: Optional[dict], right: Optional[dict]) -> bool:
+    if left is None or right is None:
+        # Draftless PP stages and legacy peers may omit the layout, except in
+        # decode-seeded mode, where every rank must opt in.
+        return (left or right or {}).get("draft_kv_source") == "random"
+    return left != right
 
 
 def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:

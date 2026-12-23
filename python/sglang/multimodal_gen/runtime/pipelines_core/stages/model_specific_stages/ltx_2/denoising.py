@@ -379,6 +379,9 @@ class LTX2DenoisingStage(DenoisingStage):
         branches: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
         for name in ("cond", "neg", "perturbed", "modality"):
+            if name == "neg" and video_cfg_scale == audio_cfg_scale == 1.0:
+                branches[name] = branches["cond"]
+                continue
             if name in local_video_velocities:
                 local_video = cls._ltx2_velocity_to_x0(
                     video_latents, local_video_velocities[name], video_sigma
@@ -1310,7 +1313,21 @@ class LTX2DenoisingStage(DenoisingStage):
         batch: Req,
         model_inputs: LTX2ModelInputs,
     ) -> dict[str, object]:
+        args = self.server_args
         kwargs: dict[str, object] = {
+            "compact_frame_embeddings": (
+                current_platform.is_maca()
+                and args.attention_backend == "ab_attn"
+                and args.num_gpus == 1
+                and model_inputs.latent_model_input.shape[0] == 1
+                and not args.enable_torch_compile
+                and not args.regional_compile
+                and not args.enable_breakable_cuda_graph
+                and not args.use_fsdp_inference
+                and not self._cache_dit_enabled
+                and not batch.enable_teacache
+                and not batch.enable_spectrum
+            ),
             "hidden_states": model_inputs.latent_model_input,
             "audio_hidden_states": model_inputs.audio_latent_model_input,
             "timestep": model_inputs.timestep_video,
@@ -1380,6 +1397,51 @@ class LTX2DenoisingStage(DenoisingStage):
                 for k, v in kwargs.items()
             }
         return kwargs
+
+    def _shared_stg_prefix(
+        self,
+        step: DenoisingStepState,
+        model_inputs: LTX2ModelInputs,
+        pass_specs: list[LTX2GuidancePassSpec],
+    ):
+        """Share only deterministic dense blocks within one split I2V evaluation."""
+        from sglang.multimodal_gen.runtime.layers.attention.backends.ab_attn import (
+            AbAttentionMetadata,
+        )
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+            is_layerwise_offloaded_module,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.ltx_2 import (
+            LTX2STGPrefix,
+            LTX2VideoTransformer3DModel,
+        )
+
+        model = step.current_model
+        meta = step.attn_metadata
+        if (
+            not isinstance(model, LTX2VideoTransformer3DModel)
+            or model.training
+            or is_layerwise_offloaded_module(model)
+            or not isinstance(meta, AbAttentionMetadata)
+            or model_inputs.latent_model_input.shape[1] >= meta.min_tokens
+        ):
+            return None
+
+        perturbed = next(
+            (spec for spec in pass_specs if spec.name == "perturbed"), None
+        )
+        if perturbed is None:
+            return None
+        first = min(
+            (
+                *perturbed.skip_video_self_attn_blocks,
+                *perturbed.skip_audio_self_attn_blocks,
+            ),
+            default=0,
+        )
+        if 0 < first < len(model.transformer_blocks):
+            return LTX2STGPrefix(first)
+        return None
 
     @staticmethod
     def _ltx2_guidance_perturbation_config(
@@ -1726,7 +1788,9 @@ class LTX2DenoisingStage(DenoisingStage):
         return self._build_attn_metadata(step_index, batch, server_args)
 
     @staticmethod
-    def _repeat_ltx2_prompts_to_latent_batch(batch: Req, latent_batch: int) -> None:
+    def _repeat_ltx2_prompts_to_latent_batch(
+        batch: Req, latent_batch: int, *, include_negative: bool = True
+    ) -> None:
         # With num_outputs_per_prompt > 1 the latents hold one sample per output while
         # the prompt tensors hold one row per prompt. The guidance passes concatenate
         # prompt rows per pass, which no longer lines up with the repeated latents.
@@ -1738,6 +1802,8 @@ class LTX2DenoisingStage(DenoisingStage):
             "prompt_attention_mask",
             "negative_attention_mask",
         ):
+            if not include_negative and name.startswith("negative_"):
+                continue
             value = getattr(batch, name, None)
             in_list = isinstance(value, list)
             tensor = value[0] if in_list and value else value
@@ -1765,7 +1831,23 @@ class LTX2DenoisingStage(DenoisingStage):
         if ctx.audio_scheduler is None:
             raise ValueError("LTX-2 audio scheduler was not prepared.")
 
-        self._repeat_ltx2_prompts_to_latent_batch(batch, int(ctx.latents.shape[0]))
+        stage1_guider_params = self._get_ltx2_stage1_guider_params(
+            batch, server_args, ctx.stage
+        )
+        need_negative = batch.do_classifier_free_guidance
+        if stage1_guider_params is not None:
+            need_negative = need_negative and (
+                float(stage1_guider_params["video_cfg_scale"]) != 1.0
+                or float(stage1_guider_params["audio_cfg_scale"]) != 1.0
+            )
+            if not need_negative:
+                # The request may be shared with later stages or graph warmup.
+                stage1_guider_params = dict(
+                    stage1_guider_params, video_cfg_scale=1.0, audio_cfg_scale=1.0
+                )
+        self._repeat_ltx2_prompts_to_latent_batch(
+            batch, int(ctx.latents.shape[0]), include_negative=need_negative
+        )
 
         # 1. Read the sigma pair from the per-loop copies and derive the Euler delta.
         sigma = ctx.sigmas_device[step.step_index]
@@ -1774,9 +1856,6 @@ class LTX2DenoisingStage(DenoisingStage):
         sigma_val = float(ctx.sigmas_host[step.step_index])
         sigma_next_val = float(ctx.sigmas_host[step.step_index + 1])
 
-        stage1_guider_params = self._get_ltx2_stage1_guider_params(
-            batch, server_args, ctx.stage
-        )
         model_inputs = self._prepare_ltx2_model_inputs(
             ctx, step, batch, server_args, sigma
         )
@@ -2026,15 +2105,14 @@ class LTX2DenoisingStage(DenoisingStage):
         encoder_hidden_states = batch.prompt_embeds[0]
         audio_encoder_hidden_states = batch.audio_prompt_embeds[0]
         encoder_attention_mask = prompt_attention_mask
-        negative_encoder_hidden_states = batch.negative_prompt_embeds[0]
-        negative_audio_encoder_hidden_states = batch.negative_audio_prompt_embeds[0]
-        negative_encoder_attention_mask = self._get_ltx_prompt_attention_mask(
-            batch,
-            is_ltx23_variant=(
-                ctx.is_ltx23_variant and not ctx.use_ltx23_legacy_one_stage
-            ),
-            negative=True,
-        )
+        if need_negative:
+            negative_encoder_attention_mask = self._get_ltx_prompt_attention_mask(
+                batch,
+                is_ltx23_variant=(
+                    ctx.is_ltx23_variant and not ctx.use_ltx23_legacy_one_stage
+                ),
+                negative=True,
+            )
 
         video_skip = self._ltx2_should_skip_step(
             step.step_index, int(stage1_guider_params["video_skip_step"])
@@ -2125,14 +2203,19 @@ class LTX2DenoisingStage(DenoisingStage):
                         encoder_attention_mask=encoder_attention_mask,
                         disable_v2a_cross_attn=skip_v2a_cross_attn_for_video_gt,
                     ),
-                    LTX2GuidancePassSpec(
-                        name="neg",
-                        encoder_hidden_states=negative_encoder_hidden_states,
-                        audio_encoder_hidden_states=negative_audio_encoder_hidden_states,
-                        encoder_attention_mask=negative_encoder_attention_mask,
-                        disable_v2a_cross_attn=skip_v2a_cross_attn_for_video_gt,
-                    ),
                 ]
+                if need_negative:
+                    pass_specs.append(
+                        LTX2GuidancePassSpec(
+                            name="neg",
+                            encoder_hidden_states=batch.negative_prompt_embeds[0],
+                            audio_encoder_hidden_states=batch.negative_audio_prompt_embeds[
+                                0
+                            ],
+                            encoder_attention_mask=negative_encoder_attention_mask,
+                            disable_v2a_cross_attn=skip_v2a_cross_attn_for_video_gt,
+                        )
+                    )
                 if need_perturbed:
                     pass_specs.append(
                         LTX2GuidancePassSpec(
@@ -2171,7 +2254,7 @@ class LTX2DenoisingStage(DenoisingStage):
                     else pass_specs
                 )
                 num_execution_passes = len(execution_pass_specs)
-                if num_execution_passes == 0:
+                if stage1_cfg_world_size > len(pass_specs):
                     raise ValueError(
                         "LTX2 stage-1 CFG parallel degree exceeds guidance pass count."
                     )
@@ -2217,6 +2300,20 @@ class LTX2DenoisingStage(DenoisingStage):
                             execution_pass_specs, batch_size_local
                         )
                     )
+                    # Only the one-item split I2V path has identical dense
+                    # prefixes and a single shared set of timestep embeddings.
+                    stg_prefix = (
+                        self._shared_stg_prefix(
+                            step, model_inputs_local, execution_pass_specs
+                        )
+                        if (
+                            base_model_kwargs_local.get("compact_frame_embeddings")
+                            and not stage1_cfg_parallel
+                            and not use_split_pass_kwargs
+                            and need_perturbed
+                        )
+                        else None
+                    )
                     batched_video_chunks = []
                     batched_audio_chunks = []
                     with self._ltx2_model_forward_context(ctx, step):
@@ -2237,12 +2334,18 @@ class LTX2DenoisingStage(DenoisingStage):
                                 model_kwargs_chunk["perturbation_configs"] = (
                                     split_perturbation_configs[index],
                                 )
+                            if stg_prefix is not None:
+                                model_kwargs_chunk["guidance_step"] = stg_prefix
+                                if pass_spec.name in ("cond", "perturbed"):
+                                    model_kwargs_chunk["stg_prefix"] = stg_prefix
                             video_chunk, audio_chunk = self._ltx2_call_current_model(
                                 ctx, step, model_kwargs_chunk
                             )
                             batched_video_chunks.append(video_chunk)
                             batched_audio_chunks.append(audio_chunk)
 
+                    if stg_prefix is not None:
+                        stg_prefix.video_time = stg_prefix.states = None
                     batched_video = torch.cat(batched_video_chunks, dim=0)
                     batched_audio = torch.cat(batched_audio_chunks, dim=0)
                 else:
@@ -2273,7 +2376,7 @@ class LTX2DenoisingStage(DenoisingStage):
                 }
                 if not stage1_cfg_parallel:
                     v_pos, a_v_pos = pass_outputs["cond"]
-                    v_neg, a_v_neg = pass_outputs["neg"]
+                    v_neg, a_v_neg = pass_outputs.get("neg", (None, None))
                     v_ptb, a_v_ptb = pass_outputs.get("perturbed", (None, None))
                     v_mod, a_v_mod = pass_outputs.get("modality", (None, None))
 
@@ -2347,11 +2450,19 @@ class LTX2DenoisingStage(DenoisingStage):
                     denoised_audio_local = self._ltx2_velocity_to_x0(
                         audio_latents, a_v_pos, audio_sigma_for_x0
                     )
-                    denoised_video_neg = self._ltx2_velocity_to_x0(
-                        video_latents, v_neg, video_sigma_for_x0
+                    denoised_video_neg = (
+                        denoised_video_local
+                        if v_neg is None
+                        else self._ltx2_velocity_to_x0(
+                            video_latents, v_neg, video_sigma_for_x0
+                        )
                     )
-                    denoised_audio_neg = self._ltx2_velocity_to_x0(
-                        audio_latents, a_v_neg, audio_sigma_for_x0
+                    denoised_audio_neg = (
+                        denoised_audio_local
+                        if a_v_neg is None
+                        else self._ltx2_velocity_to_x0(
+                            audio_latents, a_v_neg, audio_sigma_for_x0
+                        )
                     )
                     denoised_video_perturbed = (
                         None

@@ -26,7 +26,6 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.kernels.ops.layernorm.fused_eh_norm import fused_eh_norm
-from sglang.srt.configs.model_config import is_glm5_3
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
@@ -45,6 +44,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     get_embedding_tp_kwargs,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.models.deepseek_common.online_rotation import (
+    build_rotation,
+    get_online_rotation_module_config,
+)
 from sglang.srt.models.deepseek_common.utils import enable_nextn_moe_bf16_cast_to_fp8
 from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV3ForCausalLM
 from sglang.srt.models.utils import WeightsMapper
@@ -119,12 +122,13 @@ class DeepseekModelNextN(nn.Module):
             else None
         )
 
+        if "USE_SINGLE_STREAM_DISPATCH_OVERLAP" in os.environ:
+            self.alt_stream = None
+
         layer_name = "decoder"
         if _is_npu and (
             get_spec().speculative_draft_model_path == get_model().model_path
         ):
-            layer_name = "layers." + str(config.num_hidden_layers)
-        if is_glm5_3(config):
             layer_name = "layers." + str(config.num_hidden_layers)
 
         self.quant_config = quant_config
@@ -142,6 +146,14 @@ class DeepseekModelNextN(nn.Module):
 
         self.shared_head = nn.Module()
         self.shared_head.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        nextn_layer_id = 0 if config.num_hidden_layers == 1 else config.num_hidden_layers
+        rotation_config = get_online_rotation_module_config(
+            config,
+            f"model.layers.{nextn_layer_id}.shared_head.prenorm_hadamard_rotation",
+        )
+        self.shared_head.prenorm_hadamard_rotation = (
+            build_rotation(rotation_config) if rotation_config is not None else None
+        )
 
     def embed_input_ids(
         self, input_ids: torch.Tensor, forward_batch: ForwardBatch
@@ -239,7 +251,10 @@ class DeepseekModelNextN(nn.Module):
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
             if not forward_batch.forward_mode.is_idle():
                 hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.shared_head.norm
+                    hidden_states,
+                    forward_batch,
+                    self.shared_head.norm,
+                    pre_norm=self.shared_head.prenorm_hadamard_rotation,
                 )
 
             index_topk_share.update(topk_indices)
@@ -297,9 +312,10 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
         self.model = DeepseekModelNextN(
             config,
             nextn_quant_config,
-            prefix=add_prefix("model", prefix)
-            if not is_glm5_3(config)
-            else add_prefix("model.language_model", prefix),
+            prefix=add_prefix("model", prefix),
+        )
+        lm_head_group = (
+            get_parallel().lm_head_tp_group if get_parallel().lm_head_tp_size > 1 else None
         )
         self.lm_head = ParallelLMHead(
             config.vocab_size,
@@ -307,8 +323,9 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
             quant_config=quant_config,
             prefix=add_prefix("model.shared_head.head", prefix),
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            tp_group=lm_head_group,
         )
-        self.logits_processor = LogitsProcessor(config)
+        self.logits_processor = LogitsProcessor(config, lm_head_group=lm_head_group)
 
     @torch.no_grad()
     def forward(

@@ -402,6 +402,10 @@ from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
+from sglang.srt.speculative.dfly_validation import (
+    dfly_targets_hy4_flash,
+    validate_dfly_request,
+)
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
@@ -431,7 +435,7 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import is_confidential_compute, is_npu
+from sglang.srt.utils.device import async_d2h, async_h2d, is_confidential_compute, is_npu
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import record_weight_version_events
@@ -457,6 +461,8 @@ def _prewarm_hccl_group(device, group, device_module):
     torch.distributed.all_reduce(warmup_tensor, group=group)
     device_module.synchronize()
 
+
+_SCHEDULE_BATCH_FIELD_NAMES = tuple(f.name for f in dataclasses.fields(ScheduleBatch))
 
 # Test retract decode for debugging purposes
 TEST_RETRACT = envs.SGLANG_TEST_RETRACT.get()
@@ -1657,9 +1663,13 @@ class Scheduler(
             )
 
         # A DFLASH draft KV ring is sent as its own state, not as draft KV pages.
+        # Decode-seeded DSpark owns a private draft ring outside the PD wire.
         draft_kv_ring = None
         draft_token_to_kv_pool = None
-        if self.draft_worker is not None:
+        if (
+            self.draft_worker is not None
+            and get_spec().speculative_dspark_pd_draft_kv_source != "random"
+        ):
             if get_spec().speculative_dflash_draft_kv_ring:
                 draft_kv_ring = self.draft_worker.draft_kv_ring
             else:
@@ -3541,13 +3551,31 @@ class Scheduler(
             )
             return
 
-        if self.spec_algorithm.is_dflash_family():
-            error_msg = validate_dflash_request(req, self.enable_overlap)
-            if error_msg is not None:
-                req.set_finish_with_abort(error_msg)
-                self.init_req_max_new_tokens(req)
-                self._add_request_to_queue(req)
-                return
+        if (
+            isinstance(self.spec_algorithm, SpeculativeAlgorithm)
+            and self.spec_algorithm.uses_block_verify()
+        ):
+            if self.spec_algorithm.is_dfly():
+                error_msg = validate_dfly_request(
+                    req,
+                    targets_hy4_flash=dfly_targets_hy4_flash(
+                        self.model_config.hf_config.architectures
+                    ),
+                )
+                # A queued abort still prefills and samples with the refused feature.
+                if error_msg is not None:
+                    self._reject_bad_request(req, error_msg)
+                    return
+            else:
+                error_msg = validate_dflash_request(
+                    req,
+                    enable_overlap=self.enable_overlap,
+                )
+                if error_msg is not None:
+                    req.set_finish_with_abort(error_msg)
+                    self.init_req_max_new_tokens(req)
+                    self._add_request_to_queue(req)
+                    return
 
         if self.spec_algorithm.is_uno():
             error_msg = validate_uno_request(req)
@@ -4264,17 +4292,17 @@ class Scheduler(
         )
 
         req_pool_indices = [r.kv.req_pool_idx for r in reqs]
-        batch.req_pool_indices = torch.tensor(
+        batch.req_pool_indices = async_h2d(
             req_pool_indices, dtype=torch.int64, device=device
         )
         batch.req_pool_indices_cpu = torch.tensor(req_pool_indices, dtype=torch.int64)
         seq_lens = [len(r.origin_input_ids) + len(r.output_ids) - 1 for r in reqs]
-        batch.seq_lens = torch.tensor(seq_lens, dtype=torch.int64, device=device)
+        batch.seq_lens = async_h2d(seq_lens, dtype=torch.int64, device=device)
         batch.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
-        batch.orig_seq_lens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+        batch.orig_seq_lens = async_h2d(seq_lens, dtype=torch.int32, device=device)
         batch.seq_lens_sum = sum(seq_lens)
         # Stash last token into relay; resolve_forward_inputs will gather.
-        last_tokens = torch.tensor(
+        last_tokens = async_h2d(
             [r.output_ids[-1] for r in reqs], dtype=torch.int64, device=device
         )
         self.future_map.stash(
@@ -4990,7 +5018,7 @@ class Scheduler(
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
                     # tails' pending tokens for the mixed input resolve.
-                    last_tokens = torch.tensor(
+                    last_tokens = async_h2d(
                         [r.output_ids[-1] for r in running_batch.reqs],
                         dtype=torch.int64,
                         device=self.device,
@@ -5296,11 +5324,15 @@ class Scheduler(
         """
         # 1. snapshot
         snapshot_v2_full = not batch.spec_algorithm.is_none()
-        sched_snapshot = (
-            {f.name: getattr(batch, f.name) for f in dataclasses.fields(batch)}
-            if snapshot_v2_full
-            else None
-        )
+        if snapshot_v2_full:
+            field_names = (
+                _SCHEDULE_BATCH_FIELD_NAMES
+                if type(batch) is ScheduleBatch
+                else tuple(f.name for f in dataclasses.fields(batch))
+            )
+            sched_snapshot = {name: getattr(batch, name) for name in field_names}
+        else:
+            sched_snapshot = None
         sched_sampling_info = batch.sampling_info
 
         # 2. sampling_info substitute
@@ -5381,9 +5413,13 @@ class Scheduler(
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # A load-back submitted in this build may still be writing pages that a
             # later request matched as device prefix; don't early-send them (#44070).
+            # Also skip early-send under overlap scheduling to avoid synchronous D2H
+            # colliding with prior step in-flight collectives; regular chunk/final send
+            # covers the full KV.
             load_pending = batch.hicache_consumer_index >= 0
+            allow_send = not load_pending and not self.enable_overlap
             for req in batch.reqs:
-                self.maybe_send_cached_prefix_chunk(req, allow_send=not load_pending)
+                self.maybe_send_cached_prefix_chunk(req, allow_send=allow_send)
 
         # Run forward
         if self.is_generation:
@@ -5567,26 +5603,44 @@ class Scheduler(
                         else batch_result.next_draft_input
                     )
                     new_seq_lens = batch_result.new_seq_lens
+                    pending_seq_lens_cpu = None
                     # Extend rounds return batch.seq_lens itself; copying it back
                     # would block the scheduler until the whole forward has run.
                     if new_seq_lens is not None and new_seq_lens is not batch.seq_lens:
                         batch.seq_lens = new_seq_lens
                         if batch.seq_lens_cpu is not None:
-                            batch.seq_lens_cpu = new_seq_lens.to("cpu")
-                            batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+                            if new_seq_lens.numel() == 0:
+                                batch.seq_lens_cpu = torch.empty(
+                                    (0,), dtype=new_seq_lens.dtype
+                                )
+                                batch.seq_lens_sum = 0
+                            else:
+                                # Enqueue pinned async D2H before copy_to_cpu so
+                                # new_seq_lens and result tensors transfer
+                                # back-to-back behind the in-flight forward with
+                                # a single host wait.
+                                pending_seq_lens_cpu = async_d2h(new_seq_lens)
                     batch.input_ids = None  # rebuilt next iter from draft_token
                     self.update_cache_from_scheduler(batch, batch_result)
                     # Only the last PP rank owns real results requiring D2H; other ranks
                     # consume device tensors rebuilt from the output ring.
                     batch_result.copy_done = self.device_module.Event()
-                    if (
+                    copied_to_cpu = (
                         batch_result.has_sampled_token_ids
                         and get_parallel().pp_size == 1
-                    ):
+                    )
+                    if copied_to_cpu:
                         batch_result.copy_to_cpu(
                             return_logprob=batch.return_logprob,
                             return_hidden_states=batch.return_hidden_states,
                         )
+                    if pending_seq_lens_cpu is not None:
+                        if not copied_to_cpu:
+                            batch_result.copy_done.record()
+                        batch_result.copy_done.synchronize()
+                        batch_result.copy_done = None
+                        batch.seq_lens_cpu = pending_seq_lens_cpu
+                        batch.seq_lens_sum = sum(pending_seq_lens_cpu.tolist())
             else:
                 kwargs = (
                     {"pp_proxy_tensors": pp_proxy_tensors}

@@ -430,6 +430,42 @@ def _build_cube_attn_metadata(
     return metadata
 
 
+def _build_ab_attn_metadata(
+    server_args: ServerArgs,
+    *,
+    packed: dict[str, Any],
+    token_tags: torch.Tensor,
+    plan_epoch: int,
+    device: torch.device,
+):
+    """Build AB-Attention packed-varlen metadata when AB_ATTN is selected."""
+    transformer_backend = (server_args.component_attention_backends or {}).get(
+        "transformer", server_args.attention_backend
+    )
+    if str(transformer_backend).lower() != "ab_attn":
+        return None
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends.ab_attn import (
+        AbAttentionMetadataBuilder,
+    )
+
+    used = int(packed["cu_seqlens"][1])
+    tags = token_tags.view(-1)[:used]
+    sparse_idx = torch.nonzero(tags == 0).flatten().to(torch.long)
+    dense_idx = torch.nonzero((tags == 1) | (tags == 2)).flatten().to(torch.long)
+    if sparse_idx.numel() + dense_idx.numel() != used:
+        sparse_idx = dense_idx = None
+
+    return AbAttentionMetadataBuilder().build_packed_varlen(
+        used_local=used,
+        sparse_idx=sparse_idx,
+        dense_idx=dense_idx,
+        ab_cfg=server_args.attention_backend_config,
+        plan_epoch=plan_epoch,
+        device=device,
+    )
+
+
 def _precompute_refined_prompt_embeds(
     model: Any,
     positive: Any,
@@ -455,7 +491,11 @@ def _precompute_refined_prompt_embeds(
             refiner_cu = refiner_params["cu_seqlens_q"]
         else:
             refiner_cu = refiner_params.cu_seqlens_q
-        with torch.inference_mode():
+        # FSDP fully-shard pre-forward preserves parameter version counters.
+        # Inference tensors do not expose those counters, so retain the stage
+        # executor's no-grad execution mode here instead of re-enabling
+        # inference mode around the sharded refiner.
+        with torch.no_grad():
             refined = refine(prompt_embeds, refiner_cu, device=device)
     if not torch.is_tensor(refined):
         raise TypeError("MiniMax H3 refine_prompt_embeds must return a torch.Tensor")
@@ -808,6 +848,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             audio_noise_aug=audio_noise_aug,
             stochastic_sampling=self.stochastic_sampling,
         )
+        self._ab_plan_epoch = getattr(self, "_ab_plan_epoch", 0) + 1
         attn_metadata = _build_cube_attn_metadata(
             server_args,
             packed=packed,
@@ -823,6 +864,14 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             attn_metadata = AscendFAMetadataBuilder().build(
                 attention_backend_config=server_args.attention_backend_config,
                 ring_degree=server_args.ring_degree,
+            )
+        if attn_metadata is None:
+            attn_metadata = _build_ab_attn_metadata(
+                server_args,
+                packed=packed,
+                token_tags=tags,
+                plan_epoch=self._ab_plan_epoch,
+                device=device,
             )
 
         placement_managed = self._component_residency_manager is not None
@@ -1107,8 +1156,18 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             set_forward_context,
         )
 
+        route_steps = (
+            batch.extra.get("minimax_h3_warmup_route_steps")
+            if getattr(batch, "is_warmup", False)
+            else None
+        )
+        route_step = (
+            route_steps[step_index]
+            if route_steps is not None and step_index < len(route_steps)
+            else step_index
+        )
         with set_forward_context(
-            current_timestep=step_index,
+            current_timestep=route_step,
             attn_metadata=(
                 build_vsa_h3_step_metadata(step_index)
                 if build_vsa_h3_step_metadata is not None

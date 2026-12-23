@@ -152,6 +152,10 @@ class NonCudaDecoderMixin:
             quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
             mhc.fork_stats_stream(stats_stream)
             x = mhc.combine(self.attn_hc, state, quantized)
+            x_quant = quantized[0] if quantized else None
+            if isinstance(x, tuple):
+                x_int8, x_scale, x = x
+                x_quant = (x_int8, x_scale)
             precomputed = state.stats
             state.release()
             del state
@@ -164,7 +168,7 @@ class NonCudaDecoderMixin:
                     x=x,
                     positions=positions,
                     forward_batch=forward_batch,
-                    x_quant=quantized[0] if quantized else None,
+                    x_quant=x_quant,
                     defer_all_reduce=fuse_all_reduce_mhc,
                 )
             del x

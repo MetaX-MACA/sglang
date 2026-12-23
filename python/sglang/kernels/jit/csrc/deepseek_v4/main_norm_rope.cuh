@@ -293,6 +293,7 @@ struct FusedKNormRopeFlashMLAParams {
   // passes `qkv_a[..., q_lora_rank:]`, a non-contiguous slice whose stride[0]
   // equals `q_lora_rank + kHeadDim` rather than `kHeadDim`.
   int64_t kv_stride_batch;
+  int64_t max_pos;
   uint32_t batch_size;
   float eps;
   // kRopeQ (ROCm): (B, num_q_heads, kHeadDim) DType; the trailing kRopeDim of every head
@@ -329,7 +330,8 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
   constexpr int64_t kFp8PageBytes = host::div_ceil(584ll << kPageBits, 576) * 576;
   constexpr int64_t kInt8PageBytes = host::div_ceil(608ll << kPageBits, 576) * 576;
   static_assert(kUseFp8Cache || kUseInt8Cache, "CacheDType must be uint8_t or int8_t");
-  static_assert(kLayout == deepseek_v4::KVLayout::V4 || kUseFp8Cache, "V4.1 layouts require uint8_t storage");
+  constexpr bool kV41Int8 = kLayout == deepseek_v4::KVLayout::V41_INT8;
+  static_assert(kLayout == deepseek_v4::KVLayout::V4 || kV41Int8 == kUseInt8Cache, "invalid V4.1 storage dtype");
   static_assert(kHeadDim == kFusedKBlockSize * kVecSize);
   static_assert(kRopeDim == kWarpThreads * kVecSize);
   static_assert(kHeadDim - kRopeDim == kRopeWarp * kWarpThreads * kVecSize);
@@ -343,7 +345,16 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
   if (work_id >= params.batch_size) return;
 
   const auto input_ptr = static_cast<const DType*>(params.kv) + work_id * params.kv_stride_batch;
-  const auto position = static_cast<int32_t>(static_cast<const PosT*>(params.positions)[work_id]);
+  const auto raw_pos = static_cast<const PosT*>(params.positions)[work_id];
+  int64_t position;
+  if constexpr (kV41Int8) {
+    // DSPARK may cross the context boundary. Frequencies are read even for skipped slots.
+    position = raw_pos;
+    if (position < 0) position = 0;
+    if (position >= params.max_pos) position = params.max_pos - 1;
+  } else {
+    position = static_cast<int32_t>(raw_pos);
+  }
   const auto freqs_cis = params.freqs_cis + position * kRopeDim;
 
   PDLWaitPrimary<kUsePDL>();
@@ -364,7 +375,12 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
 #pragma unroll
     for (int i = 0; i < kVecSize; ++i) {
       const auto x = cast<float>(input_vec[i]);
-      sum_of_squares = fmaf(x, x, sum_of_squares);
+      if constexpr (kV41Int8) {
+        // Preserve the original INT8 writer's accumulation and FP32 RoPE rounding.
+        sum_of_squares += x * x;
+      } else {
+        sum_of_squares = fmaf(x, x, sum_of_squares);
+      }
     }
     const auto warp_sum = warp::reduce_sum(sum_of_squares);
     if (lane_id == 0) partial_sums[warp_id] = warp_sum;
@@ -413,9 +429,9 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
   // here, not at the load, so the out_loc prefetch overlaps the norm above.
   if (out_loc < 0) return;
 
-  if constexpr (kLayout != deepseek_v4::KVLayout::V4) {
+  if constexpr (kLayout != deepseek_v4::KVLayout::V4 && !kV41Int8) {
     const auto row = Paged::row(static_cast<uint8_t*>(params.kvcache), out_loc);
-    // V4.1 layouts: every dim is quantized, one scale per 32 (fp8) or 16 (fp4) values. The
+    // V4.1 floating-point layouts quantize every dim, per 32 (fp8) or 16 (fp4) values. The
     // reference rotates in bf16, so round the normed values, rotate, round again, then quantize.
     using Packed = packed_t<DType>;
     PDLTriggerSecondary<kUsePDL>();
@@ -432,15 +448,9 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
     return deepseek_v4::v41::store_row<kLayout>(row.data, row.scale, tx, v);
   }
 
-  const int32_t page = out_loc >> kPageBits;
-  const int32_t offset = out_loc & ((1 << kPageBits) - 1);
-
   PDLTriggerSecondary<kUsePDL>();
 
-  // part 2: BF16 RoPE, FP8/INT8 NOPE quantization and packed cache store.
-  constexpr int64_t kPackedPageBytes = kUseFp8Cache ? kFp8PageBytes : kInt8PageBytes;
-  const auto page_ptr = static_cast<uint8_t*>(params.kvcache) + page * kPackedPageBytes;
-  const auto value_ptr = page_ptr + offset * 576;
+  // V4 and V41_INT8 rotate the FP32 norm result without intermediate BF16 rounding.
   if (warp_id == kRopeWarp) {
     const auto x_real = data[0];
     const auto x_imag = data[1];
@@ -448,6 +458,19 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
     const auto freq_imag = freq[1];
     data[0] = x_real * freq_real - x_imag * freq_imag;
     data[1] = x_real * freq_imag + x_imag * freq_real;
+  }
+  if constexpr (kV41Int8) {
+    const auto row = Paged::row(static_cast<uint8_t*>(params.kvcache), out_loc);
+    return deepseek_v4::v41::store_row<kLayout>(row.data, row.scale, tx, data);
+  }
+
+  // V4 keeps the RoPE tail in BF16 and quantizes only the NoPE values.
+  const int32_t page = out_loc >> kPageBits;
+  const int32_t offset = out_loc & ((1 << kPageBits) - 1);
+  constexpr int64_t kPackedPageBytes = kUseFp8Cache ? kFp8PageBytes : kInt8PageBytes;
+  const auto page_ptr = static_cast<uint8_t*>(params.kvcache) + page * kPackedPageBytes;
+  const auto value_ptr = page_ptr + offset * 576;
+  if (warp_id == kRopeWarp) {
     const auto result = cast<bf16x2_t>(fp32x2_t{data[0], data[1]});
     const auto rope_ptr = value_ptr + 448;
     reinterpret_cast<bf16x2_t*>(rope_ptr)[lane_id] = result;
@@ -616,7 +639,9 @@ struct FusedKNormRopeFlashMLAKernel {
   static constexpr int64_t kPageStride =
       kLayout == deepseek_v4::KVLayout::V4 ? (kUseInt8Cache ? kInt8PageBytes : kFp8PageBytes) : kPageBytes;
   static_assert(kUseFp8Cache || kUseInt8Cache, "CacheDType must be uint8_t or int8_t");
-  static_assert(kLayout == deepseek_v4::KVLayout::V4 || kUseFp8Cache, "V4.1 layouts require uint8_t storage");
+  static_assert(
+      kLayout == deepseek_v4::KVLayout::V4 || (kLayout == deepseek_v4::KVLayout::V41_INT8) == kUseInt8Cache,
+      "invalid V4.1 storage dtype");
   static_assert(kLayout != deepseek_v4::KVLayout::V4 || kPageBytes == host::div_ceil(584 * kPageSize, 576) * 576);
   static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
   static_assert(1 << kLogPageSize == kPageSize);
@@ -700,6 +725,9 @@ struct FusedKNormRopeFlashMLAKernel {
 
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
     if (batch_size == 0) return;
+    if constexpr (kLayout == deepseek_v4::KVLayout::V41_INT8) {
+      RuntimeCheck(freqs_cis.size(0) > 0, "V4.1 INT8 requires a nonempty RoPE frequency table");
+    }
 
     auto params = FusedKNormRopeFlashMLAParams{
         .kv = kv.data_ptr(),
@@ -709,6 +737,7 @@ struct FusedKNormRopeFlashMLAKernel {
         .out_loc = static_cast<const int32_t*>(out_loc.data_ptr()),
         .kvcache = kvcache.data_ptr(),
         .kv_stride_batch = kv.stride(0),
+        .max_pos = freqs_cis.size(0),
         .batch_size = batch_size,
         .eps = eps,
     };
@@ -726,7 +755,8 @@ struct FusedKNormRopeFlashMLAKernel {
       params.q_stride_head = q->stride(1);
       params.num_q_heads = static_cast<uint32_t>(H.unwrap());
     }
-    if constexpr (kLayout != deepseek_v4::KVLayout::V4 && !kRopeQ) {
+    // The warp-per-token kernel rounds to BF16 and owns 16 values per lane.
+    if constexpr (kLayout != deepseek_v4::KVLayout::V4 && kUseFp8Cache && !kRopeQ) {
       if (batch_size >= kFusedKV41MinTokens) {
         const auto k = pos_dtype.is_type<int32_t>() ? kernel_v41<int32_t> : kernel_v41<int64_t>;
         LaunchKernel(

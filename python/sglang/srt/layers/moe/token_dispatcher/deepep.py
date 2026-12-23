@@ -135,7 +135,7 @@ def _deepep_precompile_tp_barrier() -> None:
 
 class DeepEPPDispatchHooks(DispatcherBaseHooks):
     def __call__(self, dispatcher: BaseDispatcher):
-        for hook_fun in self.hook_dict.values():
+        for hook_fun in list(self.hook_dict.values()):
             hook_fun(dispatcher)
 
 
@@ -164,6 +164,10 @@ class DeepEPLLDispatchOutput(NamedTuple):
     topk_weights: torch.Tensor
     masked_m: torch.Tensor
     expected_m: int
+    # Metadata from low_latency_dispatch used by the down-projection + combine
+    # fusion. The handle is only valid before the normal combine clears it.
+    packed_recv_src_info: Optional[torch.Tensor] = None
+    packed_recv_layout_range: Optional[torch.Tensor] = None
 
     @property
     def format(self) -> DispatchOutputFormat:
@@ -241,6 +245,16 @@ class DeepEPBuffer:
         state = cls._state()
         if state.buffer is not None:
             return state.buffer
+
+        max_num_experts = envs.SGLANG_DEEPEP_MAX_NUM_EXPERTS.get()
+        if deepep_mode.enable_low_latency() and max_num_experts > 0:
+            if max_num_experts < num_experts or max_num_experts % group.size() != 0:
+                raise ValueError(
+                    "SGLANG_DEEPEP_MAX_NUM_EXPERTS must be at least the model's "
+                    "expert count and divisible by the DeepEP group size. "
+                    f"Got {max_num_experts}, {num_experts=}, group size {group.size()}."
+                )
+            num_experts = max_num_experts
 
         state.hidden_size = hidden_size
         state.num_max_dispatch_tokens_per_rank = num_max_dispatch_tokens_per_rank
@@ -952,6 +966,11 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         else:
             hidden_states_scale = None
 
+        packed_recv_src_info = packed_recv_layout_range = None
+        if envs.SGLANG_ENABLE_SBO_MASK_COMBINE.get() and self.handle is not None:
+            packed_recv_src_info = self.handle[0]
+            packed_recv_layout_range = self.handle[1]
+
         deepep_output = DeepEPLLDispatchOutput(
             hidden_states,
             hidden_states_scale,
@@ -959,6 +978,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             topk_weights,
             masked_m,
             expected_m,
+            packed_recv_src_info,
+            packed_recv_layout_range,
         )
         return deepep_output
 

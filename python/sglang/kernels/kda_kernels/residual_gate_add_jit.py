@@ -9,6 +9,7 @@ import triton.language as tl
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.kda_kernels import _cuda_source
 from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
+from sglang.srt.utils import is_maca
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _BIT_EXACT_DTYPES = (torch.float16, torch.bfloat16)
+_IS_MACA = is_maca()
 _TRANSPOSE_TILE = 32
 _MAX_GRID_DIM = 65535
 _TRANSPOSED = -1  # route: the Triton kernel for the transposed-dense layout
@@ -354,6 +356,9 @@ def residual_gate_add_sum2(
 def can_use_residual_gate_add_cuda(
     residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
 ) -> bool:
+    # Bit-exact 16-bit rounding uses CUDA inline assembly unsupported by MetaX.
+    if _IS_MACA and residual.dtype in _BIT_EXACT_DTYPES:
+        return False
     return _route(residual, update, gate) is not None
 
 
@@ -370,7 +375,7 @@ def residual_gate_add(
     residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
 ) -> torch.Tensor:
     """Use the bit-exact fast path for supported layouts, otherwise eager."""
-    if residual.dtype in _BIT_EXACT_DTYPES:
+    if residual.dtype in _BIT_EXACT_DTYPES and not _IS_MACA:
         mode = _route(residual, update, gate)
         if mode is not None:
             return _residual_gate_add_custom_op(residual, update, gate, mode)

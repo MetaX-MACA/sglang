@@ -49,6 +49,10 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
+from sglang.srt.model_executor.runner_utils.prefill_host_sync import (
+    maybe_sync_prefill_forward,
+    supports_prefill_host_sync,
+)
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
@@ -98,6 +102,7 @@ class EagerRunner(BaseRunner):
     def __init__(self, model_runner: ModelRunner, *, run_warmup: bool = True) -> None:
         super().__init__(model_runner)
         mr = model_runner
+        self._prefill_host_sync_supported = supports_prefill_host_sync(mr.model_config)
         sa = mr.server_args
         # Built first so the cg runners coalesce onto its buffers via the shared
         # input pool; size to the largest tokens/req across modes the worker hits.
@@ -253,7 +258,7 @@ class EagerRunner(BaseRunner):
                 # Prepare model-specific attention metadata before planning,
                 # e.g. Moss-VL's prefill cross-attention custom mask.
                 model_runner.model.prepare_forward_batch(forward_batch)
-            model_runner.attn_backend.init_forward_metadata(forward_batch)
+            get_attn_backend().init_forward_metadata(forward_batch)
         # FIXME: add pp_proxy_tensors arg to all models
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
 
@@ -350,11 +355,9 @@ class EagerRunner(BaseRunner):
                 # Prepare model-specific attention metadata before planning,
                 # e.g. Moss-VL's prefill cross-attention custom mask.
                 model_runner.model.prepare_forward_batch(forward_batch)
-            model_runner.attn_backend.init_forward_metadata(forward_batch)
-            shared_read_ends = (
-                model_runner.attn_backend.resolve_prefill_shared_read_ends(
-                    forward_batch
-                )
+            get_attn_backend().init_forward_metadata(forward_batch)
+            shared_read_ends = get_attn_backend().resolve_prefill_shared_read_ends(
+                forward_batch
             )
             maybe_publish_prefill_shared_read_done(
                 model_runner,
@@ -389,6 +392,10 @@ class EagerRunner(BaseRunner):
                     forward_batch,
                     **kwargs,
                 )
+        maybe_sync_prefill_forward(
+            forward_batch.forward_mode,
+            supported_model=self._prefill_host_sync_supported,
+        )
         return ret
 
     def _execute_extend_cp(
@@ -398,8 +405,16 @@ class EagerRunner(BaseRunner):
         rank-local slice, then gather hidden states before the logits step.
         """
         model = self.model_runner.model
+        # VLM wrappers without a `.model` keep the text body, head and logits
+        # processor on `.language_model` (same order as resolve_language_model).
+        text_model = (
+            model
+            if hasattr(model, "model")
+            else getattr(model, "language_model", model)
+        )
 
         input_ids = forward_batch.input_ids
+        local_input_embeds = None
         if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
             input_embeds, positions, model_kwargs = prepare_inputs(
                 forward_batch, **kwargs
@@ -411,7 +426,10 @@ class EagerRunner(BaseRunner):
                 model, input_ids, forward_batch, input_embeds
             )
             if input_embeds is None:
-                input_embeds = model.get_input_embeddings()(input_ids)
+                if embed_cp_input_ids := getattr(text_model, "embed_cp_input_ids", None):
+                    local_input_embeds = embed_cp_input_ids(input_ids, forward_batch)
+                if local_input_embeds is None:
+                    input_embeds = model.get_input_embeddings()(input_ids)
             positions = forward_batch.positions
             model_kwargs = {}
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
@@ -423,8 +441,12 @@ class EagerRunner(BaseRunner):
             forward_batch,
             input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
-            model_kwargs["input_embeds"] = sharded_input_embeds
-            body = model.model
+            model_kwargs["input_embeds"] = (
+                sharded_input_embeds if local_input_embeds is None else local_input_embeds
+            )
+            if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
+                model_kwargs.setdefault("pp_proxy_tensors", pp_proxy_tensors)
+            body = getattr(model, "model", text_model.model)
             if hasattr(body, "logits_processor"):
                 # A multimodal wrapper exposes its causal LM as `.model`; run
                 # that LM's text body, as the gather/logits tail below does.
@@ -448,26 +470,40 @@ class EagerRunner(BaseRunner):
         if getattr(model, "capture_aux_hidden_states", False):
             hidden_states, aux_hidden_states = hidden_states
 
+        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+
+        tail = None
+        if (
+            isinstance(model, DeepseekV4ForCausalLM)
+            and model.model.late_layer_start is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            # Compact CP tails need their own ownership map even without DSpark
+            # auxiliary capture (for example, ordinary target-only replay).
+            tail = self.model_runner.attn_backend.tail_forward_metadata.late_layer_tail
+
         stream = torch.cuda.current_stream()
-        tail = (
-            _cp_late_layer_tail(model, forward_batch)
-            if aux_hidden_states is not None
-            else None
-        )
+        full_cp_metadata = forward_batch.attn_cp_metadata
         if tail is not None:
             forward_batch.attn_cp_metadata = tail.cp_metadata
-        hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
-        # DSpark aux tensors ride the same CP token split; gather them the same way.
-        if aux_hidden_states is not None:
-            if isinstance(aux_hidden_states, torch.Tensor):
-                aux_hidden_states = cp_gather_after_forward(
-                    aux_hidden_states, forward_batch, stream
-                )
-            else:
-                aux_hidden_states = [
-                    cp_gather_after_forward(aux, forward_batch, stream)
-                    for aux in aux_hidden_states
-                ]
+        try:
+            hidden_states = cp_gather_after_forward(
+                hidden_states, forward_batch, stream
+            )
+            # DSpark aux tensors ride the same CP token split; gather them the same way.
+            if aux_hidden_states is not None:
+                if isinstance(aux_hidden_states, torch.Tensor):
+                    aux_hidden_states = cp_gather_after_forward(
+                        aux_hidden_states, forward_batch, stream
+                    )
+                else:
+                    aux_hidden_states = [
+                        cp_gather_after_forward(aux, forward_batch, stream)
+                        for aux in aux_hidden_states
+                    ]
+        finally:
+            forward_batch.attn_cp_metadata = full_cp_metadata
+
         logits_kwargs = {}
         # DSV4 returns (hidden_states, hidden_states_before_norm) from its model body.
         if isinstance(hidden_states, tuple):
@@ -476,21 +512,32 @@ class EagerRunner(BaseRunner):
             # DSpark aux capture is on, else it overrides the packed aux.
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
-        input_ids = forward_batch.input_ids
+        logits_input_ids = forward_batch.input_ids
         logits_metadata = forward_batch
         if tail is not None:
-            # Mirrors the implementation in DeepseekV4Model::forward()
             from sglang.srt.layers.logits_processor import LogitsMetadata
 
-            input_ids = input_ids[tail.cp_extend_indices]
+            logits_input_ids = forward_batch.input_ids[tail.output_token_indices]
             logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
             logits_metadata.extend_seq_lens = tail.extend_seq_lens
             logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
-            logits_metadata.extend_logprob_start_lens_cpu = tail.extend_seq_lens_cpu
+            logits_metadata.extend_logprob_start_lens_cpu = (
+                # Prompt-logprob readers keep their whole folded extend and
+                # its original start, matching the non-CP model wrapper.
+                [
+                    min(start, length)
+                    for start, length in zip(
+                        forward_batch.extend_logprob_start_lens_cpu,
+                        tail.extend_seq_lens_cpu,
+                    )
+                ]
+                if forward_batch.return_logprob
+                else tail.extend_seq_lens_cpu
+            )
         output = model.logits_processor(
-            input_ids,
+            logits_input_ids,
             hidden_states,
-            model.lm_head,
+            text_model.lm_head,
             logits_metadata,
             aux_hidden_states,
             **logits_kwargs,
@@ -507,9 +554,9 @@ class EagerRunner(BaseRunner):
         # drop stale forward_metadata to avoid an SWA use-after-free on req_pool.
         if forward_batch.batch_size > 0:
             forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
-            model_runner.attn_backend.init_forward_metadata(forward_batch)
+            get_attn_backend().init_forward_metadata(forward_batch)
         else:
-            model_runner.attn_backend.forward_metadata = None
+            get_attn_backend().forward_metadata = None
 
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
         with (

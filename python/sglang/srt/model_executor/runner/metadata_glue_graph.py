@@ -47,9 +47,12 @@ logger = logging.getLogger(__name__)
 class MetadataGlueGraph:
     NUM_WARMUP = 2
 
-    def __init__(self, device, strict: bool = False):
+    def __init__(
+        self, device, strict: bool = False, *, leaves: List[Any] | None = None
+    ):
         self.device = device
         self.strict = strict
+        self._explicit_leaves = leaves
         self.disabled = False
         # Since the first warm-up: prep steps served by a graph replay, and steps
         # that ran eagerly after it (capture failure, disabled, or never routed here).
@@ -69,8 +72,9 @@ class MetadataGlueGraph:
         if self._states or self.disabled:
             self.eager += 1
 
-    @staticmethod
-    def _leaves(attn_backend) -> List[Any]:
+    def _leaves(self, attn_backend) -> List[Any]:
+        if self._explicit_leaves is not None:
+            return list(self._explicit_leaves)
         backends = [attn_backend]
         if attn_backend.attn_backend_list is not None:
             backends.extend(attn_backend.attn_backend_list)

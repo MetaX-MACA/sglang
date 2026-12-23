@@ -125,6 +125,12 @@ class ScheduleBatchDisaggregationDecodeMixin:
         future_map: FutureMap,
     ):
         """Assign the buffered last input id to schedule batch"""
+        # A reused target prefix never populates the private draft slot.
+        # Seed once, after PD transfer and before the first proposal.
+        pd_seeder = getattr(self.req_to_token_pool, "pd_seeder", None)
+        if pd_seeder is not None:
+            pd_seeder.seed(self)
+
         last_tokens: List[int] = []
         for req in self.reqs:
             last_tokens.append(req.output_ids[-1])

@@ -13,6 +13,7 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.ops.diffusion.common.platform import is_maca
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -80,6 +81,7 @@ def can_use_vdn_delta_factors(
     return (
         device.type == "cuda"
         and not torch.version.hip
+        and not is_maca()
         and dtype is torch.float32
         and head_dim == HEAD_DIM
         and current_arch().is_sm_at_least(8)

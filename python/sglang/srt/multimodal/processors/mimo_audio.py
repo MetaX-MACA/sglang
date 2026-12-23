@@ -23,8 +23,7 @@ except (ImportError, OSError, RuntimeError) as e:
     # TorchCodec may be installed but unable to load its FFmpeg libraries.
     logger.warning(
         "torchcodec is unavailable; video audio-track detection and "
-        "audio decoding via AudioDecoder are disabled: %s",
-        e,
+        "audio decoding via AudioDecoder are disabled"
     )
     AudioDecoder = None
 

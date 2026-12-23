@@ -151,15 +151,34 @@ class ZigzagCPStrategy(ContextParallelStrategy):
         from sglang.srt.layers.attention.hybrid_attn_backend import (
             HybridAttnBackend,
         )
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+            QwenSparseAttnBackend,
+        )
         from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 
         backend = get_attn_backend()
-        while isinstance(backend, (HybridAttnBackend, TboAttnBackend)):
-            backend = (
-                backend.prefill_backend
-                if isinstance(backend, HybridAttnBackend)
-                else backend.primary
-            )
+        while isinstance(
+            backend, (HybridAttnBackend, HybridLinearAttnBackend, TboAttnBackend)
+        ):
+            if isinstance(backend, HybridAttnBackend):
+                backend = backend.prefill_backend
+            elif isinstance(backend, HybridLinearAttnBackend):
+                # Shared CP/TP keeps the linear layers on TP. Check the
+                # full-attention child that consumes CP query rows.
+                backend = backend.full_attn_backend
+            else:
+                backend = backend.primary
+
+        if isinstance(backend, QwenSparseAttnBackend):
+            # The registry selects QSA for Qwen sparse layers even when the
+            # CLI backend is flashinfer. QSA owns its zigzag CP execution;
+            # FlashInfer's dense-MHA/layout restrictions do not apply to it.
+            self._prefill_backend_supported = True
+            return True
+
         reason = backend.prefill_cp_unsupported_reason()
         if reason is not None:
             logger.warning(

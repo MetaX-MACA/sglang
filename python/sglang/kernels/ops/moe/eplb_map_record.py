@@ -20,6 +20,7 @@ def _eplb_map_record_hist_kernel(
     HAS_DISPATCH: tl.constexpr,
     HAS_VALID_COUNT: tl.constexpr,
     WRITE_IDS: tl.constexpr,
+    MASK_OUTPUT: tl.constexpr,
     BLOCK: tl.constexpr,
     NUM_BINS: tl.constexpr,
     TOP_K: tl.constexpr,
@@ -37,33 +38,44 @@ def _eplb_map_record_hist_kernel(
         ).to(tl.int64)
     else:
         physical_id = logical_id
-    if WRITE_IDS:
-        output_id = tl.where(valid_logical, physical_id, logical_id)
-        tl.store(out_ids_ptr + offs, output_id, mask=mask)
-
     valid_row = mask
     if HAS_VALID_COUNT:
         num_valid_tokens = tl.load(num_valid_tokens_ptr).to(tl.int64)
-        valid_row &= (offs // TOP_K) < num_valid_tokens
-    in_range = (
-        valid_row & valid_logical & (physical_id >= 0) & (physical_id < num_physical)
-    )
-    bin_idx = tl.where(in_range, physical_id, num_physical).to(tl.int32)
-    histogram = tl.histogram(bin_idx, NUM_BINS)
-    bins = tl.arange(0, NUM_BINS)
-    tl.atomic_add(load_ptr + bins, histogram, mask=bins < num_physical)
+        valid_row = mask & ((offs // TOP_K) < num_valid_tokens)
+    if WRITE_IDS:
+        if MASK_OUTPUT:
+            output_id = tl.where(valid_row & valid_logical, physical_id, -1)
+        else:
+            output_id = tl.where(valid_logical, physical_id, logical_id)
+        tl.store(out_ids_ptr + offs, output_id, mask=mask)
+
+    # With no recorder Triton omits the histogram and atomics.
+    if load_ptr is not None:
+        in_range = (
+            valid_row
+            & valid_logical
+            & (physical_id >= 0)
+            & (physical_id < num_physical)
+        )
+        bin_idx = tl.where(in_range, physical_id, num_physical).to(tl.int32)
+        histogram = tl.histogram(bin_idx, NUM_BINS)
+        bins = tl.arange(0, NUM_BINS)
+        tl.atomic_add(load_ptr + bins, histogram, mask=bins < num_physical)
 
 
 def _launch_map_record_hist(
     topk_ids: torch.Tensor,
-    load_buffer: torch.Tensor,
+    load_buffer: Optional[torch.Tensor],
     *,
     dispatch: Optional[torch.Tensor] = None,
     output: Optional[torch.Tensor] = None,
     num_token_non_padded: Optional[torch.Tensor] = None,
+    mask_output: bool = False,
 ) -> None:
-    num_physical = load_buffer.numel()
     numel = topk_ids.numel()
+    if numel == 0:
+        return
+    num_physical = load_buffer.numel() if load_buffer is not None else 0
     _eplb_map_record_hist_kernel[(triton.cdiv(numel, 256),)](
         topk_ids,
         dispatch if dispatch is not None else topk_ids,
@@ -76,6 +88,7 @@ def _launch_map_record_hist(
         HAS_DISPATCH=dispatch is not None,
         HAS_VALID_COUNT=num_token_non_padded is not None,
         WRITE_IDS=output is not None,
+        MASK_OUTPUT=mask_output,
         BLOCK=256,
         NUM_BINS=1 << num_physical.bit_length(),
         TOP_K=topk_ids.shape[-1],
@@ -85,9 +98,18 @@ def _launch_map_record_hist(
 def eplb_map_and_record(
     topk_ids: torch.Tensor,
     dispatch: Optional[torch.Tensor],
-    load_buffer: torch.Tensor,
+    load_buffer: Optional[torch.Tensor],
     num_token_non_padded: Optional[torch.Tensor],
+    *,
+    mask_output: bool = False,
 ) -> torch.Tensor:
+    """Map expert IDs and optionally record counts.
+
+    By default padding is excluded from counts only. With mask_output, padded
+    rows and invalid logical IDs are written as -1 in the same kernel.
+    """
+    if load_buffer is None and dispatch is None:
+        raise ValueError("Mapping without a count buffer requires a dispatch table")
     topk_ids = topk_ids.contiguous()
     output = torch.empty_like(topk_ids)
     _launch_map_record_hist(
@@ -96,6 +118,7 @@ def eplb_map_and_record(
         dispatch=dispatch,
         output=output,
         num_token_non_padded=num_token_non_padded,
+        mask_output=mask_output,
     )
     return output
 

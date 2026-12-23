@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Tuple
 
 import torch
 import triton
@@ -24,7 +24,11 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
-from sglang.srt.layers.dp_attention import is_allocation_symmetric
+from sglang.srt.layers.dp_attention import (
+    get_dp_global_num_tokens,
+    get_is_extend_in_batch,
+    is_allocation_symmetric,
+)
 from sglang.srt.layers.moe.moe_runner import deep_gemm_sm120
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
@@ -293,6 +297,8 @@ class DeepGemmRunnerInput(RunnerInput):
     # Number of activation elements sharing one scale along K.
     # Records the actual input quantization group, independently of weight scales.
     activation_scale_block_size: Optional[int] = None
+    packed_recv_src_info: Optional[torch.Tensor] = None
+    packed_recv_layout_range: Optional[torch.Tensor] = None
 
     @property
     def runner_backend(self) -> MoeRunnerBackend:
@@ -491,6 +497,11 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                         )
         return DeepGemmRunnerOutput(hidden_states=hidden_states)
 
+    def _quantize_masked_int8(self, hidden_states, masked_m):
+        from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+
+        return per_token_quant_int8(hidden_states)
+
     def _run_masked_int8_gemm(
         self,
         runner_input: DeepGemmRunnerInput,
@@ -498,7 +509,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         running_state: dict,
     ) -> torch.Tensor:
         from sglang.kernels.ops.moe.ep_moe_kernels import silu_and_mul_masked
-        from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 
         if not is_maca() or self.config.activation != "silu":
             raise NotImplementedError("INT8 masked GEMM requires MACA and SiLU")
@@ -534,7 +544,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             (
                 hidden_states
                 if self.use_fused_quant
-                else per_token_quant_int8(hidden_states)
+                else self._quantize_masked_int8(hidden_states, masked_m)
             ),
             (quant_info.w13_weight, quant_info.w13_scale),
             gateup_output,
@@ -684,6 +694,9 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 raise RuntimeError("W4A8 SBO down GEMM requires meta_overlap_args")
 
             down_gemm_overlap_args.start_event.record()
+            num_blocks = envs.MX_MASKED_INT8_INT4_GEMM_NUM_BLOCKS.get()
+            if num_blocks <= 0:
+                num_blocks = down_gemm_overlap_args.num_sms
             gemm(
                 [max_tokens, output_width, w2_weight.shape[-1] * 2],
                 down_input_packed.view(torch.int8),
@@ -694,7 +707,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 scale_b=w2_scale,
                 signal=down_gemm_overlap_args.signal,
                 single_batch_overlap=True,
-                num_blocks=down_gemm_overlap_args.num_sms,
+                num_blocks=num_blocks,
             )
 
             block_m = 128
@@ -1186,6 +1199,52 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             activation_scale_width=down_input_scale.shape[-1],
             down=True,
         )
+        # Fuse the down-projection epilogue with DeepEP low-latency combine.
+        # The metadata comes from the dispatch handle and includes the routing
+        # needed to write each local source token directly into combine output.
+        sbo_src_info = runner_input.packed_recv_src_info
+        sbo_layout_range = runner_input.packed_recv_layout_range
+        if (
+            envs.SGLANG_ENABLE_SBO_MASK_COMBINE.get()
+            and sbo_src_info is not None
+            and sbo_layout_range is not None
+            and not use_mxfp8
+            and not get_is_extend_in_batch()
+            and running_state.get("down_gemm_overlap_args") is None
+        ):
+            from sglang.srt.distributed.parallel_state import get_moe_ep_group
+            from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
+                grouped_gemm_nt_f8f8bf16_masked_combine,
+            )
+
+            sbo_num_local_tokens = running_state["sbo_num_local_tokens"]
+            dp_global_num_tokens = get_dp_global_num_tokens()
+            if dp_global_num_tokens:
+                sbo_num_max_tokens = max(dp_global_num_tokens)
+            else:
+                sbo_num_max_tokens = sbo_num_local_tokens
+            sbo_num_max_tokens = max(
+                sbo_num_max_tokens, sbo_num_local_tokens, 1
+            )
+            sbo_out = torch.empty(
+                (sbo_num_local_tokens, n),
+                device=hidden_states_device,
+                dtype=torch.bfloat16,
+            )
+            grouped_gemm_nt_f8f8bf16_masked_combine(
+                lhs=(down_input, down_input_scale),
+                rhs=(w2_weight, w2_scale),
+                out=sbo_out,
+                masked_m=masked_m,
+                packed_recv_src_info=sbo_src_info,
+                packed_recv_layout_range=sbo_layout_range,
+                topk_weights=running_state["topk_weights"],
+                ep_group=get_moe_ep_group().device_group,
+                num_max_tokens=sbo_num_max_tokens,
+            )
+            running_state["sbo_combined"] = True
+            del down_input, down_input_scale
+            return sbo_out
         with use_symmetric_memory(
             get_parallel().tp_group, disabled=not is_allocation_symmetric()
         ):
@@ -1462,9 +1521,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         from sglang.kernels.ops.moe.ep_moe_kernels import (
             silu_and_mul_masked,
         )
-        from sglang.kernels.ops.quantization.int8_kernel import (
-            per_token_quant_int8,
-        )
 
         hidden_states = runner_input.hidden_states
         # hidden_states_scale = runner_input.hidden_states_scale
@@ -1486,7 +1542,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         deep_gemm_wrapper.grouped_gemm_nt_int8int8bf16_masked(
             hidden_states
             if self.use_fused_quant
-            else per_token_quant_int8(hidden_states),
+            else self._quantize_masked_int8(hidden_states, masked_m),
             (w13_weight, w13_scale),
             gateup_output,
             masked_m,
@@ -1889,8 +1945,17 @@ def pre_permute_deepep_ll_to_deep_gemm(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> DeepGemmRunnerInput:
-    hidden_states, hidden_states_scale, topk_ids, topk_weights, masked_m, expected_m = (
-        dispatch_output
+    (
+        hidden_states,
+        hidden_states_scale,
+        topk_ids,
+        topk_weights,
+        masked_m,
+        expected_m,
+    ) = dispatch_output[:6]
+    packed_recv_src_info = getattr(dispatch_output, "packed_recv_src_info", None)
+    packed_recv_layout_range = getattr(
+        dispatch_output, "packed_recv_layout_range", None
     )
 
     running_state["topk_ids"] = topk_ids
@@ -1898,6 +1963,8 @@ def pre_permute_deepep_ll_to_deep_gemm(
     running_state["hidden_states_shape"] = hidden_states.shape
     running_state["hidden_states_dtype"] = hidden_states.dtype
     running_state["hidden_states_device"] = hidden_states.device
+    if packed_recv_src_info is not None:
+        running_state["sbo_num_local_tokens"] = topk_ids.shape[0]
     return DeepGemmRunnerInput(
         hidden_states=hidden_states,
         hidden_states_scale=hidden_states_scale,
@@ -1905,7 +1972,14 @@ def pre_permute_deepep_ll_to_deep_gemm(
         masked_m=masked_m,
         expected_m=expected_m,
         activation_scale_block_size=128,
+        packed_recv_src_info=packed_recv_src_info,
+        packed_recv_layout_range=packed_recv_layout_range,
     )
+
+
+class DeepEPLLSBOCombineInput(NamedTuple):
+    hidden_states: torch.Tensor
+    sbo_combined: bool = True
 
 
 @register_post_permute("deep_gemm", "deepep_ll")
@@ -1916,6 +1990,9 @@ def post_permute_deep_gemm_to_deepep_ll(
     running_state: dict,
 ) -> DeepEPLLCombineInput:
     from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPLLCombineInput
+
+    if running_state.get("sbo_combined", False):
+        return DeepEPLLSBOCombineInput(hidden_states=runner_output.hidden_states)
 
     return DeepEPLLCombineInput(
         hidden_states=runner_output.hidden_states,
