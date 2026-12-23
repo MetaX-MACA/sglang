@@ -14,7 +14,7 @@
 
 P 每个实例的 chunked_prefill_size 和 max_prefill_tokens 均为 32768，设置 PYTORCH_ALLOC_CONF=expandable_segments:True 及 SGLANG_KV_CACHE_NON_EXPANDABLE=1。D 清除这两项及旧名 PYTORCH_CUDA_ALLOC_CONF。P、D 均启用 MX_ENABLE_DEEP_GEMM_OPS=1、overlap、FP8 KV、INT8 索引和 W128。P 排除 mtp.0 至 mtp.2 的整个 attn，D 只排除三层 attn.wkv。沿用原始场景的请求策略，启用 D 快速输入打包，CP8 的额外等待和多长度启动预热保留为可选项。
 
-2406 的 MACA 运行库使用 /opt/maca 和 /opt/maca/tools/cu-bridge/lib。MXSHMEM_IB_DISABLE_DMABUF=0 用于 DeepEP 的 RDMA 注册。脚本使用容器原生 DeepEP 和 SGLang 的平台扩展，不加载外部算子插件。stage.sh 从锁定版本导出 Python 源码，补入本镜像的 Rust 扩展，编译输入打包扩展，并生成镜像版本和文件摘要。启动时核对快照。
+2406 的 MACA 运行库使用 /opt/maca 和 /opt/maca/tools/cu-bridge/lib。MXSHMEM_IB_DISABLE_DMABUF=0 用于 DeepEP 的 RDMA 注册。AIME 使用容器原生 DeepEP，D 的 MACA_EXT_DIRECT_DISPATCH=0。Base 使用 MXMesh，P、D 均按来源 site.env 设置 MACA_EXT_DIRECT_DISPATCH=1。D 端保持 --moe-a2a-backend=deepep，兼容入口由 MXMesh 提供。每个 D rank 的调度容量为 128 tokens，短文本最大图 BS 为 32，验证宽度为 4。Base 各阶段启动前检查路径和 Buffer 类型。stage.sh 从锁定版本导出 Python 源码，补入本镜像的 Rust 扩展，编译输入打包扩展，并生成镜像版本和文件摘要。启动时核对快照。
 
 ## 运行
 
@@ -22,6 +22,12 @@ P 每个实例的 chunked_prefill_size 和 max_prefill_tokens 均为 32768，设
 
 ```bash
 set -eu
+whl=/workspace/mxmesh-1.0.0+git6fc8e09torch2.10-cp310-cp310-linux_x86_64.whl
+echo "299aee3ecb4412fe9e9d22b92f941891dcfce2fafcc1878cb103a562a78fa4a1  $whl" | sha256sum -c -
+export MXMESH_DIR=/workspace/mxmesh-6fc8e09-py310
+if ! test -d "$MXMESH_DIR"; then
+    /opt/conda/bin/python3 -m pip install --no-index --no-deps --target "$MXMESH_DIR" "$whl"
+fi
 work=$(mktemp -d /workspace/test_1223/ab23/rep-XXXXXX)
 bash benchkit/stage.sh "$work"
 cp -a aime2406/node36_chat aime2406/run-aime.sh aime2406/source-commit "$work/"

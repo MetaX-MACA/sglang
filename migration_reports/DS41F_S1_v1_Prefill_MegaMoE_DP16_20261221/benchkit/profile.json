@@ -33,7 +33,7 @@
       "GLOO_SOCKET_IFNAME": "bond0",
       "HF_HUB_OFFLINE": "1",
       "MACA_CLANG_PATH": "/opt/maca/mxgpu_llvm/bin",
-      "MACA_EXT_DIRECT_DISPATCH": "0",
+      "MACA_EXT_DIRECT_DISPATCH": "1",
       "MACA_PATH": "/opt/maca",
       "MALLOC_ARENA_MAX": "2",
       "MCCL_SOCKET_IFNAME": "bond0",

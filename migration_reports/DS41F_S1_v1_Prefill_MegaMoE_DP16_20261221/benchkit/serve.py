@@ -56,7 +56,7 @@ def main():
     paths = [root / name for name in ("python", "extra")]
     env = profile["env"]
     if d:
-        mem, bs, limit, dispatch = (("0.72", 32, 512, 256) if phase == "short"
+        mem, bs, limit, dispatch = (("0.72", 32, 512, 128) if phase == "short"
                                     else ("0.85", 8, 128, 128))
         env["SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK"] = str(dispatch)
         profile["args"].extend([f"--mem-fraction-static={mem}",
@@ -97,7 +97,27 @@ def main():
     ):
         env[key] = str(root / "cache" / sub)
     if d:
+        mesh = Path(os.environ.get("MXMESH_DIR", "/workspace/mxmesh-6fc8e09-py310")).resolve(strict=True)
+        env["MXMESH_DIR"] = str(mesh)
+        env["PYTHONPATH"] = str(mesh) + os.pathsep + env["PYTHONPATH"]
         env["MXSHMEM_HCA_LIST"] = ",".join(hcas)
+        # The SGLang CLI still selects deepep. Verify the compatibility entry point
+        # and the extension in a fresh interpreter with the exact Decode paths.
+        check = """
+import inspect, json, os, torch, deep_ep, mxmesh, mxmesh_cpp
+from pathlib import Path
+from importlib.metadata import version
+root = Path(os.environ["MXMESH_DIR"])
+assert deep_ep.Buffer is mxmesh.Buffer
+assert all(Path(m.__file__).resolve().is_relative_to(root) for m in (mxmesh, deep_ep, mxmesh_cpp))
+assert version("mxmesh") == "1.0.0+git6fc8e09torch2.10"
+assert "topk_weights" in inspect.signature(mxmesh.Buffer.low_latency_dispatch).parameters
+print(json.dumps(dict(version=version("mxmesh"), entry=deep_ep.__file__, extension=mxmesh_cpp.__file__)))
+"""
+        mxmesh_info = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-c", check], env={**os.environ, **env},
+            cwd=mesh.parent, text=True, timeout=90,
+        ).splitlines()[-1])
     cmd = [
         sys.executable, "-Bu", "-m", "sglang.launch_server",
         f"--model-path={args.model_path}", f"--port={args.port}",
@@ -111,6 +131,8 @@ def main():
         cmd.extend([f"--max-prefill-tokens={args.chunk}",
                     f"--disaggregation-bootstrap-port={args.port + 240}"])
     launch = dict(cmd=cmd, env=env, runtime=meta, host=socket.gethostname(), time=time.time())
+    if d:
+        launch["mxmesh"] = mxmesh_info
     if args.dry_run:
         print(json.dumps(launch, indent=2))
         return
@@ -145,6 +167,8 @@ def main():
         Path(env[key]).mkdir(parents=True, exist_ok=True)
     hca.write_text(json.dumps({i: hcas[i // 8] for i in range(len(devices))}))
     (work / "launch.json").write_text(json.dumps(launch, indent=2))
+    if d:
+        print("Verified MXMesh", mxmesh_info, flush=True)
     os.chdir(work)
     os.execve(cmd[0], cmd, {**os.environ, **env})
 

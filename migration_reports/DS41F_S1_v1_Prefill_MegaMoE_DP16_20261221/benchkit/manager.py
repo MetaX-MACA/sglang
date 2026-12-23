@@ -4,6 +4,7 @@ All roles listen on loopback. The server owns its children until the manager
 exits. One shared Engram broker backs the two CP8 Prefill replicas.
 """
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
@@ -54,7 +55,17 @@ def ports_available():
 
 def serve(runtime, out):
     fixed = os.environ["BASE_PHASE"] == "fixed"
-    ports_available()
+    # A preceding phase can leave loopback sockets in TIME_WAIT.
+    deadline = time.monotonic() + 150
+    while True:
+        try:
+            ports_available()
+            break
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
+                raise
+            print(time.ctime(), "waiting for loopback ports", flush=True)
+            time.sleep(5)
     require_idle(list(range(32)))
     broker = out / "broker"
     broker.mkdir(mode=0o700)

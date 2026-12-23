@@ -17,6 +17,12 @@ for worker in workers:
     d = worker == "decode"
     launch = read(out / worker / "launch.json")
     env = launch["env"]
+    if d:
+        assert launch["mxmesh"]["version"] == "1.0.0+git6fc8e09torch2.10"
+        assert env["PYTHONPATH"].split(os.pathsep)[0] == env["MXMESH_DIR"]
+        print("Decode uses", launch["mxmesh"], flush=True)
+    else:
+        assert "MXMESH_DIR" not in env
     server = read(out / f"{worker}.server_info.json")
     args = server.get("server_args", server)
     expected = dict(disable_overlap_schedule=False, disable_radix_cache=d,
