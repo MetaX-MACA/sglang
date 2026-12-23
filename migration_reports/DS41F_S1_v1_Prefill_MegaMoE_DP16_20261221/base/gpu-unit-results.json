@@ -1,0 +1,71 @@
+{
+  "records": [
+    {
+      "m": 4,
+      "exact_equal": true,
+      "graph_replay": true,
+      "latency_us": {
+        "fused": 25.893888473510742,
+        "unfused": 50.73971176147461
+      }
+    },
+    {
+      "m": 8,
+      "exact_equal": true,
+      "graph_replay": true,
+      "latency_us": {
+        "fused": 26.0449275970459,
+        "unfused": 51.302913665771484
+      }
+    },
+    {
+      "m": 24,
+      "exact_equal": true,
+      "graph_replay": true,
+      "latency_us": {
+        "fused": 29.527040481567383,
+        "unfused": 59.778560638427734
+      }
+    },
+    {
+      "m": 48,
+      "exact_equal": true,
+      "graph_replay": true,
+      "latency_us": {
+        "fused": 33.16428756713867,
+        "unfused": 60.17484664916992
+      }
+    }
+  ],
+  "cache_replacement": true,
+  "padded_fallback": true,
+  "mixed_fallback": true,
+  "weights": [
+    [
+      512,
+      5120
+    ],
+    [
+      512,
+      5120
+    ],
+    [
+      512,
+      5120
+    ]
+  ],
+  "scales": [
+    [
+      4,
+      40
+    ],
+    [
+      4,
+      40
+    ],
+    [
+      4,
+      40
+    ]
+  ]
+}

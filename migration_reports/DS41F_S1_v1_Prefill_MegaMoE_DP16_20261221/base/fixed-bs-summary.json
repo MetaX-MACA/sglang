@@ -1,0 +1,94 @@
+[
+  {
+    "bs": 1,
+    "accept_length": 3.2464993394980186,
+    "requests_per_round": 16,
+    "requests": 48,
+    "rates": [
+      1699.3916926454701,
+      1694.4071909052816,
+      1714.757107072758
+    ],
+    "output_tps": 1702.8519968745031,
+    "tps_gpu": 106.42824980465645,
+    "full_mean": 14.736268416420977,
+    "full_peak": 16.0,
+    "steady_mean": 16.0,
+    "steady_peak": 16.0,
+    "ttft_ms": 157.39702001883416,
+    "tpot_ms": 9.382221221122748,
+    "errors": 0,
+    "incomplete": 0,
+    "max_sample_gap_seconds": 0.34471518406644464,
+    "input_digest": "a86c3b46e55cbe33bcb3dd2b68164e5895c818150e1d8c4f1ab974a7b9be59c4"
+  },
+  {
+    "bs": 2,
+    "accept_length": 3.2430720506730006,
+    "requests_per_round": 32,
+    "requests": 96,
+    "rates": [
+      2939.248480841442,
+      3015.5954200586248,
+      2951.154874489457
+    ],
+    "output_tps": 2968.6662584631745,
+    "tps_gpu": 185.5416411539484,
+    "full_mean": 26.854952429523692,
+    "full_peak": 32.0,
+    "steady_mean": 32.0,
+    "steady_peak": 32.0,
+    "ttft_ms": 293.75123507391737,
+    "tpot_ms": 10.733050893876472,
+    "errors": 0,
+    "incomplete": 0,
+    "max_sample_gap_seconds": 0.38714762101881206,
+    "input_digest": "df74e1c17dd00eff20f1c6d99e840a3a7380bf64582ca12b8e80b1e812367897"
+  },
+  {
+    "bs": 4,
+    "accept_length": 3.231239522729514,
+    "requests_per_round": 64,
+    "requests": 192,
+    "rates": [
+      4902.572158073071,
+      4944.311393436636,
+      4836.165552162313
+    ],
+    "output_tps": 4894.349701224007,
+    "tps_gpu": 305.8968563265004,
+    "full_mean": 55.98444784465933,
+    "full_peak": 64.0,
+    "steady_mean": 64.0,
+    "steady_peak": 64.0,
+    "ttft_ms": 612.5244089786671,
+    "tpot_ms": 12.843306145347363,
+    "errors": 0,
+    "incomplete": 0,
+    "max_sample_gap_seconds": 0.41137174202594906,
+    "input_digest": "6cc5abfd21b3765cd663c2b95e91ce77609d7301dcbffb2e95b4f60851c70acf"
+  },
+  {
+    "bs": 8,
+    "accept_length": 3.2320894295577838,
+    "requests_per_round": 128,
+    "requests": 384,
+    "rates": [
+      7056.576307348443,
+      7313.15671461521,
+      7305.426049651501
+    ],
+    "output_tps": 7225.053023871718,
+    "tps_gpu": 451.5658139919824,
+    "full_mean": 113.03165673991542,
+    "full_peak": 128.0,
+    "steady_mean": 128.0,
+    "steady_peak": 128.0,
+    "ttft_ms": 1006.2344796873125,
+    "tpot_ms": 17.08368167353575,
+    "errors": 0,
+    "incomplete": 0,
+    "max_sample_gap_seconds": 0.4069581270450726,
+    "input_digest": "82ebd94e51c5b712750f8d7461fb81bc8c9dc68fb00a3914ef8114a068090699"
+  }
+]

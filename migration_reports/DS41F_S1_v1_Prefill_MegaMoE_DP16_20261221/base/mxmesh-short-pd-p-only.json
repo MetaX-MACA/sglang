@@ -1,0 +1,88 @@
+{
+  "checked_at": "2026-12-23 21:06:50",
+  "extension": "/workspace/mxmesh-6fc8e09-py310/mxmesh_cpp.cpython-310-x86_64-linux-gnu.so",
+  "phase": "short",
+  "ranks": {
+    "0": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234418
+    },
+    "1": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234420
+    },
+    "2": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234422
+    },
+    "3": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234424
+    },
+    "4": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234426
+    },
+    "5": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234428
+    },
+    "6": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234430
+    },
+    "7": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234432
+    },
+    "8": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234434
+    },
+    "9": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234436
+    },
+    "10": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234438
+    },
+    "11": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234440
+    },
+    "12": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234442
+    },
+    "13": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234444
+    },
+    "14": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234446
+    },
+    "15": {
+      "maps": 5,
+      "other_extensions": [],
+      "pid": 234448
+    }
+  },
+  "sha256": "6096d4c888ae5b44941e2e7f83382e82e30b9825aab56a3242c7db3ec2de9e73"
+}

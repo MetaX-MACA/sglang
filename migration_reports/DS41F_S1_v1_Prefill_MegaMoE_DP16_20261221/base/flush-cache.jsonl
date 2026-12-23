@@ -1,0 +1,12 @@
+{"mode": "s1", "input_tokens": 1024, "trigger": "input_length_start", "worker": "p1", "url": "http://127.0.0.1:21501", "status": 200, "seconds": 0.015721210977062583}
+{"mode": "s1", "input_tokens": 1024, "trigger": "input_length_start", "worker": "p2", "url": "http://127.0.0.1:23501", "status": 200, "seconds": 0.01620181300677359}
+{"mode": "s1", "input_tokens": 1024, "trigger": "input_length_start", "worker": "decode", "url": "http://127.0.0.1:25501", "status": 200, "seconds": 0.006585374008864164}
+{"mode": "s1", "input_tokens": 64000, "trigger": "input_length_start", "worker": "p1", "url": "http://127.0.0.1:21501", "status": 200, "seconds": 0.017308672075159848}
+{"mode": "s1", "input_tokens": 64000, "trigger": "input_length_start", "worker": "p2", "url": "http://127.0.0.1:23501", "status": 200, "seconds": 0.016623734030872583}
+{"mode": "s1", "input_tokens": 64000, "trigger": "input_length_start", "worker": "decode", "url": "http://127.0.0.1:25501", "status": 200, "seconds": 0.005979700945317745}
+{"mode": "s1", "input_tokens": 75000, "trigger": "input_length_start", "worker": "p1", "url": "http://127.0.0.1:21501", "status": 200, "seconds": 0.02199980989098549}
+{"mode": "s1", "input_tokens": 75000, "trigger": "input_length_start", "worker": "p2", "url": "http://127.0.0.1:23501", "status": 200, "seconds": 0.019026297028176486}
+{"mode": "s1", "input_tokens": 75000, "trigger": "input_length_start", "worker": "decode", "url": "http://127.0.0.1:25501", "status": 200, "seconds": 0.005066053941845894}
+{"mode": "s1", "input_tokens": 128000, "trigger": "input_length_start", "worker": "p1", "url": "http://127.0.0.1:21501", "status": 200, "seconds": 0.021849513053894043}
+{"mode": "s1", "input_tokens": 128000, "trigger": "input_length_start", "worker": "p2", "url": "http://127.0.0.1:23501", "status": 200, "seconds": 0.01967504492495209}
+{"mode": "s1", "input_tokens": 128000, "trigger": "input_length_start", "worker": "decode", "url": "http://127.0.0.1:25501", "status": 200, "seconds": 0.005325672100298107}

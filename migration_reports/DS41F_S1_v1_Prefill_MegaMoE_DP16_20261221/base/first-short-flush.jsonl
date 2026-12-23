@@ -1,0 +1,3 @@
+{"mode": "s1", "input_tokens": 1024, "trigger": "input_length_start", "worker": "p1", "url": "http://127.0.0.1:21501", "status": 200, "seconds": 0.01654212991707027}
+{"mode": "s1", "input_tokens": 1024, "trigger": "input_length_start", "worker": "p2", "url": "http://127.0.0.1:23501", "status": 200, "seconds": 0.015311104012653232}
+{"mode": "s1", "input_tokens": 1024, "trigger": "input_length_start", "worker": "decode", "url": "http://127.0.0.1:25501", "status": 200, "seconds": 0.004459713934920728}

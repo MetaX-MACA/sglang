@@ -163,7 +163,8 @@ def main():
     for role,key in [('prefill','P1_URL'),('prefill2','P2_URL'),('decode','D_URL')]:
         info=request(os.environ[key],'/server_info');dump(stage/f'server_info_{role}.json',info)
         settings=info.get('server_args',info)
-        assert settings['enable_decoder_swa_bounded_replay']==(role!='decode'),'Replay setting mismatch'
+        # V4.1 on 2406 resolves bounded replay on both roles, independently of D Radix.
+        assert settings['enable_decoder_swa_bounded_replay'] is True, f'Replay setting mismatch for {role}'
         if role!='decode':assert settings['disable_radix_cache'] is False,'P Radix must remain enabled'
         if role=='decode':
             assert settings['attn_dp_size']==16, 'D must expose all 16 DP ranks'
