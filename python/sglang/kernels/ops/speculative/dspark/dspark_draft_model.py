@@ -202,6 +202,53 @@ def markov_greedy_step_triton(
 
 _STACKED_WEIGHT_CACHE: dict[int, _StackedWkvWeight] = {}
 
+_STACKED_WEIGHT_SIGNATURES: dict[int, tuple] = {}
+
+
+def _prepare_wkv_block_layout(wkv_linears: list[torch.nn.Module]) -> None:
+    # CommitKvProj bypasses Linear.forward(). Complete its lazy conversion before
+    # selecting a fused kernel or caching a concatenated weight (also in warmup).
+    for linear in wkv_linears:
+        convert = getattr(linear.quant_method, "_convert_to_block_128", None)
+        if convert is not None:
+            convert(linear)
+
+
+def _effective_wkv_block(linear: torch.nn.Module) -> tuple:
+    method = linear.quant_method
+    block = getattr(method, "weight_block_size", None)
+    if block is None:
+        block = getattr(getattr(method, "quant_config", None), "weight_block_size", ())
+    return tuple(block or ())
+
+
+def _reblocked_wkv_stack_supported(wkv_linears: list[torch.nn.Module]) -> bool:
+    # Padding between stages cannot be sliced as equal logical head dimensions.
+    # Unsupported/mixed layouts use each Linear's ordinary apply path instead.
+    return bool(wkv_linears) and all(
+        getattr(linear, "_fp8_block_128", False)
+        and _effective_wkv_block(linear) == (128, 128)
+        and linear.weight.dtype == torch.float8_e4m3fn
+        and linear.weight.shape == wkv_linears[0].weight.shape
+        and linear.weight.shape == (
+            linear._fp8_block_128_orig_n, linear._fp8_block_128_orig_k
+        )
+        and tuple(linear.weight_scale_inv.shape) == (
+            linear.weight.shape[0] // 128, linear.weight.shape[1] // 128
+        )
+        for linear in wkv_linears
+    )
+
+
+def _wkv_cache_signature(wkv_linears: list[torch.nn.Module]) -> tuple:
+    # Lazy conversion replaces Parameter objects. Include every stage, not only
+    # the first Linear's identity, so an existing 32-block stack cannot survive it.
+    return tuple(
+        (id(linear.weight), id(getattr(linear, "weight_scale_inv", None)),
+         _effective_wkv_block(linear), getattr(linear, "_fp8_block_128", False))
+        for linear in wkv_linears
+    )
+
 
 class CommitKvProj:
     @classmethod
@@ -212,6 +259,7 @@ class CommitKvProj:
         wkv_linears: list[torch.nn.Module],
         allow_strided_output: bool = False,
     ) -> list[torch.Tensor]:
+        _prepare_wkv_block_layout(wkv_linears)
         if main_x.is_cuda and _fused_commit_kv_proj_supported(wkv_linears=wkv_linears):
             return cls.triton(
                 main_x=main_x,
@@ -258,10 +306,19 @@ def commit_kv_proj_fused(
     wkv_linears: list[torch.nn.Module],
     allow_strided_output: bool = False,
 ) -> list[torch.Tensor]:
+    _prepare_wkv_block_layout(wkv_linears)
+    if any(getattr(linear, "_fp8_block_128", False) for linear in wkv_linears):
+        if not _reblocked_wkv_stack_supported(wkv_linears):
+            return commit_kv_proj(main_x=main_x, wkv_linears=wkv_linears)
     num_stages = len(wkv_linears)
     stacked = _stacked_wkv_weight(wkv_linears=wkv_linears)
 
-    if stacked.mxfp8_scale is not None:
+    if stacked.reblocked_128:
+        # Use the same activation quantization and GEMM recipe as Linear.apply;
+        # its constructor-selected 32-block callable and shared checkpoint config
+        # are deliberately left untouched.
+        kv_all = wkv_linears[0].quant_method._apply_block_128(stacked, main_x, None)
+    elif stacked.mxfp8_scale is not None:
         quant_method = wkv_linears[0].quant_method
         if quant_method.mxfp8_dense_backend.is_gfx95_mxfp8_aiter():
             kv_all = quant_method.w8a8_mxfp8_linear(
@@ -288,7 +345,7 @@ def commit_kv_proj_fused(
         kv_all = quant_method.w8a8_block_fp8_linear(
             input=main_x,
             weight=stacked.weight,
-            block_size=quant_method.quant_config.weight_block_size,
+            block_size=_effective_wkv_block(wkv_linears[0]),
             weight_scale=stacked.fp8_scale,
             input_scale=None,
             bias=None,
@@ -305,14 +362,21 @@ class _StackedWkvWeight(msgspec.Struct):
     weight: torch.Tensor
     fp8_scale: Optional[torch.Tensor]
     mxfp8_scale: Optional[torch.Tensor] = None
+    reblocked_128: bool = False
+
+    @property
+    def weight_scale_inv(self) -> Optional[torch.Tensor]:
+        return self.fp8_scale
 
 
 def _stacked_wkv_weight(*, wkv_linears: list[torch.nn.Module]) -> _StackedWkvWeight:
     key = id(wkv_linears[0])
+    signature = _wkv_cache_signature(wkv_linears)
     cached = _STACKED_WEIGHT_CACHE.get(key)
-    if cached is None:
+    if cached is None or _STACKED_WEIGHT_SIGNATURES.get(key) != signature:
         cached = _build_stacked_wkv_weight(wkv_linears=wkv_linears)
         _STACKED_WEIGHT_CACHE[key] = cached
+        _STACKED_WEIGHT_SIGNATURES[key] = signature
     return cached
 
 
@@ -333,7 +397,10 @@ def _block_quant_stack_applies(*, wkv_linears: list[torch.nn.Module]) -> bool:
             )
         ):
             return False
-    block_out = quant_method.quant_config.weight_block_size[0]
+    block = _effective_wkv_block(wkv_linears[0])
+    if not block or any(_effective_wkv_block(linear) != block for linear in wkv_linears):
+        return False
+    block_out = block[0]
     # the gfx950 native MXFP8 route keeps the weight in a 3-D lane-order layout
     return all(
         linear.weight.dtype == torch.float8_e4m3fn
@@ -365,6 +432,8 @@ def _fused_commit_kv_proj_supported(*, wkv_linears: list[torch.nn.Module]) -> bo
     quant schemes fall back to the per-linear torch path in execute()."""
     if _is_npu:
         return False
+    if any(getattr(linear, "_fp8_block_128", False) for linear in wkv_linears):
+        return _reblocked_wkv_stack_supported(wkv_linears)
     if _block_quant_stack_applies(wkv_linears=wkv_linears):
         return True
     return all(_dequant_supported(linear) for linear in wkv_linears)
@@ -373,6 +442,12 @@ def _fused_commit_kv_proj_supported(*, wkv_linears: list[torch.nn.Module]) -> bo
 def _build_stacked_wkv_weight(
     *, wkv_linears: list[torch.nn.Module]
 ) -> _StackedWkvWeight:
+    if _reblocked_wkv_stack_supported(wkv_linears):
+        return _StackedWkvWeight(
+            weight=torch.cat([linear.weight for linear in wkv_linears], dim=0),
+            fp8_scale=torch.cat([linear.weight_scale_inv for linear in wkv_linears], dim=0),
+            reblocked_128=True,
+        )
     if _block_quant_stack_applies(wkv_linears=wkv_linears):
         weight = torch.cat([linear.weight for linear in wkv_linears], dim=0)
         backend = getattr(wkv_linears[0].quant_method, "mxfp8_dense_backend", None)

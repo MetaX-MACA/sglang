@@ -538,6 +538,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_schedule,
     get_serving,
     publish,
 )
@@ -2349,7 +2350,9 @@ async def _send_disaggregation_warmup_requests(
         else ssl.create_default_context(cafile=ssl_verify)
     )
 
-    async def send_request(session: aiohttp.ClientSession, dp_rank: int) -> int:
+    async def send_request(
+        session: aiohttp.ClientSession, dp_rank: int, length: int = 4, seq: int = 0
+    ) -> int:
         json_data = {
             "sampling_params": {
                 "temperature": 0.0,
@@ -2361,9 +2364,34 @@ async def _send_disaggregation_warmup_requests(
             "input_ids": [10, 11, 12, 13],
             "routed_dp_rank": dp_rank,
         }
+        if seq:
+            json_data["sampling_params"]["max_new_tokens"] = 1
+            json_data["input_ids"] = [
+                1000 + (i * 269 + seq * 433) % 4000 for i in range(length)
+            ]
+            json_data["bootstrap_room"] = 0x41530000 + seq
+            json_data["cache_salt"] = f"ds41_cp8_startup_{seq}"
         async with session.post(
             url + "/generate", json=json_data, ssl=ssl_context
         ) as response:
+            if seq:
+                if response.status != 200:
+                    logger.error("CP8 warmup failed at length %d", length)
+                    return response.status
+                result = await response.json()
+                meta = result.get("meta_info") or {}
+                reason = meta.get("finish_reason") or {}
+                if (
+                    result.get("error")
+                    or reason.get("type") in ("error", "abort")
+                    or meta.get("prompt_tokens") != length
+                    or meta.get("completion_tokens") != 1
+                    or meta.get("cached_tokens", 0)
+                    or meta.get("num_retractions", 0)
+                ):
+                    logger.error("CP8 warmup returned invalid metadata at %d", length)
+                    return 500
+                return response.status
             if envs.MX_ENABLE_WARMUP_OUTPUT.get():
                 raw = await response.read()
                 encoding = response.get_encoding()
@@ -2377,12 +2405,27 @@ async def _send_disaggregation_warmup_requests(
         timeout=aiohttp.ClientTimeout(total=timeout),
         headers=headers,
     ) as session:
-        return await asyncio.gather(
-            *(
-                send_request(session, dp_rank)
-                for dp_rank in range(get_parallel().num_dp_ranks)
-            )
+        codes = await asyncio.gather(
+            *(send_request(session, rank) for rank in range(get_parallel().num_dp_ranks))
         )
+        if os.getenv("DS41_P_WARMUP") != "1" or any(c != 200 for c in codes):
+            return codes
+        par = get_parallel()
+        if (
+            get_disagg().disaggregation_mode != "prefill"
+            or (par.tp_size, par.pp_size, par.attn_cp_size, par.num_dp_ranks)
+            != (8, 1, 8, 1)
+        ):
+            return codes
+        chunk = get_schedule().chunked_prefill_size
+        if chunk in (4096, 8192, 16384, 32768):
+            lengths = dict.fromkeys((4096, 1024, 2051, chunk, 2 * chunk))
+            for seq, length in enumerate(lengths, 1):
+                status = await send_request(session, 0, length, seq)
+                if status != 200:
+                    return [status]
+            logger.info("CP8 prefill warmup passed at lengths %s", list(lengths))
+        return codes
 
 
 def _execute_server_warmup(server_args: ServerArgs):

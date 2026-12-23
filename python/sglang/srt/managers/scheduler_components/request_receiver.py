@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import errno
 import logging
+import os
 import pickle
+import time
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -43,7 +46,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     SchedulerStageMetricsRecorder,
     scheduler_stage_method,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_schedule
 from sglang.srt.utils import (
     broadcast_pyobj,
     point_to_point_pyobj,
@@ -62,6 +65,103 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+
+def _idle_ms(key: str, maximum: int) -> int:
+    value = int(os.environ.get(key, "0"))
+    if not 0 <= value <= maximum:
+        raise ValueError(f"{key} must be in [0,{maximum}]")
+    return value
+
+
+_IDLE_JOIN_MS = _idle_ms("DS41_CP8_IDLE_JOIN_MS", 15)
+_BURST_GAP_MS = _idle_ms("DS41_CP8_BURST_GAP_MS", 5)
+_CP8_AUDIT = os.environ.get("DS41_CP8_AUDIT") == "1"
+
+
+def _join_idle_prefill(receiver, pending):
+    """Collect a bounded burst on the CP8 leader before broadcasting."""
+    if (
+        not pending
+        or receiver.get_last_batch() is not None
+        or receiver.recv_limit_reached(len(pending))
+        or receiver.scripted_scheduler_hook is not None
+        or receiver.input_blocker is not None
+        or not isinstance(receiver.recv_from_tokenizer, zmq.Socket)
+        or get_disagg().disaggregation_mode != "prefill"
+    ):
+        return
+    par = get_parallel()
+    if (par.pp_size, par.tp_size, par.attn_cp_size, par.num_dp_ranks) != (1, 8, 8, 1):
+        return
+    if par.attn_tp_rank != 0 or par.attn_cp_rank != 0:
+        return
+
+    schedule = get_schedule()
+    limit = getattr(schedule, "max_running_requests", None) or 32
+    budget = schedule.chunked_prefill_size
+    if not budget or budget <= 0 or len(pending) >= limit:
+        return
+
+    def size(req):
+        if (
+            not isinstance(req, TokenizedGenerateReqInput)
+            or req.input_ids is None
+            or getattr(req, "priority", None) is not None
+            or getattr(req, "mm_inputs", None) is not None
+        ):
+            return budget
+        return len(req.input_ids)
+
+    total = sum(map(size, pending))
+    if total >= budget:
+        return
+
+    sock, ctrl = receiver.recv_from_tokenizer, receiver.recv_from_rpc
+    poller = zmq.Poller()
+    poller.register(sock, zmq.POLLIN)
+    if isinstance(ctrl, zmq.Socket):
+        poller.register(ctrl, zmq.POLLIN)
+    count = len(pending)
+    start = time.monotonic_ns()
+    if _CP8_AUDIT:
+        cpu_start = time.thread_time_ns()
+    gap = _BURST_GAP_MS
+    first = _IDLE_JOIN_MS
+    hard = start + (12 if first <= 5 else min(48, first * 3)) * 1_000_000
+    end = start + (gap if gap and count > 1 else first) * 1_000_000
+    while (
+        len(pending) < limit
+        and total < budget
+        and not receiver.recv_limit_reached(len(pending))
+    ):
+        remaining = end - time.monotonic_ns()
+        if remaining <= 0:
+            break
+        try:
+            seen = dict(poller.poll((remaining + 500_000) // 1_000_000))
+            if ctrl in seen or sock not in seen:
+                break
+            req = sock_recv(sock, zmq.NOBLOCK)
+        except zmq.Again:
+            break
+        except zmq.ZMQError as exc:
+            if exc.errno == errno.EINTR:
+                break
+            raise
+        pending.append(req)
+        total += size(req)
+        if gap:
+            end = min(hard, time.monotonic_ns() + gap * 1_000_000)
+    if _CP8_AUDIT:
+        logger.info(
+            "CP8 join first=%d final=%d tokens=%d wall_us=%d cpu_us=%d",
+            count,
+            len(pending),
+            total,
+            (time.monotonic_ns() - start) // 1000,
+            (time.thread_time_ns() - cpu_start) // 1000,
+        )
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -154,6 +254,9 @@ class SchedulerRequestReceiver:
                     except zmq.ZMQError:
                         break
                     recv_reqs.append(recv_req)
+
+                if _IDLE_JOIN_MS and recv_reqs:
+                    _join_idle_prefill(self, recv_reqs)
 
                 while True:
                     try:

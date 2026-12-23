@@ -231,6 +231,7 @@ from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     pyspy_dump_schedulers,
     trigger_cuda_user_coredump,
 )
+from sglang.srt.utils.field_validators import pack_input_ids
 from sglang.srt.utils.network import get_zmq_socket
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import (
@@ -1740,7 +1741,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
         """Create a tokenized request object from common parameters."""
         input_ids_arr: Optional[array[int]] = (
-            array("q", input_ids) if input_ids is not None else None
+            pack_input_ids(input_ids) if input_ids is not None else None
         )
         # Parse sampling parameters
         # Note: if there are preferred sampling params, we use them if they are not

@@ -2345,6 +2345,8 @@ class Envs:
     SGLANG_DEBUG_DSV41_CP_FOLD_ENCODER_SWA = EnvBool(False)
     # engram debug env, make server start up faster, just for debug
     SGLANG_DEBUG_ENGRAM_USE_PIN_MEM = EnvBool(False)
+    SGLANG_DSV41_ENGRAM_BROKER_SOCKET = EnvStr(None)
+    SGLANG_DSV41_ENGRAM_NUMA_NODES = EnvStr(None)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)

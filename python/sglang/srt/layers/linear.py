@@ -272,6 +272,7 @@ class LinearBase(torch.nn.Module):
         if params_dtype is None:
             params_dtype = torch.get_default_dtype()
         self.params_dtype = params_dtype
+        self.prefix = prefix
         self.quant_config = quant_config
         # A model sets this before weights load to ask for the DeepGEMM-packed
         # MXFP8 input path; Fp8LinearMethod keeps it True only once prepared.

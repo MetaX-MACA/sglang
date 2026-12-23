@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
@@ -421,6 +422,8 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return NPUMXFP8LinearMethod(self)
+            if prefix and not getattr(layer, "prefix", ""):
+                layer._fp8_prefix = prefix
             return Fp8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
             if is_layer_skipped(
@@ -510,6 +513,114 @@ class Fp8Config(QuantizationConfig):
             self.ignored_layers = list(
                 dict.fromkeys(hf_to_sglang_mapper.apply_list(self.ignored_layers))
             )
+
+
+_FP8_128_ENV = "SGLANG_FP8_32_TO_128_BLOCK"
+_FP8_128_SKIP_ENV = "SGLANG_FP8_32_TO_128_SKIP"
+_FP8_128_VERBOSE_ENV = "SGLANG_FP8_32_TO_128_VERBOSE"
+_FP8_128_MAX = 448.0
+
+
+def _fp8_128_enabled(prefix: str) -> bool:
+    if not is_maca():
+        return False
+    if os.environ.get(_FP8_128_ENV, "0") not in ("1", "true", "True"):
+        return False
+    skip = os.environ.get(_FP8_128_SKIP_ENV, "mtp.")
+    if prefix and any(prefix.startswith(p) for p in skip.split(",") if p):
+        return False
+    return True
+
+
+def _e8m0_scale_to_fp32(scale: torch.Tensor) -> torch.Tensor:
+    """e8m0 / uint8 block scale -> fp32 power-of-two values."""
+    if scale.dtype == torch.float32:
+        return scale.detach().to(torch.float32)
+    if scale.dtype == torch.uint8:
+        u8 = scale.detach()
+    else:
+        u8 = scale.detach().contiguous().view(torch.uint8)
+    return ((u8.contiguous().to(torch.int32) << 23).view(torch.float32))
+
+
+def _ceil_to_ue8m0(x: torch.Tensor) -> torch.Tensor:
+    """Round a positive fp32 tensor up to the next power of two (ue8m0)."""
+    bits = x.abs().float().view(torch.int32)
+    exp = (bits >> 23) & 0xFF
+    exp = exp + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+    return (exp.clamp(1, 254) << 23).view(torch.float32)
+
+
+def _requant_fp8_32_to_128(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    pn: int,
+    pk: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """fp8 32x32 block weight+scale -> fp8 128x128 block weight+scale.
+
+    The weight is zero-padded to (pn, pk); pn is a multiple of 256 and pk a
+    multiple of 128, which is what the mctlassEx 1d2d kernel requires.
+    """
+    n, k = weight.shape
+    sf = _e8m0_scale_to_fp32(scale)
+    sf = sf.reshape(sf.shape[-2], sf.shape[-1])
+    mult = sf.repeat_interleave(32, 0)[:n].repeat_interleave(32, 1)[:, :k]
+    deq = weight.detach().float() * mult
+
+    xp = torch.zeros((pn, pk), dtype=torch.float32, device=deq.device)
+    xp[:n, :k] = deq
+    xv = xp.view(pn // 128, 128, pk // 128, 128)
+    amax = xv.abs().amax(dim=(1, 3), keepdim=True).clamp(min=1e-4)
+    snew = _ceil_to_ue8m0(amax / _FP8_128_MAX)
+    q = (xv / snew).to(torch.float8_e4m3fn).view(pn, pk).contiguous()
+    return q, snew.view(pn // 128, pk // 128).contiguous()
+
+
+def _dequant_fp8_block_activation(xq: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Dequantize scalar, per-token or per-32/128-group scales to bf16.
+
+    Group scales use logical shape [..., groups] or [tokens, groups],
+    regardless of storage strides. Legacy [groups, tokens] scales are only
+    accepted when their shape is unambiguous; square shapes are token-major.
+    Packed integer scales must be decoded by their producer first.
+    """
+    if xq.ndim < 1 or xq.shape[-1] == 0:
+        raise ValueError("FP8 activation must have a non-empty last dimension")
+    if scale.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        raise ValueError(f"Unsupported FP8 activation scale dtype: {scale.dtype}")
+    xs = scale.detach().float()
+    k = xq.shape[-1]
+    m = xq.numel() // k
+    token_shape = tuple(xq.shape[:-1])
+    if xs.numel() == 1:
+        mul = xs.reshape(1, 1)
+    elif tuple(xs.shape) in (token_shape, token_shape + (1,), (m,), (m, 1)):
+        mul = xs.reshape(m, 1)
+    else:
+        # Prefer canonical logical shapes before considering legacy transposes.
+        group_size = None
+        for group in (128, 32):
+            groups = (k + group - 1) // group
+            if tuple(xs.shape) in (token_shape + (groups,), (m, groups)):
+                group_size = group
+                break
+        if group_size is None:
+            for group in (128, 32):
+                groups = (k + group - 1) // group
+                if tuple(xs.shape) == (groups, m):
+                    xs = xs.t()
+                    group_size = group
+                    break
+        if group_size is None:
+            raise ValueError(
+                f"Unsupported FP8 activation scale shape {tuple(scale.shape)} "
+                f"for activation shape {tuple(xq.shape)}"
+            )
+        groups = (k + group_size - 1) // group_size
+        mul = xs.reshape(m, groups).repeat_interleave(group_size, dim=1)[:, :k]
+    out = xq.detach().float().reshape(m, k) * mul
+    return out.reshape(xq.shape).to(torch.bfloat16)
 
 
 class Fp8LinearMethod(LinearMethodBase):
@@ -1423,6 +1534,98 @@ class Fp8LinearMethod(LinearMethodBase):
             # Activations not quantized for marlin.
             del layer.input_scale
 
+    def _convert_to_block_128(self, layer: Module) -> None:
+        """Requantize this layer's 32x32 block-fp8 weight to 128x128 in place.
+
+        Called lazily on the first forward: by then every shard of the layer
+        has been loaded. Doing it in process_weights_after_loading() races the
+        streaming weight loader, which may still write 32x32 scale shards into
+        the already replaced 128x128 scale parameter.
+        """
+        if getattr(layer, "_fp8_block_128_checked", False):
+            return
+        layer._fp8_block_128_checked = True
+        if (
+            not self.block_quant
+            or self.use_mxfp8
+            or list(self.weight_block_size) != [32, 32]
+            or getattr(layer, "keep_plain_weight_layout", False)
+        ):
+            return
+        prefix = getattr(layer, "prefix", "") or getattr(layer, "_fp8_prefix", "")
+        if not _fp8_128_enabled(prefix):
+            return
+        weight = getattr(layer, "weight", None)
+        scale = getattr(layer, "weight_scale_inv", None)
+        if (
+            weight is None
+            or scale is None
+            or weight.dtype != torch.float8_e4m3fn
+            or weight.ndim != 2
+        ):
+            return
+        n, k = weight.shape
+        if scale.numel() != ((n + 31) // 32) * ((k + 31) // 32):
+            return
+        pn = (n + 255) // 256 * 256
+        pk = (k + 127) // 128 * 128
+        qweight, qscale = _requant_fp8_32_to_128(weight, scale, pn, pk)
+        layer.weight = Parameter(qweight, requires_grad=False)
+        layer.weight_scale_inv = Parameter(qscale, requires_grad=False)
+        layer._fp8_block_128 = True
+        layer._fp8_block_128_orig_n = n
+        layer._fp8_block_128_orig_k = k
+        self.weight_block_size = [128, 128]
+        if os.environ.get(_FP8_128_VERBOSE_ENV, "0") in ("1", "true", "True"):
+            logger.info(
+                "fp8 32x32 -> 128x128 block: %s %s -> (%d, %d), scale %s",
+                prefix, (n, k), pn, pk, tuple(qscale.shape),
+            )
+
+    def _apply_block_128(
+        self,
+        layer: Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """128x128 block weight + per-token-128 ue8m0 activation quant + mctlassEx."""
+        import deep_gemm
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_group_quant_fp8,
+        )
+
+        weight = layer.weight
+        scale = layer.weight_scale_inv
+        n, k = weight.shape
+        if isinstance(x, tuple):
+            if len(x) == 3 and isinstance(x[0], torch.dtype):
+                xq, xs = x[1], x[2]
+            else:
+                xq, xs = x[0], x[1]
+            x_dtype = torch.bfloat16
+            xb = _dequant_fp8_block_activation(xq, xs)
+        else:
+            xb = x
+            x_dtype = x.dtype
+
+        orig_n = getattr(layer, "_fp8_block_128_orig_n", n)
+        orig_k = getattr(layer, "_fp8_block_128_orig_k", k)
+        x2 = xb.reshape(-1, orig_k).contiguous()
+        if k != orig_k:
+            x2 = F.pad(x2, (0, k - orig_k))
+        qx, sx = sglang_per_token_group_quant_fp8(x2, 128, scale_ue8m0=True)
+        out = torch.empty((x2.shape[0], n), device=x2.device, dtype=torch.bfloat16)
+        deep_gemm.fp8_gemm_nt((qx, sx), (weight, scale), out, recipe=(1, 128, 128))
+        out = out[:, :orig_n]
+        if orig_n != n:
+            out = out.contiguous()
+        out = out.view(*xb.shape[:-1], orig_n)
+        if bias is not None:
+            out = out + bias.to(out.dtype)
+        if out.dtype != x_dtype:
+            out = out.to(x_dtype)
+        return out
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -1440,6 +1643,11 @@ class Fp8LinearMethod(LinearMethodBase):
             assert x[0].dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz), (
                 f"FP8 linear received a non-FP8 quantized tuple: {x[0].dtype}"
             )
+
+        if _is_maca:
+            self._convert_to_block_128(layer)
+            if getattr(layer, "_fp8_block_128", False):
+                return self._apply_block_128(layer, x, bias)
 
         if self.use_marlin:
             return torch.ops.sglang.apply_fp8_marlin_linear(

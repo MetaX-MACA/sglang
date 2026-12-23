@@ -305,6 +305,14 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self.lock = threading.RLock()
 
         self.device_buffers = device_buffers
+        self.direct_device_buffers = device_buffers
+        if is_maca() and layout in ("layer_first", "page_first_direct"):
+            # Direct copies match tensor elements against the uint8 host mirror.
+            # A BF16 page has half as many elements as it has bytes.
+            self.direct_device_buffers = [
+                buf.view(torch.uint8) if buf.dtype == torch.bfloat16 else buf
+                for buf in device_buffers
+            ]
         self.gpu_device = device_buffers[0].device if device_buffers else device
 
         if layout == "layer_first":
@@ -601,7 +609,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 )
         elif io_backend == "direct" and self.layout == "layer_first":
             transfer_kv_direct(
-                src_layers=self.device_buffers,
+                src_layers=self.direct_device_buffers,
                 dst_layers=self.data_refs,
                 src_indices=device_rows,
                 dst_indices=host_rows,
@@ -609,7 +617,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             )
         elif io_backend == "direct" and self.layout == "page_first_direct":
             transfer_kv_all_layer_direct_lf_pf(
-                src_ptrs=self.device_buffers,
+                src_ptrs=self.direct_device_buffers,
                 dst_ptrs=[self.kv_buffer],
                 src_indices=device_rows,
                 dst_indices=host_rows,
@@ -730,7 +738,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         elif io_backend == "direct" and self.layout == "layer_first":
             transfer_kv_direct(
                 src_layers=[self.data_refs[layer_id]],
-                dst_layers=[self.device_buffers[layer_id]],
+                dst_layers=[self.direct_device_buffers[layer_id]],
                 src_indices=host_rows,
                 dst_indices=device_rows,
                 page_size=1,
@@ -738,7 +746,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         elif io_backend == "direct" and self.layout == "page_first_direct":
             transfer_kv_per_layer_direct_pf_lf(
                 src_ptrs=[self.kv_buffer],
-                dst_ptrs=[self.device_buffers[layer_id]],
+                dst_ptrs=[self.direct_device_buffers[layer_id]],
                 src_indices=host_rows,
                 dst_indices=device_rows,
                 layer_id=layer_id,

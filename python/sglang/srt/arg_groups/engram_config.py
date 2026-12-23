@@ -15,7 +15,8 @@ class EngramReplication:
     NONE = "none"
     PER_NODE = "per_node"
     GROUP_SHARDS = "group_shards"
-    ALL = (NONE, PER_NODE, GROUP_SHARDS)
+    NODE_SHARED_PER_RANK = "node_shared_per_rank"
+    ALL = (NONE, PER_NODE, GROUP_SHARDS, NODE_SHARED_PER_RANK)
 
 
 class EngramLookup:
@@ -79,6 +80,11 @@ class EngramConfig:
                 f"--engram-config: invalid {', '.join(invalid)}; choices: {choices}"
             )
         config = cls(**raw)
+        if (
+            config.replication == EngramReplication.NODE_SHARED_PER_RANK
+            and config.placement != EngramPlacement.CPU
+        ):
+            raise ValueError("Engram node_shared_per_rank requires CPU placement")
         if (config.lookup_ranks or config.prefetch) and (
             config.placement != EngramPlacement.CPU
             or config.replication != EngramReplication.NONE

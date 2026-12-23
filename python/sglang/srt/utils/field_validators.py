@@ -34,8 +34,28 @@ Usage::
 
 from __future__ import annotations
 
+import os
 from array import array
 from typing import Any
+
+
+# The DS41F Decode launcher builds this optional helper during preparation.
+# Keep general installations independent of a compiler and the serving bundle.
+_fast_ids = None
+if os.environ.get("DS41_FAST_INPUT_IDS") == "1":
+    try:
+        import _sgl_i64_23 as _fast_ids
+    except ImportError:
+        pass
+
+
+def pack_input_ids(input_ids: Any) -> array:
+    """Pack the current IDs for IPC, including changes made after validation."""
+    if _fast_ids is not None:
+        buf = _fast_ids.pack_bytes(input_ids)
+        if buf is not None:
+            return array("q", buf)
+    return array("q", input_ids)
 
 
 def validate_list_i64_1d(v: Any) -> list[int]:
@@ -49,7 +69,8 @@ def validate_list_i64_1d(v: Any) -> list[int]:
     if not isinstance(v[0], int):
         raise ValueError(f"elements must be int; got {type(v[0]).__name__}")
     try:
-        array("q", v)
+        if _fast_ids is None or not _fast_ids.is_exact(v):
+            array("q", v)
     except (TypeError, OverflowError) as e:
         raise ValueError(f"contains non-int64 element: {e}") from None
     return v

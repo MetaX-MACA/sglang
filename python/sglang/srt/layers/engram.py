@@ -1382,6 +1382,7 @@ class EngramEmbedding(nn.Module):
             self.row_start = row_end = 0
         self.rows = row_end - self.row_start
         self.host_table: Optional[_HostTable] = None
+        self.shared_shard = None
         self._sort_host_reads = False
         self.staged_by_scheduler = False
         self.peer: Optional[_PeerShards] = None
@@ -1468,6 +1469,27 @@ class EngramEmbedding(nn.Module):
         n = num_embeddings if per_node else self.rows
         w_bytes = n * self.row_bytes
         s_bytes = n * (dim // self.quant_block_size) * self.scale_dtype.itemsize
+        if replication == EngramReplication.NODE_SHARED_PER_RANK and n:
+            from sglang.srt.layers.engram_sharing.shard import SharedEngramShard, rank_numa_nodes
+
+            if not _is_maca:
+                raise ValueError("node_shared_per_rank requires MACA host registration")
+            rank = get_parallel().tp_rank
+            shapes = {"weight": (n, self.row_bytes), "scale": (n, dim // self.quant_block_size)}
+            dtypes = {"weight": _table_dtype(self.mxfp4, self.use_int8), "scale": self.scale_dtype}
+            self.shared_shard = SharedEngramShard(
+                model_path=get_model().model_path,
+                revision=get_model().revision,
+                layer=layer_id, rank=rank, tp_size=self.tp_size, row_start=self.row_start,
+                shapes=shapes, dtypes=dtypes, block_size=self.quant_block_size,
+                socket_path=envs.SGLANG_DSV41_ENGRAM_BROKER_SOCKET.get(),
+                nodes=rank_numa_nodes(envs.SGLANG_DSV41_ENGRAM_NUMA_NODES.get(), self.tp_size, rank),
+            )
+            for name, shape in shapes.items():
+                placeholder = torch.zeros((), device="cpu", dtype=dtypes[name]).expand(shape)
+                setattr(self, name, nn.Parameter(placeholder, requires_grad=False))
+            self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
+            return
         self.host_table = _HostTable(
             replication,
             max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.
@@ -1502,6 +1524,10 @@ class EngramEmbedding(nn.Module):
         self.staged_by_scheduler = True
 
     def _table_ptrs(self) -> tuple[int, int]:
+        if self.shared_shard is not None:
+            ptr = self.shared_shard.device_ptr
+            assert ptr is not None, "Shared Engram shard must be registered before lookup"
+            return ptr, ptr + self.shared_shard.offsets["scale"]
         if self.host_table is None:
             return self.weight.data_ptr(), self.scale.data_ptr()
         return self._host_table_ptrs
@@ -1519,6 +1545,10 @@ class EngramEmbedding(nn.Module):
             f"{dst.dtype} {tuple(dst.shape)}; an MXFP4 table needs "
             "quantization_config.engram_embed_quant = 'mxfp4'"
         )
+        if self.shared_shard is not None:
+            part = "weight" if param is self.weight else "scale"
+            self.shared_shard.load(part, src)
+            return
         dst.copy_(src)
         if self.host_table is not None:
             self.host_table.dirty = True
@@ -1526,6 +1556,8 @@ class EngramEmbedding(nn.Module):
     def finish_load(self, label: str):
         """Collective in the shared layout and with peer shards: every rank calls
         it after loading."""
+        if self.shared_shard is not None:
+            self.shared_shard.finish(self, label)
         if self.peer is not None:
             self.peer.connect(self.row_start, label)
         if self.host_table is not None:
@@ -1647,7 +1679,7 @@ class EngramEmbedding(nn.Module):
         """Rows of `indices` this rank's shard holds, zero for the rest."""
         if self.rows == 0:
             return self.new_rows(indices).zero_()
-        if self.host_table is None and not _cuda_kernels(indices):
+        if self.host_table is None and self.shared_shard is None and not _cuda_kernels(indices):
             local = indices - self.row_start
             owned = (local >= 0) & (local < self.rows)
             local = local.masked_fill(~owned, 0)
