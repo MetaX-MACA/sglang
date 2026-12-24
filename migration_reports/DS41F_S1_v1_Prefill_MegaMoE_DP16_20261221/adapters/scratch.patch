@@ -1,0 +1,33 @@
+--- a/plugin/ds41_c600u_prefill/moe/exchange.py
++++ b/plugin/ds41_c600u_prefill/moe/exchange.py
+@@ -1,5 +1,8 @@
+ """CP8 W128 experts with explicit all-to-all of activated tail columns."""
++import os
+ import torch, triton
++
++_SH_ON_MAIN = os.getenv("DS41_CP8_SH_ON_MAIN", "0") == "1"
+ from ds41_c600u_prefill.moe import service, batched_route
+ from ds41_c600u_prefill.moe.route_kernel import exact
+
+@@ -45,6 +48,11 @@
+         g = x.new_empty((tp.world_size * rows, x.shape[1]))
+     layout=sw.deliver
+     mapping=plan.parts[0]
++    # The side stream already waits for prior main-stream work. The main
++    # stream waits for the side-stream GEMM in project_experts before finish.
++    # Put the allocation on its final consumer's stream so the next layer
++    # can reuse it without retaining a separate deferred free per layer.
++    sh = torch.empty_like(g) if _SH_ON_MAIN else None
+     side.wait_stream(main)
+     with torch.cuda.stream(side):
+         tp.all_gather_into_tensor(g,x)
+@@ -53,7 +61,8 @@
+         ready=torch.cuda.Event()
+         ready.record(side)
+         q,scale=activate_quant(service.w128.project(g,plan.up,plan.su))
+-        sh=torch.empty_like(g)
++        if sh is None:
++            sh = torch.empty_like(g)
+         deep_gemm.fp8_gemm_nt((q,scale),plan.padded,sh,recipe=(1,128,128))
+         sh.record_stream(main)
+     sc=data[:,:6].contiguous().view(torch.float32)

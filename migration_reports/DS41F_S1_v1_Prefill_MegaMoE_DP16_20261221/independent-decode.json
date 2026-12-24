@@ -1,0 +1,410 @@
+{
+  "retry": "/workspace/test_1223/ab23/m2406-dQ1otK/r/fusion/results/fd-XvHY6E",
+  "exit_code": 0,
+  "evidence": {
+    "checked_at": "2026-12-24 03:50:55",
+    "extension": "/workspace/mxmesh-6fc8e09-py310/mxmesh_cpp.cpython-310-x86_64-linux-gnu.so",
+    "phase": "service-short",
+    "ranks": {
+      "0": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118096
+      },
+      "1": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118098
+      },
+      "2": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118100
+      },
+      "3": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118102
+      },
+      "4": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118104
+      },
+      "5": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118106
+      },
+      "6": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118108
+      },
+      "7": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118110
+      },
+      "8": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118112
+      },
+      "9": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118114
+      },
+      "10": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118116
+      },
+      "11": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118118
+      },
+      "12": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118120
+      },
+      "13": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118122
+      },
+      "14": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118124
+      },
+      "15": {
+        "ep16": [
+          "large",
+          "small",
+          "small12",
+          "verify128",
+          "verify16",
+          "verify32",
+          "verify4",
+          "verify64",
+          "verify8"
+        ],
+        "maps": 1,
+        "other_extensions": [],
+        "pid": 1118126
+      }
+    },
+    "sha256": "6096d4c888ae5b44941e2e7f83382e82e30b9825aab56a3242c7db3ec2de9e73"
+  },
+  "points": [
+    {
+      "bs": 16,
+      "source": "/workspace/test_1223/ab23/m2406-dQ1otK/r/fusion/results/fm-eNtzDt",
+      "rounds": [
+        {
+          "round": 1,
+          "output": 16384,
+          "latency_s": 8.579,
+          "output_tps": 1909.7796946031006,
+          "sha256": "6154c3b22af66788da4ef5fc6f4c51f5d82bc5436de6c1598f0465ae4905d727"
+        },
+        {
+          "round": 2,
+          "output": 16384,
+          "latency_s": 9.0173,
+          "output_tps": 1816.9518592039744,
+          "sha256": "bf3d3971b57e8d62a1514e117bb6fabb2d34f8634d2fe57b591747356afc3c68"
+        },
+        {
+          "round": 3,
+          "output": 16384,
+          "latency_s": 8.7956,
+          "output_tps": 1862.74955659648,
+          "sha256": "4bc92a896ea8a1421d3585a90584ccbbf0b665905fe213c851f7fac9bfe0925e"
+        }
+      ],
+      "output_tps": 1863.1603701345184
+    },
+    {
+      "bs": 32,
+      "source": "/workspace/test_1223/ab23/m2406-dQ1otK/r/fusion/results/fm-eNtzDt",
+      "rounds": [
+        {
+          "round": 1,
+          "output": 32768,
+          "latency_s": 9.7761,
+          "output_tps": 3351.8478738965437,
+          "sha256": "81f18415bffa6985260ac027dc3739c04d5956d7ab694f446e51a8488d228ca6"
+        },
+        {
+          "round": 2,
+          "output": 32768,
+          "latency_s": 10.0967,
+          "output_tps": 3245.4168193568194,
+          "sha256": "1dae4c398306c89a6ae7d86ebe362b4b7bf2b34d23107180f0f00bb7e604e2c1"
+        },
+        {
+          "round": 3,
+          "output": 32768,
+          "latency_s": 9.8648,
+          "output_tps": 3321.7095126104937,
+          "sha256": "884bb09b03bf493e885526be7f456c29379e7ad38520f7cd415cb04c63091f78"
+        }
+      ],
+      "output_tps": 3306.324735287952
+    },
+    {
+      "bs": 64,
+      "source": "/workspace/test_1223/ab23/m2406-dQ1otK/r/fusion/results/fm-eNtzDt",
+      "rounds": [
+        {
+          "round": 1,
+          "output": 65536,
+          "latency_s": 11.904,
+          "output_tps": 5505.376344086021,
+          "sha256": "3c8ac89a3433b55a41b002eb16e70f1cd8e68b2578832116fe64d70e2385adc3"
+        },
+        {
+          "round": 2,
+          "output": 65536,
+          "latency_s": 12.0502,
+          "output_tps": 5438.581932250087,
+          "sha256": "ec39f19ac2f99b101b64d1a281a635536bc00c6e77c47b3fcd6e1c7afeca8d5c"
+        },
+        {
+          "round": 3,
+          "output": 65536,
+          "latency_s": 11.4522,
+          "output_tps": 5722.56858944133,
+          "sha256": "19aef91e526f9bdbb02ab93b85d52535fc48ae2e5334a58c96ef38ddd28695ed"
+        }
+      ],
+      "output_tps": 5555.508955259146
+    },
+    {
+      "bs": 128,
+      "source": "/workspace/test_1223/ab23/m2406-dQ1otK/r/fusion/results/fm-eNtzDt",
+      "rounds": [
+        {
+          "round": 1,
+          "output": 131072,
+          "latency_s": 15.0238,
+          "output_tps": 8724.29079194345,
+          "sha256": "81a57f2193a634765c6be53ea5d731c1d90282c7e50a36a43cc7bacc2ea0f21c"
+        },
+        {
+          "round": 2,
+          "output": 131072,
+          "latency_s": 14.9856,
+          "output_tps": 8746.530002135383,
+          "sha256": "e86aa46a39874c10fae15f5041382d922b139a428e096aa72b404cf2199785d7"
+        },
+        {
+          "round": 3,
+          "output": 131072,
+          "latency_s": 15.0935,
+          "output_tps": 8684.003047669526,
+          "sha256": "e868cacdb619c33bfcb43a5173bb4183d81bd61bb68789d30c2f22e4706650eb"
+        }
+      ],
+      "output_tps": 8718.274613916119
+    },
+    {
+      "bs": 256,
+      "source": "/workspace/test_1223/ab23/m2406-dQ1otK/r/fusion/results/fd-XvHY6E",
+      "rounds": [
+        {
+          "round": 1,
+          "output": 262144,
+          "latency_s": 20.6129,
+          "output_tps": 12717.473038728176,
+          "sha256": "edd0327dbcbfba76b9c676bdc5c46988b997854fe561ef6a48d233af652782a4"
+        },
+        {
+          "round": 2,
+          "output": 262144,
+          "latency_s": 20.8298,
+          "output_tps": 12585.04642387349,
+          "sha256": "0fd15494ca6925cac57c30da321de88f94be95571cdd8224031fd9acb9857906"
+        },
+        {
+          "round": 3,
+          "output": 262144,
+          "latency_s": 20.4265,
+          "output_tps": 12833.52507771767,
+          "sha256": "9e630c133b7481168b83e0fb80caa9992da11e5bb766a599a472ade24683160f"
+        }
+      ],
+      "output_tps": 12712.014846773112
+    }
+  ]
+}

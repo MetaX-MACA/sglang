@@ -1,6 +1,17 @@
 # DS41F C600U 36 节点 2406 复测
 
-本目录只包含 Base 复测、AIME 启动配置及报告。服务源码锁定在 codex/sglang-36-2406-25b72205c3 的 0215776cc0ae03e258f342a5e5b6e17706de0bc9。客户端来自 codex/v1.0.0-s1-prefill-megamoe-20261221 的 663ae5f4a84d90afc34aa08d459e4c997cf6b615 同名目录。历史数据取该版本 S1_COMPARISON.csv 各项 Base 列及 S1_COMPARISON.md 的 64K 固定 BS 表。未包含融合算子测试脚本。
+本目录收录 36 节点 2406 容器的 DS41F 性能与精度结果，以及 Base 性能和 AIME 测试脚本。融合分支的实测数据、参数和补丁用于结果复核。脚本仅启动 Base。
+
+| 内容 | 入口 |
+| --- | --- |
+| Base 与融合分支的性能、精度和异常分析 | [完整报告](DS41F-2406.md) · [46 点 CSV](DS41F-2406.csv) · [离线图表](view.html) |
+| Base 与历史 2404 对照 | [Base 报告](S1_COMPARISON.md) · [Base 数据](base/S1_COMPARISON.csv) |
+| 主矩阵、64K 固定 BS 与 AIME | [Base 入口](benchkit/base.sh) · [运行环境](benchkit/stage.sh) · [AIME 入口](aime2406/run-aime.sh) |
+| 100K 独立 Decode 与 950DT | [DP8 图](950DT/DP8/DP8-vs-950DT.png) · [DP16 图，含 BS 128](950DT/DP16/DP16-vs-950DT.png) · [数据](950DT/comparison.csv) · [Base 复测](950DT/scripts/README.md) |
+
+以下配置和命令对应 Base 主矩阵、64K 固定 BS 与 AIME。100K 的输入、图上限和显存比例见单独的复测说明。
+
+Base 服务源码锁定在 codex/sglang-36-2406-25b72205c3 的 0215776cc0ae03e258f342a5e5b6e17706de0bc9。客户端来自 codex/v1.0.0-s1-prefill-megamoe-20261221 的 663ae5f4a84d90afc34aa08d459e4c997cf6b615 同名目录。历史数据取该版本 S1_COMPARISON.csv 各项 Base 列及 S1_COMPARISON.md 的 64K 固定 BS 表。未包含融合算子测试脚本。
 
 ## 测试条件
 

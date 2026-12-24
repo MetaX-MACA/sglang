@@ -1,0 +1,83 @@
+﻿phase,worker,section,field,base2406,fusion
+fixed,decode,server,enable_decoder_swa_bounded_replay,True,False
+fixed,decode,server,engram_config,"{'placement': 'cpu', 'replication': 'none', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'none', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+fixed,decode,env,FLASHMLA_DIAGNOSTICS,,0
+aime,p1,server,engram_config,"{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+aime,p1,env,DS41_CP8_BURST_GAP_MS,,0
+aime,p1,env,DS41_CP8_IDLE_JOIN_MS,,0
+aime,p1,env,DS41_CP8_KEEP_PACKED_SHORT,,1
+aime,p1,env,DS41_CP8_LOCAL_REPLAY,,0
+aime,p1,env,FLASHMLA_DIAGNOSTICS,,0
+aime,p1,env,SGLANG_PLUGINS,,ds41_c600u_prefill
+aime,p2,server,engram_config,"{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+aime,p2,env,DS41_CP8_BURST_GAP_MS,,0
+aime,p2,env,DS41_CP8_IDLE_JOIN_MS,,0
+aime,p2,env,DS41_CP8_KEEP_PACKED_SHORT,,1
+aime,p2,env,DS41_CP8_LOCAL_REPLAY,,0
+aime,p2,env,FLASHMLA_DIAGNOSTICS,,0
+aime,p2,env,SGLANG_PLUGINS,,ds41_c600u_prefill
+aime,decode,server,enable_decoder_swa_bounded_replay,True,False
+aime,decode,server,engram_config,"{'placement': 'cpu', 'replication': 'none', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'none', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+aime,decode,env,FLASHMLA_DIAGNOSTICS,,0
+aime,decode,env,MACA_EXT_DIRECT_DISPATCH,0,1
+short-fm-eNtzDt,p1,server,engram_config,"{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+short-fm-eNtzDt,p1,env,DS41_CP8_BURST_GAP_MS,,0
+short-fm-eNtzDt,p1,env,DS41_CP8_IDLE_JOIN_MS,,0
+short-fm-eNtzDt,p1,env,DS41_CP8_KEEP_PACKED_SHORT,,1
+short-fm-eNtzDt,p1,env,DS41_CP8_LOCAL_REPLAY,,0
+short-fm-eNtzDt,p1,env,DS41_CP8_SH_ON_MAIN,,1
+short-fm-eNtzDt,p1,env,DS41_PREFILL_AUDIT,0,1
+short-fm-eNtzDt,p1,env,FLASHMLA_DIAGNOSTICS,,0
+short-fm-eNtzDt,p1,env,SGLANG_PLUGINS,,ds41_c600u_prefill
+short-fm-eNtzDt,p2,server,engram_config,"{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+short-fm-eNtzDt,p2,env,DS41_CP8_BURST_GAP_MS,,0
+short-fm-eNtzDt,p2,env,DS41_CP8_IDLE_JOIN_MS,,0
+short-fm-eNtzDt,p2,env,DS41_CP8_KEEP_PACKED_SHORT,,1
+short-fm-eNtzDt,p2,env,DS41_CP8_LOCAL_REPLAY,,0
+short-fm-eNtzDt,p2,env,DS41_CP8_SH_ON_MAIN,,1
+short-fm-eNtzDt,p2,env,DS41_PREFILL_AUDIT,0,1
+short-fm-eNtzDt,p2,env,FLASHMLA_DIAGNOSTICS,,0
+short-fm-eNtzDt,p2,env,SGLANG_PLUGINS,,ds41_c600u_prefill
+short-fm-eNtzDt,decode,server,enable_decoder_swa_bounded_replay,True,False
+short-fm-eNtzDt,decode,server,engram_config,"{'placement': 'cpu', 'replication': 'none', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'none', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+short-fm-eNtzDt,decode,env,FLASHMLA_DIAGNOSTICS,,0
+short-fm-ODbA8H,p1,server,engram_config,"{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+short-fm-ODbA8H,p1,env,DS41_CP8_BURST_GAP_MS,,0
+short-fm-ODbA8H,p1,env,DS41_CP8_IDLE_JOIN_MS,,0
+short-fm-ODbA8H,p1,env,DS41_CP8_KEEP_PACKED_SHORT,,1
+short-fm-ODbA8H,p1,env,DS41_CP8_LOCAL_REPLAY,,0
+short-fm-ODbA8H,p1,env,DS41_PREFILL_AUDIT,0,1
+short-fm-ODbA8H,p1,env,FLASHMLA_DIAGNOSTICS,,0
+short-fm-ODbA8H,p1,env,SGLANG_PLUGINS,,ds41_c600u_prefill
+short-fm-ODbA8H,p2,server,engram_config,"{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+short-fm-ODbA8H,p2,env,DS41_CP8_BURST_GAP_MS,,0
+short-fm-ODbA8H,p2,env,DS41_CP8_IDLE_JOIN_MS,,0
+short-fm-ODbA8H,p2,env,DS41_CP8_KEEP_PACKED_SHORT,,1
+short-fm-ODbA8H,p2,env,DS41_CP8_LOCAL_REPLAY,,0
+short-fm-ODbA8H,p2,env,DS41_PREFILL_AUDIT,0,1
+short-fm-ODbA8H,p2,env,FLASHMLA_DIAGNOSTICS,,0
+short-fm-ODbA8H,p2,env,SGLANG_PLUGINS,,ds41_c600u_prefill
+short-fm-ODbA8H,decode,server,enable_decoder_swa_bounded_replay,True,False
+short-fm-ODbA8H,decode,server,engram_config,"{'placement': 'cpu', 'replication': 'none', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'none', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+short-fm-ODbA8H,decode,env,FLASHMLA_DIAGNOSTICS,,0
+long-fm-pEjRRr,p1,server,engram_config,"{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+long-fm-pEjRRr,p1,env,DS41_CP8_BURST_GAP_MS,,0
+long-fm-pEjRRr,p1,env,DS41_CP8_IDLE_JOIN_MS,,0
+long-fm-pEjRRr,p1,env,DS41_CP8_KEEP_PACKED_SHORT,,1
+long-fm-pEjRRr,p1,env,DS41_CP8_LOCAL_REPLAY,,0
+long-fm-pEjRRr,p1,env,DS41_CP8_SH_ON_MAIN,,1
+long-fm-pEjRRr,p1,env,DS41_PREFILL_AUDIT,0,1
+long-fm-pEjRRr,p1,env,FLASHMLA_DIAGNOSTICS,,0
+long-fm-pEjRRr,p1,env,SGLANG_PLUGINS,,ds41_c600u_prefill
+long-fm-pEjRRr,p2,server,engram_config,"{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'node_shared_per_rank', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+long-fm-pEjRRr,p2,env,DS41_CP8_BURST_GAP_MS,,0
+long-fm-pEjRRr,p2,env,DS41_CP8_IDLE_JOIN_MS,,0
+long-fm-pEjRRr,p2,env,DS41_CP8_KEEP_PACKED_SHORT,,1
+long-fm-pEjRRr,p2,env,DS41_CP8_LOCAL_REPLAY,,0
+long-fm-pEjRRr,p2,env,DS41_CP8_SH_ON_MAIN,,1
+long-fm-pEjRRr,p2,env,DS41_PREFILL_AUDIT,0,1
+long-fm-pEjRRr,p2,env,FLASHMLA_DIAGNOSTICS,,0
+long-fm-pEjRRr,p2,env,SGLANG_PLUGINS,,ds41_c600u_prefill
+long-fm-pEjRRr,decode,server,enable_decoder_swa_bounded_replay,True,False
+long-fm-pEjRRr,decode,server,engram_config,"{'placement': 'cpu', 'replication': 'none', 'lookup': 'auto', 'group_size': 0, 'group_store': '', 'lookup_ranks': [], 'prefetch': False}","{'placement': 'cpu', 'replication': 'none', 'lookup': 'auto', 'group_size': 0, 'group_store': ''}"
+long-fm-pEjRRr,decode,env,FLASHMLA_DIAGNOSTICS,,0

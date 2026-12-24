@@ -1,0 +1,160 @@
+{
+  "source": "/workspace/test_1223/ab23/m2406-dQ1otK/r/fusion/results/fm-eNtzDt",
+  "streams": 256,
+  "output_range": [
+    450,
+    462
+  ],
+  "error": "Worker SSE timeout for http://127.0.0.1:25501/generate: Timeout on reading data from socket (read idle limit: 120s)",
+  "health": [
+    "[2026-12-24 03:38:34] ERROR:    Health check failed. Server couldn't get a response from detokenizer for last 20 seconds. tic start time: 03:38:14. last_heartbeat time: 03:37:21",
+    "[2026-12-24 03:39:34] ERROR:    Health check failed. Server couldn't get a response from detokenizer for last 20 seconds. tic start time: 03:39:14. last_heartbeat time: 03:36:41"
+  ],
+  "event_sha256": "9e779e508848b45476ca5e496e3549fe90277e731207133f749b56245bf37f0d",
+  "stacks": {
+    "dp0": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp1": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp10": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp11": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp12": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp13": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp14": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp15": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp2": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp3": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp4": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp5": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp6": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp7": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp8": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ],
+    "dp9": [
+      "    synchronize (torch/cuda/streams.py:245)",
+      "    process_batch_result_decode (scheduler_components/batch_result_processor.py:1147)",
+      "    process_batch_result (scheduler.py:5886)",
+      "    wrapper (utils/nvtx_utils.py:109)",
+      "    wrapper (scheduler_stage_metrics.py:189)",
+      "    pop_and_process (decode.py:4122)",
+      "    event_loop_overlap_disagg_decode (decode.py:4177)"
+    ]
+  }
+}

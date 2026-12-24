@@ -1,0 +1,66 @@
+{
+  "sha256": "17706d95981b73552d0c7cd26efe380585cff9ecb1240753da6563728fd1ed76",
+  "image_size": [
+    1020,
+    619
+  ],
+  "origin": "Top left, zero-based pixel centres. Independent least-squares fits to labelled grid lines.",
+  "series": "Huawei Ascend 950DT EP64/DP64",
+  "bs": 128,
+  "marker_x_px": 277.5359146010494,
+  "marker_y_px": 414.7765804597701,
+  "speed_axis": {
+    "ticks": [
+      0,
+      50,
+      100,
+      150,
+      200,
+      250,
+      300,
+      350
+    ],
+    "centers_px": [
+      110.90845070422536,
+      227.42857142857142,
+      343.6666666666667,
+      460.4375,
+      576.9580000000001,
+      693.8148148148148,
+      810.5714285714286,
+      927.3214285714286
+    ],
+    "slope_px_per_unit": 2.3327547798164643,
+    "intercept_px": 110.65627112676059,
+    "max_residual_px": 0.2650824417403328,
+    "one_pixel_in_units": 0.42867771985818315,
+    "value": 71.53758505530466
+  },
+  "throughput_axis": {
+    "ticks": [
+      0,
+      5000,
+      10000,
+      15000,
+      20000,
+      25000,
+      30000
+    ],
+    "centers_px": [
+      538.3276450511945,
+      470.35714285714283,
+      402.6666666666667,
+      335.41379310344826,
+      267.67857142857144,
+      200.0,
+      132.35714285714286
+    ],
+    "slope_px_per_unit": -0.013525813482389541,
+    "intercept_px": 538.1444825164382,
+    "max_residual_px": 0.21968102587612748,
+    "one_pixel_in_units": 73.93270662071372,
+    "value": 9120.922909168585
+  },
+  "estimated_speed_tok_s_user": 71.5,
+  "estimated_throughput_tok_s_device": 9120.0
+}

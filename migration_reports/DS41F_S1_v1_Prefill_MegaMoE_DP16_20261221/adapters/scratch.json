@@ -1,0 +1,29 @@
+{
+  "rev": "663ae5f4a84d90afc34aa08d459e4c997cf6b615",
+  "path": "plugin/ds41_c600u_prefill/moe/exchange.py",
+  "source": "b2ec4e45ca494c4a9b762a0b8823909bbec07d0dffff4a979a1404b299afc942",
+  "patched": "f01849f11f4d941257b0666371ff93da86e87293fab6dc73c47f70e90d544aa0",
+  "patch": "ba6282b6d5ff22ca3ba4d74eab59b5d4c0d2f0523e52f494cad7ce547783f117",
+  "checked_calls": [
+    "box.dll.publish_fp4_moe(routes.data_ptr(), sh.data_ptr(), box.ptrs.data_ptr(), box.tp.rank_in_group, out.numel(), 2, stream)",
+    "box.dll.ordered_read(box.g.data_ptr(), codes.data_ptr(), out.data_ptr(), out.numel(), block, int(block == 0), stream)",
+    "tp.all_gather_into_tensor(data, packet)",
+    "side.wait_stream(main)",
+    "main.wait_event(ready)",
+    "project_experts(sw, plan, tp, g, sc, ei, output)",
+    "service.launch(sw.gemm, act, ex.w2_weight, output, _w2sc, sc, down_grid, 1, down_key, True)",
+    "finish(sw.mailbox, routes, sh, codes, block, torch.empty_like(x))",
+    "side.wait_stream(main)",
+    "main.wait_stream(side)",
+    "tp.all_gather_into_tensor(g, x)",
+    "activate_quant(service.w128.project(g, plan.up, plan.su))",
+    "deep_gemm.fp8_gemm_nt((q, scale), plan.padded, sh, recipe=(1, 128, 128))",
+    "sh.record_stream(main)",
+    "dist.all_to_all_single(rx.flatten(), tx.flatten(), sizes, sizes, group=tp.device_group)",
+    "service.launch(sw.gemm, g, wt, tail, ts, sc, layout.short_mine, 6, layout.up_key, False)",
+    "dist.all_to_all_single(rx.flatten(), tx.flatten(), sizes, sizes, group=tp.device_group)",
+    "service.launch(sw.gemm, g, pref, prefix, ps, sc, layout.short_all, 6, layout.up_key, False)",
+    "service.launch(sw.gemm, g, wt, tail, ts, sc, layout.mine[m], 6, f'{m}X256X256', False)",
+    "service.launch(sw.gemm, g, pref, prefix, ps, sc, layout.full[m], 6, f'{m}X256X256', False)"
+  ]
+}

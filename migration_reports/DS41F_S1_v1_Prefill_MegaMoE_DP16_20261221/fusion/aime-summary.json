@@ -1,0 +1,25 @@
+{
+  "rounds": [
+    {
+      "round": 1,
+      "correct": 30,
+      "total": 30,
+      "truncated": 0
+    }
+  ],
+  "correct": 30,
+  "total": 30,
+  "mean_pass_at_1": 1.0,
+  "dataset_sha256": "904762d0e373e6489d1225ff5e2c4dfc94d2f87d4b06482deff268294b53a024",
+  "model": "/data_share/data_shared/DeepSeek-V4.1-Flash-1214",
+  "completion_tokens": {
+    "total": 235931,
+    "min": 880,
+    "max": 43809,
+    "median": 5457.5
+  },
+  "finish": {
+    "stop": 30
+  },
+  "incorrect": []
+}

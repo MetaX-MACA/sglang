@@ -1,0 +1,7 @@
+# Preserve benchmark scripts and the exact bytes used by the evidence digests.
+*.sh text eol=lf
+*.py text eol=lf
+*.patch text eol=lf
+base/** text eol=lf
+950DT/evidence/** text eol=lf
+950DT/DP16/evidence/** text eol=lf

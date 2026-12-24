@@ -1,0 +1,117 @@
+[
+  {
+    "path": "/workspace/test_1223/ab23/m2406-dQ1otK/fusion/results/f-GY1Ucg",
+    "failed_bs": 64,
+    "completed_pd": [
+      {
+        "bs": 16,
+        "throughput": [
+          1468.6267479383291,
+          1519.146963375058,
+          1754.0816872758417
+        ],
+        "mean": 1580.6184661964096
+      },
+      {
+        "bs": 32,
+        "throughput": [
+          2831.002099406464,
+          2801.4739199945284,
+          3037.6742806288935
+        ],
+        "mean": 2890.050100009962
+      }
+    ],
+    "p2_log_sha256": "91ba7cc4536f7fdf8e320a499e4dbfbedf3bbcb66daa9f7233a6da0acdd24a70",
+    "p2_context": [
+      "[23:53:16.444][MXKW][E]fmm.c                   :6406: [vmm_map_nodes_to_gpu][mxkw]ioctl map mem failed",
+      "[23:53:16.444][MXKW][E]memory.c                :1322: [mxkwMemMap]fail to map memory to gpu.",
+      "[23:53:16.447][MXC][E]failed to create memory handle, size 20971520, flags 0",
+      "[23:53:16.447][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x9387268",
+      "[23:53:16.453][MXKW][E]fmm.c                   :6406: [vmm_map_nodes_to_gpu][mxkw]ioctl map mem failed",
+      "[23:53:16.453][MXKW][E]memory.c                :1322: [mxkwMemMap]fail to map memory to gpu.",
+      "[2026-12-23 23:53:16 ATTN_CP7 TP7 PID408244] Scheduler hit an exception: Traceback (most recent call last):",
+      "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/boundary.py\", line 50, in compute",
+      "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/service.py\", line 152, in run",
+      "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/overlap.py\", line 71, in run_eligible",
+      "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/exchange.py\", line 56, in run",
+      "    sh=torch.empty_like(g)",
+      "RuntimeError: CUDA driver error: invalid argument"
+    ],
+    "env": {
+      "DS41_CP8_LOCAL_REPLAY": null,
+      "DS41_CP8_IDLE_JOIN_MS": null,
+      "DS41_CP8_BURST_GAP_MS": null,
+      "SGLANG_PLUGINS": "ds41_c600u_prefill"
+    },
+    "server": {
+      "mem_fraction_static": 0.8,
+      "max_prefill_tokens": 32768,
+      "chunked_prefill_size": 32768,
+      "enable_hierarchical_cache": false
+    },
+    "cleanup": "a68bc6b1a9ddc4dcdcc160dc41c05c2955c72b08f96a0fea5cad594fdd8e009d"
+  },
+  {
+    "path": "/workspace/test_1223/ab23/m2406-dQ1otK/fusion/results/f-p4iW4q",
+    "failed_bs": 128,
+    "completed_pd": [
+      {
+        "bs": 16,
+        "throughput": [
+          1735.2807227511994,
+          1826.4107194613516,
+          1824.9663054011605
+        ],
+        "mean": 1795.5525825379038
+      },
+      {
+        "bs": 32,
+        "throughput": [
+          3041.1701377287745,
+          3047.3639669298514,
+          2956.6001985022103
+        ],
+        "mean": 3015.0447677202787
+      },
+      {
+        "bs": 64,
+        "throughput": [
+          5066.916136414594,
+          3992.8837764725954,
+          4991.887877518376
+        ],
+        "mean": 4683.895930135188
+      }
+    ],
+    "p2_log_sha256": "3e538f67a007a6cdd7474656bc99447e0d2919228fc12a5e0629b00feb81ed26",
+    "p2_context": [
+      "[00:14:50.115][MXC][E]failed to create memory handle, size 20971520, flags 0",
+      "[00:14:50.115][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x94c73ec",
+      "[00:14:50.118][MXKW][E]fmm.c                   :6406: [vmm_map_nodes_to_gpu][mxkw]ioctl map mem failed",
+      "[00:14:50.118][MXKW][E]memory.c                :1322: [mxkwMemMap]fail to map memory to gpu.",
+      "[00:14:50.119][MXC][E]failed to create memory handle, size 20971520, flags 0",
+      "[00:14:50.119][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x8c373ec",
+      "[2026-12-24 00:14:50 ATTN_CP6 TP6 PID763082] Scheduler hit an exception: Traceback (most recent call last):",
+      "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/boundary.py\", line 50, in compute",
+      "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/service.py\", line 152, in run",
+      "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/overlap.py\", line 71, in run_eligible",
+      "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/exchange.py\", line 56, in run",
+      "    sh=torch.empty_like(g)",
+      "RuntimeError: CUDA driver error: invalid argument"
+    ],
+    "env": {
+      "DS41_CP8_LOCAL_REPLAY": "0",
+      "DS41_CP8_IDLE_JOIN_MS": "0",
+      "DS41_CP8_BURST_GAP_MS": "0",
+      "SGLANG_PLUGINS": "ds41_c600u_prefill"
+    },
+    "server": {
+      "mem_fraction_static": 0.8,
+      "max_prefill_tokens": 32768,
+      "chunked_prefill_size": 32768,
+      "enable_hierarchical_cache": false
+    },
+    "cleanup": "47c2f2fb793bf53f566b3fdf3e981879a780277d10fa8d2a1e5662642cfe1794"
+  }
+]

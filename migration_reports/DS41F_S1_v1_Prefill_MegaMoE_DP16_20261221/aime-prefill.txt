@@ -1,0 +1,28 @@
+Thu Dec 24 04:16:34 2026 generation
+p1
+[2026-12-24 04:16:29 ATTN_CP0 TP0 PID1144922] Prefill batch, #new-seq: 2, #new-token: 204, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:29 ATTN_CP0 TP0 PID1144922] Prefill batch, #new-seq: 2, #new-token: 248, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:30 ATTN_CP0 TP0 PID1144922] Prefill batch, #new-seq: 1, #new-token: 221, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:31 ATTN_CP0 TP0 PID1144922] Prefill batch, #new-seq: 1, #new-token: 199, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:33 ATTN_CP0 TP0 PID1144922] Prefill batch, #new-seq: 2, #new-token: 484, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:33 ATTN_CP0 TP0 PID1144922] Prefill batch, #new-seq: 4, #new-token: 779, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:33 ATTN_CP0 TP0 PID1144922] Prefill batch, #new-seq: 1, #new-token: 185, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:33 ATTN_CP0 TP0 PID1144922] Prefill batch, #new-seq: 1, #new-token: 174, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:34 ATTN_CP0 TP0 PID1144922] Prefill batch, #new-seq: 1, #new-token: 221, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:36 ATTN_CP0 TP0 PID1144922] Prefill batch, #new-seq: 1, #new-token: 90, #cached-token: 0, full token usage: 0.
+[2026-12-24 04:16:36 ATTN_CP0 TP0 PID1144922] Prefill batch, #new-seq: 14, #new-token: 2252, #cached-token: 256, full token usag
+p2
+[2026-12-24 04:16:29 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 2, #new-token: 286, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:29 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 2, #new-token: 273, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:30 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 1, #new-token: 151, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:30 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 2, #new-token: 349, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:30 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 1, #new-token: 85, #cached-token: 0, full token usage: 0.
+[2026-12-24 04:16:30 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 1, #new-token: 174, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:30 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 1, #new-token: 132, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:31 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 1, #new-token: 153, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:31 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 1, #new-token: 126, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:33 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 1, #new-token: 141, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:34 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 1, #new-token: 174, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:34 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 1, #new-token: 214, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:36 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 1, #new-token: 109, #cached-token: 0, full token usage: 0
+[2026-12-24 04:16:36 ATTN_CP0 TP0 PID1147677] Prefill batch, #new-seq: 14, #new-token: 2266, #cached-token: 0, full token usage:

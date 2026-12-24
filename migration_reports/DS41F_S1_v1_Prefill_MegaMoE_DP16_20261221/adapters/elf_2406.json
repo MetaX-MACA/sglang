@@ -1,0 +1,37 @@
+{
+  "samples": [
+    {
+      "name": "direct3",
+      "start": 65536,
+      "end": 65800,
+      "size": 69320,
+      "changed_bytes": 188,
+      "loaded_diff": 0,
+      "reference_sha256": "8d50b7fb801017d6759064873eaccfb0486c6ee0786c75bdb74fb84fb8e4be1e",
+      "local_sha256": "90022d422811f3f244cdea9733ca9f3e2003228fc6b1f7ca54b13c1c481d2d51"
+    },
+    {
+      "name": "standard1",
+      "start": 53248,
+      "end": 53512,
+      "size": 57624,
+      "changed_bytes": 188,
+      "loaded_diff": 0,
+      "reference_sha256": "c1cb0b0f52e6f496428a3ea5ad5582ec2500b3db2201cab79ae9066bad1c4504",
+      "local_sha256": "ba43b2d8e65c35176a1c2256658d04f46da862fd50c12795641ebf5ef6aacbae"
+    },
+    {
+      "name": "standard16",
+      "start": 53248,
+      "end": 53512,
+      "size": 57688,
+      "changed_bytes": 188,
+      "loaded_diff": 0,
+      "reference_sha256": "644baf9b97c762f5650ff0056f2f8756f32d2090a133fb731076d2a4fa7a503d",
+      "local_sha256": "2d59ed94978cf0b541f6727443f78b9e412dfe5dd180cb9b1f37b2b5a5c44435"
+    }
+  ],
+  "source": "1fcadc6645bb748858afb0cff431dd86469fbe95c068327bed5146ac6660e4e3",
+  "adapter": "48ded1aa296132872ec74c356dc13a2a4c6acd5ecd38fbb00c654c81ab735063",
+  "patch": "31e71f146372400b0c86f9f40849fe0c6342e7c3e0924f21ffcb233fd9025df2"
+}

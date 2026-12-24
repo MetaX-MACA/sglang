@@ -1,0 +1,7 @@
+﻿series,per_rank_bs,speed_tok_s_user,throughput_tok_s_device,source,marker_x_px,marker_y_px
+Ascend 950DT,8,332,2654,figure annotation,879.44,514.56
+Ascend 950DT,16,295,4680,digitized from user figure (approximate),793.95,486.56
+Ascend 950DT,32,213,6740,digitized from user figure (approximate),602.0,458.63
+Ascend 950DT,64,131,8350,digitized from user figure (approximate),410.94,436.92
+Ascend 950DT,128,71.5,9120,BS 128 red square from source-950DT.png (approximate),277.54,414.78
+Ascend 950DT,256,40,9900,digitized from user figure (approximate),197.0,416.0

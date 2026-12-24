@@ -1,0 +1,251 @@
+[
+  {
+    "path": "/workspace/test_1223/ab23/m2406-dQ1otK/fusion/results/f-GY1Ucg",
+    "stage": "short/pd/results/64",
+    "completed": [
+      "short/pd/warmup/16",
+      "short/pd/results/16",
+      "short/pd/results/32"
+    ],
+    "release_sha256": "a68bc6b1a9ddc4dcdcc160dc41c05c2955c72b08f96a0fea5cad594fdd8e009d",
+    "env": {
+      "SGLANG_PLUGINS": "ds41_c600u_prefill",
+      "DS41_CP8_IDLE_JOIN_MS": null,
+      "DS41_CP8_KEEP_PACKED_SHORT": null,
+      "DS41_CP8_LOCAL_REPLAY": null
+    },
+    "errors": [
+      {
+        "role": "p2",
+        "first": "[2026-12-23 23:53:16 ATTN_CP7 TP7 PID408244] Scheduler hit an exception: Traceback (most recent call last):",
+        "frames": [
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/boundary.py\", line 50, in compute",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/service.py\", line 152, in run",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/overlap.py\", line 71, in run_eligible",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/exchange.py\", line 56, in run",
+          "    sh=torch.empty_like(g)",
+          "RuntimeError: CUDA driver error: invalid argument"
+        ],
+        "memory": [
+          "[23:52:33.540][MXC][E]failed to create memory handle, size 20971520, flags 0",
+          "[23:52:33.540][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x9595f04",
+          "[23:52:33.553][MXC][E]failed to create memory handle, size 20971520, flags 0",
+          "[23:52:33.553][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x8995f04"
+        ],
+        "sha256": "91ba7cc4536f7fdf8e320a499e4dbfbedf3bbcb66daa9f7233a6da0acdd24a70"
+      }
+    ]
+  },
+  {
+    "path": "/workspace/test_1223/ab23/m2406-dQ1otK/fusion/results/f-p4iW4q",
+    "stage": "short/pd/results/128",
+    "completed": [
+      "short/pd/warmup/16",
+      "short/pd/results/16",
+      "short/pd/results/32",
+      "short/pd/results/64"
+    ],
+    "release_sha256": "47c2f2fb793bf53f566b3fdf3e981879a780277d10fa8d2a1e5662642cfe1794",
+    "env": {
+      "SGLANG_PLUGINS": "ds41_c600u_prefill",
+      "DS41_CP8_IDLE_JOIN_MS": "0",
+      "DS41_CP8_KEEP_PACKED_SHORT": null,
+      "DS41_CP8_LOCAL_REPLAY": "0"
+    },
+    "errors": [
+      {
+        "role": "p2",
+        "first": "[2026-12-24 00:14:50 ATTN_CP6 TP6 PID763082] Scheduler hit an exception: Traceback (most recent call last):",
+        "frames": [
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/boundary.py\", line 50, in compute",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/service.py\", line 152, in run",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/overlap.py\", line 71, in run_eligible",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/exchange.py\", line 56, in run",
+          "    sh=torch.empty_like(g)",
+          "RuntimeError: CUDA driver error: invalid argument"
+        ],
+        "memory": [
+          "[00:12:35.863][MXC][E]failed to create memory handle, size 20971520, flags 0",
+          "[00:12:35.863][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x92e7f9c",
+          "[00:12:35.865][MXC][E]failed to create memory handle, size 20971520, flags 0",
+          "[00:12:35.865][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x9ae7f9c"
+        ],
+        "sha256": "3e538f67a007a6cdd7474656bc99447e0d2919228fc12a5e0629b00feb81ed26"
+      }
+    ]
+  },
+  {
+    "path": "/workspace/test_1223/ab23/m2406-dQ1otK/fusion/results/f-j1Dju4",
+    "stage": "short/pd/results/128",
+    "completed": [
+      "short/pd/warmup/16",
+      "short/pd/results/16",
+      "short/pd/results/32",
+      "short/pd/results/64"
+    ],
+    "release_sha256": "570580a278fc622a83f4850340be3f80e823f6badbf6a9999e94901db66f0b98",
+    "env": {
+      "SGLANG_PLUGINS": "ds41_c600u_prefill",
+      "DS41_CP8_IDLE_JOIN_MS": "0",
+      "DS41_CP8_KEEP_PACKED_SHORT": "1",
+      "DS41_CP8_LOCAL_REPLAY": "0"
+    },
+    "errors": [
+      {
+        "role": "p2",
+        "first": "[2026-12-24 00:46:27 ATTN_CP0 TP0 PID914280] Scheduler hit an exception: Traceback (most recent call last):",
+        "frames": [
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/boundary.py\", line 50, in compute",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/service.py\", line 152, in run",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/overlap.py\", line 71, in run_eligible",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/exchange.py\", line 56, in run",
+          "    sh=torch.empty_like(g)",
+          "RuntimeError: CUDA driver error: invalid argument"
+        ],
+        "memory": [
+          "[00:45:43.003][MXC][E]failed to create memory handle, size 20971520, flags 0",
+          "[00:45:43.004][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x98eb9f4",
+          "[00:45:43.010][MXC][E]failed to create memory handle, size 20971520, flags 0",
+          "[00:45:43.010][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x8ceb9f4"
+        ],
+        "sha256": "fef4380ab5d1bd56f934bd66c56998f9e404b8af9905a779d15e4f6e12991382"
+      }
+    ]
+  },
+  {
+    "path": "/workspace/test_1223/ab23/m2406-dQ1otK/fusion/results/f-inEDta",
+    "stage": "short/pd/results/128",
+    "completed": [
+      "short/pd/results/16",
+      "short/pd/results/32",
+      "short/pd/results/64",
+      "short/pd/warmup/16"
+    ],
+    "release_sha256": "30939b2df0c1d3a5ebfc070700daaf875868dc21638f950b7c18449ffacb2bd5",
+    "env": {
+      "SGLANG_PLUGINS": "ds41_c600u_prefill",
+      "DS41_CP8_IDLE_JOIN_MS": "0",
+      "DS41_CP8_KEEP_PACKED_SHORT": "1",
+      "DS41_CP8_LOCAL_REPLAY": "0"
+    },
+    "errors": [
+      {
+        "role": "p2",
+        "first": "[2026-12-24 00:59:00 ATTN_CP4 TP4 PID942875] Scheduler hit an exception: Traceback (most recent call last):",
+        "frames": [
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/boundary.py\", line 50, in compute",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/service.py\", line 152, in run",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/overlap.py\", line 71, in run_eligible",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/exchange.py\", line 56, in run",
+          "    sh=torch.empty_like(g)",
+          "RuntimeError: CUDA driver error: invalid argument"
+        ],
+        "memory": [
+          "[00:59:00.151][MXC][E]failed to create memory handle, size 20971520, flags 0",
+          "[00:59:00.151][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x8f54734",
+          "[00:59:00.152][MXKW][E]fmm.c                   :6406: [vmm_map_nodes_to_gpu][mxkw]ioctl map mem failed",
+          "[00:59:00.154][MXC][E]failed to create memory handle, size 20971520, flags 0"
+        ],
+        "sha256": "e7649919bd9685f2be6e54d6e005d1eed19ec74d3d14741e1c39043d32e641d0"
+      }
+    ]
+  },
+  {
+    "path": "/workspace/test_1223/ab23/m2406-dQ1otK/fusion/results/fm-ODbA8H",
+    "stage": "short/p-only/results/64",
+    "completed": [
+      "short/d-only/warmup/128",
+      "short/d-only/warmup/256",
+      "short/d-only/results/16",
+      "short/d-only/results/32",
+      "short/d-only/results/64",
+      "short/d-only/results/128",
+      "short/d-only/results/256",
+      "short/p-only/warmup/16",
+      "short/p-only/results/16",
+      "short/p-only/results/32"
+    ],
+    "release_sha256": "76c5f5f0fc96c7d870390ebe3b7e6638a005a6bfb7d37457fe10dbab02519ae3",
+    "env": {
+      "SGLANG_PLUGINS": "ds41_c600u_prefill",
+      "DS41_CP8_IDLE_JOIN_MS": "0",
+      "DS41_CP8_KEEP_PACKED_SHORT": "1",
+      "DS41_CP8_LOCAL_REPLAY": "0"
+    },
+    "errors": [
+      {
+        "role": "p1",
+        "first": "[2026-12-24 01:26:25 ATTN_CP5 TP5 PID967338] Scheduler hit an exception: Traceback (most recent call last):",
+        "frames": [
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/boundary.py\", line 50, in compute",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/service.py\", line 152, in run",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/overlap.py\", line 71, in run_eligible",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/exchange.py\", line 55, in run",
+          "    q,scale=activate_quant(service.w128.project(g,plan.up,plan.su))",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/w128.py\", line 22, in project",
+          "RuntimeError: CUDA driver error: invalid argument"
+        ],
+        "memory": [
+          "[01:25:22.740][MXC][E]failed to create memory handle, size 20971520, flags 0",
+          "[01:25:22.740][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x8f1042c",
+          "[01:25:22.740][MXC][E]failed to create memory handle, size 20971520, flags 0",
+          "[01:25:22.740][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x9b1042c"
+        ],
+        "sha256": "52a63ee7125e5fb683a1edfe81fa70e116396d3ad945e194ab852db0b360ba1f"
+      }
+    ]
+  },
+  {
+    "path": "/workspace/test_1223/ab23/m2406-dQ1otK/fusion/results/fm-gqBnAU",
+    "stage": "long/64000/pd/2",
+    "completed": [],
+    "release_sha256": "ccb8e1348fbb8e36126810f2f635001096e7e7e101d537cc190967401a3b3835",
+    "env": {
+      "SGLANG_PLUGINS": "ds41_c600u_prefill",
+      "DS41_CP8_IDLE_JOIN_MS": "0",
+      "DS41_CP8_KEEP_PACKED_SHORT": "1",
+      "DS41_CP8_LOCAL_REPLAY": "0"
+    },
+    "errors": [
+      {
+        "role": "client",
+        "error": "AssertionError: Replay setting mismatch for decode",
+        "sha256": "a8016ac997943fa24452c6514b470488466264adc283312e9df4c6280958f7a4"
+      }
+    ]
+  },
+  {
+    "path": "/workspace/test_1223/ab23/m2406-dQ1otK/fusion/results/fm-tcHnmZ",
+    "stage": "long/64000/pd/2",
+    "completed": [],
+    "release_sha256": "c11d3d84861ea0d01bfcacd3e0168de1216a32876ce2beadaca8fe958bf6f1d6",
+    "env": {
+      "SGLANG_PLUGINS": "ds41_c600u_prefill",
+      "DS41_CP8_IDLE_JOIN_MS": "0",
+      "DS41_CP8_KEEP_PACKED_SHORT": "1",
+      "DS41_CP8_LOCAL_REPLAY": "0"
+    },
+    "errors": [
+      {
+        "role": "p2",
+        "first": "[2026-12-24 01:46:15 ATTN_CP0 TP0 PID1032611] Scheduler hit an exception: Traceback (most recent call last):",
+        "frames": [
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/boundary.py\", line 50, in compute",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/service.py\", line 152, in run",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/overlap.py\", line 71, in run_eligible",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/exchange.py\", line 55, in run",
+          "    q,scale=activate_quant(service.w128.project(g,plan.up,plan.su))",
+          "  File \"/workspace/test_1223/ab23/m2406-dQ1otK/fusion-663ae5f4a8/plugin/ds41_c600u_prefill/moe/w128.py\", line 22, in project",
+          "RuntimeError: CUDA driver error: invalid argument"
+        ],
+        "memory": [
+          "[01:46:15.104][MXC][E]failed to create memory handle, size 20971520, flags 0",
+          "[01:46:15.104][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x89b04e4",
+          "[01:46:15.111][MXC][E]failed to create memory handle, size 20971520, flags 0",
+          "[01:46:15.111][MCR][E]mx_device.cpp            :4121: Fail to create memory handle, requested size = 0x1400000, freeMem_ = 0x89b04e4"
+        ],
+        "sha256": "288a13d1d4b415ec42236d53799f967a16656ec75bbad5a135a094f44f690ffc"
+      }
+    ]
+  }
+]

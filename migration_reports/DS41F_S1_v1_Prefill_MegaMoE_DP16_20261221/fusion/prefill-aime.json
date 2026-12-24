@@ -1,0 +1,142 @@
+{
+  "checked_at": "2026-12-24 04:17:22",
+  "phase": "aime",
+  "workers": {
+    "p1": {
+      "env": {
+        "DS41_CP8_BURST_GAP_MS": "0",
+        "DS41_CP8_IDLE_JOIN_MS": "0",
+        "DS41_PREFILL_AUDIT": "0",
+        "DS41_P_WARMUP": null,
+        "FLASHMLA_DIAGNOSTICS": "0",
+        "SGLANG_PLUGINS": "ds41_c600u_prefill"
+      },
+      "ranks": {
+        "0": {
+          "cp": 0,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1144922
+        },
+        "1": {
+          "cp": 1,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1144924
+        },
+        "2": {
+          "cp": 2,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1144926
+        },
+        "3": {
+          "cp": 3,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1144928
+        },
+        "4": {
+          "cp": 4,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1144930
+        },
+        "5": {
+          "cp": 5,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1144932
+        },
+        "6": {
+          "cp": 6,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1144934
+        },
+        "7": {
+          "cp": 7,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1144936
+        }
+      }
+    },
+    "p2": {
+      "env": {
+        "DS41_CP8_BURST_GAP_MS": "0",
+        "DS41_CP8_IDLE_JOIN_MS": "0",
+        "DS41_PREFILL_AUDIT": "0",
+        "DS41_P_WARMUP": null,
+        "FLASHMLA_DIAGNOSTICS": "0",
+        "SGLANG_PLUGINS": "ds41_c600u_prefill"
+      },
+      "ranks": {
+        "0": {
+          "cp": 0,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1147677
+        },
+        "1": {
+          "cp": 1,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1147679
+        },
+        "2": {
+          "cp": 2,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1147681
+        },
+        "3": {
+          "cp": 3,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1147683
+        },
+        "4": {
+          "cp": 4,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1147685
+        },
+        "5": {
+          "cp": 5,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1147687
+        },
+        "6": {
+          "cp": 6,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1147689
+        },
+        "7": {
+          "cp": 7,
+          "loaded": [
+            "attn/flashmla/bin/direct3-9d2b238d73704a800e45.elf"
+          ],
+          "pid": 1147691
+        }
+      }
+    }
+  }
+}
