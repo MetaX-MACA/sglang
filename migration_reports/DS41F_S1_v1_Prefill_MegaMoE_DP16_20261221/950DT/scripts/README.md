@@ -30,3 +30,9 @@ bash "$kit/run.sh" base 16 128 0.80 128
 ```
 
 [汇总脚本](summarize950.py)逐请求核对输入摘要、路由和输出长度，按各 rank 的并发采样复算稳态速度。原始 trace 留在测试节点，报告附[逐轮数据](../evidence/rounds.csv)、[逐请求窗口增量](../evidence/requests.csv)和[并发采样](../evidence/concurrency.csv)。rep=0 为预热，正式轮取三轮均值。950DT 使用[图上参考值](../reference.csv)，BS 128 可用 [读图脚本](../DP16/read950_bs128.py)复核。
+
+## C600U 统计口径
+
+C600U 每张物理卡有 2 个 die，每个 die 对应一个逻辑 GPU，本次测试每个逻辑 GPU 对应一个 attention-DP rank。`dp` 是逻辑 GPU 数，`physical_cards` 等于 dp / 2。`bs` 和 `bs_per_rank` 都是每 rank 的目标并发，`requests_per_card` 是两倍的 BS。`system_tps` 除以物理卡数得到 `card_tps`，除以 dp 得到 `logical_gpu_tps`，除以稳态总并发得到 `user_tps`。未形成稳态的配置不填吞吐。
+
+`comparison.csv` 内的 `ref_card`、`ref_user`、`pct_950dt_card` 和 `pct_950dt_user` 按每 rank BS 对齐。占比以百分数表示。950DT 按每卡一个 rank 计，其速度与吞吐分别取图上的两轴读数。原始历史文件中 tok_s_gpu 表示每个逻辑 GPU 的吞吐，汇总对比表内的历史每卡数值已换算到物理卡。

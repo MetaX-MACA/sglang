@@ -66,7 +66,8 @@ def snapshot(folder,dp,bs):
             nout+=b-a
             left.append(a);right.append(b)
         assert win['tokens']==nout and math.isclose(win['output_tps'],nout/(e-s),rel_tol=1e-11)
-        result.update(window_start=s,window_end=e,samples=len(window),steady_s=e-s,steady_tokens=nout,min_left=min(left),max_right=max(right),system_tps=nout/(e-s),card_tps=nout/(e-s)/dp,user_tps=nout/(e-s)/dp/bs)
+        # Each DP rank serves one logical GPU. Two C600U dies share a physical card.
+        result.update(window_start=s,window_end=e,samples=len(window),steady_s=e-s,steady_tokens=nout,min_left=min(left),max_right=max(right),system_tps=nout/(e-s),logical_gpu_tps=nout/(e-s)/dp,card_tps=nout/(e-s)/(dp//2),user_tps=nout/(e-s)/dp/bs)
     return result
 services=[];rounds=[];points=[]
 requests_out=[];concurrency=[]
@@ -102,6 +103,7 @@ def one(folder):
             f=folder/'results'/f'bs{bs}-r{i}'
             if not (f/'summary.json').is_file():continue
             q=snapshot(f,dp,bs)
+            q.update(physical_cards=dp//2,bs_per_rank=bs,requests_per_card=2*bs)
             assert q['rep']==i
             rounds.append(dict(**head,**q))
             rec.append(q)
@@ -110,10 +112,13 @@ def one(folder):
         data=dict(**head,bs=bs,valid=ok,formal_rounds=len(formal),observed_peak=max((z['peak'] for z in rec),default=0),peak_per_rank=max((z['peak_per_rank'] for z in rec),default=0),requests=sum(z['completed'] for z in formal),reason='' if ok else next((z['reason'] for z in rec if z['reason']), 'incomplete or stopped'))
         if ok:
             assert proof and len(proof['ranks'])==dp
-            for k in ['system_tps','card_tps','user_tps','mean_ttft_ms','mean_tpot_ms','tau','e2e_tps']:
+            for k in ['system_tps','logical_gpu_tps','card_tps','user_tps','mean_ttft_ms','mean_tpot_ms','tau','e2e_tps']:
                 data[k]=st.mean(x[k] for x in formal)
             data['min_card_tps']=min(x['card_tps'] for x in formal)
             data['max_card_tps']=max(x['card_tps'] for x in formal)
+            data['min_logical_gpu_tps']=min(x['logical_gpu_tps'] for x in formal)
+            data['max_logical_gpu_tps']=max(x['logical_gpu_tps'] for x in formal)
+        data.update(physical_cards=dp//2,bs_per_rank=bs,requests_per_card=2*bs)
         points.append(data)
         print(folder.name,bs,len(formal),data['observed_peak'],round(data.get('card_tps',0),3),data['reason'][:84],flush=True)
 for raw in (home/'jobs').read_text().splitlines():

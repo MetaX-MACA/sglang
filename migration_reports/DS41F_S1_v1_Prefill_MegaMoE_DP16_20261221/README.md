@@ -13,13 +13,15 @@
 
 Base 服务源码锁定在 codex/sglang-36-2406-25b72205c3 的 0215776cc0ae03e258f342a5e5b6e17706de0bc9。客户端来自 codex/v1.0.0-s1-prefill-megamoe-20261221 的 663ae5f4a84d90afc34aa08d459e4c997cf6b615 同名目录。历史数据取该版本 S1_COMPARISON.csv 各项 Base 列及 S1_COMPARISON.md 的 64K 固定 BS 表。未包含融合算子测试脚本。
 
+C600U 每张物理卡有 2 个 die，每个 die 对应 1 个逻辑 GPU。独立 Decode 的 DP8 和 DP16 分别使用 4 张和 8 张物理卡。950DT 对照表按相同每 rank BS 比较每物理卡吞吐。
+
 ## 测试条件
 
 | 项目 | AIME 2026 | Base 性能 |
 |---|---|---|
 | 模型 | Flash-1214 | Flash-1017 |
 | DSPARK | 3+1，自然接受 | 3+1，match-expected，期望接受长度 3.25 |
-| 服务 | 2P1D，Chat，reasoning_effort=max | 主矩阵 2P1D，固定每卡 BS 只启动 D |
+| 服务 | 2P1D，Chat，reasoning_effort=max | 主矩阵 2P1D，固定每 rank BS 只启动 D |
 | P | TP8/CP8，两实例共享 Engram，Radix 开，HiCache 关 | 同左 |
 | D | TP16/EP16/attention-DP16，静态显存比例 0.65 | 短文本 0.72、512 请求、graph BS 32，长文本与固定 BS 0.85、128 请求、graph BS 8 |
 
@@ -29,7 +31,7 @@ P 每个实例的 chunked_prefill_size 和 max_prefill_tokens 均为 32768，设
 
 ## 运行
 
-在 36 节点 2406 容器中，确认 32 张卡空闲，使用部署目录所在文件系统有空间的短路径。下面的命令从本目录执行，依赖该节点已有权重、评测工具、跨任务锁文件及网卡配置。Base 和 AIME 串行执行，分别保存服务、客户端和 GPU 清理记录。
+在 36 节点 2406 容器中，确认 32 个逻辑 GPU（16 张物理卡）空闲，使用部署目录所在文件系统有空间的短路径。下面的命令从本目录执行，依赖该节点已有权重、评测工具、跨任务锁文件及网卡配置。Base 和 AIME 串行执行，分别保存服务、客户端和 GPU 清理记录。
 
 ```bash
 set -eu
@@ -53,6 +55,6 @@ AIME 只跑 1 轮，每题 1 次，30 道题，原始数据和评分工具来自
 ## 性能数据
 
 - 主矩阵有 15 个短文本点和 27 个长文本点。每个输入长度开始时对三端各清一次缓存。短文本输入 1024，BS 16、32、64、128、256，各测 3 轮。长文本输入 64000、75000、128000，每秒 2、4、6 个请求，每点 384 个正式请求，PD 和 P-only 使用按页对齐的共享前缀。PD、D-only 固定输出 1024，P-only 只返回首 token。
-- 64K D-only 每卡 BS 为 1、2、4、8，固定 16 个 rank，每档 1 轮预热和 3 轮正式测试。3.25 为模拟期望，保留每轮 verify 次数和实测接受长度。
+- 64K D-only 每 rank BS 为 1、2、4、8，固定 16 个 rank，每档 1 轮预热和 3 轮正式测试。3.25 为模拟期望，保留每轮 verify 次数和实测接受长度。
 - 历史 Base 为 16K 分块、DSPARK 5+1、模拟接受 4、P 开 HiCache。硬件环境、代码和配置的变化同时存在，比较仅反映整套部署。
 - 复算时在原始输出目录保留客户端的事件和并发日志，依次运行 benchkit/donly_client/summarize_fixed_bs.py、benchkit/bench/s1_report.py 和 benchkit/compare.py，第一个脚本传入输出目录下的 fixed 目录，后两个传入整个输出目录。
