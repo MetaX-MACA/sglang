@@ -72,7 +72,8 @@ async def main(out):
                     data=run_cell(out/"long",env,role,length,rate,profile.COUNT,manifest)
                     (case/"matrix-result.json").write_text(json.dumps(data,indent=2))
                     done(key)
-    assert len(status["completed"]) == (19 if plan == "short" else 46)
+    completed = [k for k in status["completed"] if k.startswith(plan + "/")]
+    assert len(set(completed)) == (19 if plan == "short" else 27)
     print(plan, "completed", flush=True)
 
 

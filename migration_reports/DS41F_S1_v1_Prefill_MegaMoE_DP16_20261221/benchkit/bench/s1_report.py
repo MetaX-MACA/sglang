@@ -7,6 +7,8 @@ import statistics as st
 import sys
 
 out=Path(sys.argv[1]).resolve()
+phase = sys.argv[2] if len(sys.argv) > 2 else "all"
+assert phase in ("short", "long", "all")
 root=Path(__file__).resolve().parents[1]
 modes=("p-only","d-only","pd")
 def read(p):
@@ -71,8 +73,16 @@ for mode in modes:
                 input_tps=v["input_throughput"],uncached_input_tps=v["input_throughput"]*(1-ratio) if ratio is not None else None,
                 output_tps=v["output_throughput"],cache_ratio=ratio,exact_prefix_requests=ncache,
                 accept_length=v.get("measured_accept_length")))
-if len(short)!=15 or len(long)!=27:
-    raise SystemExit(f"Matrix not complete: {len(short)} short and {len(long)} long cells")
-f=events(out/"flush-cache.jsonl")
-assert len(f)==12 and all(e["status"]==200 for e in f)
-write_csv("short-rounds.csv",rounds);write_csv("short.csv",short);write_csv("long.csv",long)
+if phase in ("short", "all"):
+    if len(short) != 15:
+        raise SystemExit(f"Expected 15 short cells, got {len(short)}")
+    write_csv("short-rounds.csv", rounds)
+    write_csv("short.csv", short)
+if phase in ("long", "all"):
+    if len(long) != 27:
+        raise SystemExit(f"Expected 27 long cells, got {len(long)}")
+    write_csv("long.csv", long)
+f = events(out / "flush-cache.jsonl")
+assert all(e["status"] == 200 for e in f)
+if phase == "all":
+    assert len(f) == 12

@@ -1,0 +1,131 @@
+"""CPU checks for the 2406 2P1D profiles and the EP16 build matrix."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+KIT = ROOT / "migration_reports/DS41F_S1_v1_Prefill_MegaMoE_DP16_20261221/benchkit"
+
+
+def plan(worker, phase, *, fused=True):
+    d = worker == "decode"
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        for name in ("python", "extra", "plugin", "mesh"):
+            (base / name).mkdir()
+        (base / "runtime.json").write_text(json.dumps({"role": "both", "fused": fused}))
+        env = dict(BASE_PHASE=phase, MXMESH_DIR=str(base / "mesh"), MODEL_PATH="model")
+        args = [
+            str(KIT / "serve.py"),
+            tmp,
+            "d" if d else "p",
+            str(base / worker),
+            "--worker",
+            worker,
+            "--dry-run",
+        ]
+        stdout = io.StringIO()
+        with (
+            patch.dict(os.environ, env),
+            patch.object(sys, "argv", args),
+            patch("subprocess.check_output", return_value="{}"),
+            contextlib.redirect_stdout(stdout),
+        ):
+            runpy.run_path(args[0], run_name="__main__")
+        return json.loads(stdout.getvalue())
+
+
+class TestProfiles(unittest.TestCase):
+    def test_real_pd(self):
+        for phase in ("short", "long", "aime"):
+            devices = []
+            for role in ("p1", "p2", "decode"):
+                launch = plan(role, phase)
+                env, args = launch["env"], launch["cmd"]
+                devices.extend(map(int, env["MACA_VISIBLE_DEVICES"].split(",")))
+                self.assertEqual(env["MACA_EXT_DIRECT_DISPATCH"], "1")
+                self.assertIn("--speculative-num-draft-tokens=4", args)
+                self.assertNotIn("--disable-overlap-schedule", args)
+                if phase == "aime":
+                    self.assertFalse(
+                        any(k.startswith("SGLANG_SIMULATE_ACC") for k in env)
+                    )
+                else:
+                    self.assertEqual(env["SGLANG_SIMULATE_ACC_LEN"], "3.25")
+                if role == "decode":
+                    self.assertEqual(env["DS41_C600U_EP16"], "1")
+                    self.assertEqual(env["SGLANG_PLUGINS"], "")
+                    self.assertIn("--attn-dp-size=16", args)
+                    self.assertNotIn("PYTORCH_ALLOC_CONF", env)
+                    mem = {"aime": "0.65", "short": "0.72", "long": "0.85"}[phase]
+                    self.assertIn(f"--mem-fraction-static={mem}", args)
+                else:
+                    self.assertEqual(env["SGLANG_PLUGINS"], "ds41_c600u_prefill")
+                    self.assertEqual(env["DS41_CP8_KEEP_PACKED_SHORT"], "1")
+                    self.assertEqual(env["DS41_CP8_IDLE_JOIN_MS"], "0")
+                    self.assertIn("--chunked-prefill-size=32768", args)
+                    self.assertIn("--max-prefill-tokens=32768", args)
+            self.assertEqual(sorted(devices), list(range(32)))
+
+    def test_base_stays_native(self):
+        for role in ("decode", "p1"):
+            env = plan(role, "short", fused=False)["env"]
+            self.assertEqual(env["SGLANG_PLUGINS"], "")
+            self.assertNotIn("DS41_C600U_EP16", env)
+
+    def test_fixed_bs(self):
+        cmd = plan("decode", "fixed")["cmd"]
+        self.assertIn("--max-running-requests=128", cmd)
+        self.assertIn("--cuda-graph-max-bs-decode=8", cmd)
+
+    def test_ep16_relay_build_flags(self):
+        build = ROOT / "python/sglang/srt/layers/moe/c600u_ep16/build.py"
+        compile_kernel = runpy.run_path(str(build))["build_kernel"]
+        env = "DS41_EP16_MX_RELAY"
+        flag = "-DDS41_EP16_MX_RELAY=1"
+
+        def capture(argv, *, cwd, check):
+            self.assertTrue(check)
+            (Path(cwd) / argv[argv.index("-o") + 1]).touch()
+
+        with (
+            patch("subprocess.run", side_effect=capture) as compiler,
+            patch.dict(os.environ),
+        ):
+            for kind, rows in (
+                ("small", 4),
+                ("small12", 8),
+                ("large", 0),
+                ("large", 16),
+                ("large", 32),
+                ("large", 64),
+                ("large", 128),
+                ("large", 512),
+            ):
+                for value in (None, "0", "1"):
+                    if value is None:
+                        os.environ.pop(env, None)
+                    else:
+                        os.environ[env] = value
+                    with (
+                        self.subTest(kind=kind, rows=rows, switch=value),
+                        tempfile.TemporaryDirectory() as d,
+                    ):
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            compile_kernel(kind, 168, Path(d), rows)
+                        args = compiler.call_args.args[0]
+                        self.assertEqual(flag in args, value == "1" and kind == "large")
+            os.environ[env] = "auto"
+            with (
+                self.assertRaisesRegex(ValueError, env),
+                tempfile.TemporaryDirectory() as d,
+            ):
+                compile_kernel("large", 168, Path(d))

@@ -39,25 +39,47 @@ def main():
     parser.add_argument("run", type=Path, help="New output directory")
     parser.add_argument("--model-path", default=WEIGHTS)
     parser.add_argument("--port", type=int, default=28702)
-    parser.add_argument("--worker", choices=("p1", "p2", "decode"), required=True)
+    parser.add_argument("--worker", "--aime-role", choices=("p1", "p2", "decode"), required=True)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if (args.role == "d") != (args.worker == "decode"):
         parser.error("Worker and role mismatch")
     phase = os.environ["BASE_PHASE"]
-    if phase not in ("short", "long", "fixed"):
-        parser.error("Choose short, long or fixed")
+    if phase not in ("short", "long", "fixed", "aime"):
+        parser.error("Choose short, long, fixed or aime")
     args.chunk = 32768
     profile = json.loads((HERE / "profile.json").read_text())[args.role]
     devices, hcas = profile["gpus"], profile["hcas"]
     d = args.role == "d"
     work = args.run.resolve()
     root = args.runtime.resolve()
+    meta = json.loads((root / "runtime.json").read_text())
     paths = [root / name for name in ("python", "extra")]
     env = profile["env"]
+    if meta.get("fused"):
+        if d:
+            env["DS41_C600U_EP16"] = "1"
+        else:
+            paths.insert(0, root / "plugin")
+            env.update(
+                SGLANG_PLUGINS="ds41_c600u_prefill",
+                DS41_CP8_LOCAL_REPLAY="0",
+                DS41_CP8_KEEP_PACKED_SHORT="1",
+                DS41_CP8_IDLE_JOIN_MS="0",
+                DS41_CP8_BURST_GAP_MS="0",
+                DS41_PREFILL_AUDIT="0",
+            )
+    if phase == "aime":
+        for key in ("SGLANG_SIMULATE_ACC_LEN", "SGLANG_SIMULATE_ACC_METHOD"):
+            os.environ.pop(key, None)
+            env.pop(key, None)
+        env.pop("SGLANG_PD_FAKE_ENABLE_RADIX_CACHE", None)
+        env.pop("MX_ENABLE_DSV41_SKIP_INTERMEDIATE_CHUNK_TAIL", None)
     if d:
         mem, bs, limit, dispatch = (("0.72", 32, 512, 128) if phase == "short"
                                     else ("0.85", 8, 128, 128))
+        if phase == "aime":
+            mem, bs, limit = "0.65", 32, 512
         env["SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK"] = str(dispatch)
         profile["args"].extend([f"--mem-fraction-static={mem}",
                                 f"--max-running-requests={limit}",
@@ -76,7 +98,6 @@ def main():
         parser.error("Choose a non-privileged port below 64001")
     hca = work / "hca.json"
     visible = ",".join(map(str, devices))
-    meta = json.loads((root / "runtime.json").read_text())
     for package, expected in meta.get("image_packages", {}).items():
         if version(package) != expected:
             parser.error(f"{package} differs from the build environment")

@@ -18,7 +18,7 @@ import time
 from aime_server import IP, PORTS, http, router_ready
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOLS = ROOT / "aime_chat"
+TOOLS = Path(os.environ.get("AIME_TOOLS", ROOT / "aime_chat")).resolve()
 DATA = TOOLS / "eval/data/aime_2026.jsonl"
 FINGERPRINT = "904762d0e373e6489d1225ff5e2c4dfc94d2f87d4b06482deff268294b53a024"
 
