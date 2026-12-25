@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import statistics
 from pathlib import Path
 
 REFERENCE = (
@@ -18,6 +19,25 @@ def rows(path):
         return list(csv.DictReader(stream))
 
 
+def tps_key(mode):
+    return "input_tps" if mode == "p-only" else "output_tps"
+
+
+def short_rates(out):
+    rates = {}
+    for row in rows(out / "short-rounds.csv"):
+        key = row["mode"], row["bs"]
+        group = rates.setdefault(key, {})
+        rep = int(row["round"])
+        if rep in group or int(row["n"]) != int(row["bs"]):
+            raise ValueError(f"Invalid short round {key} / {rep}")
+        group[rep] = float(row[tps_key(row["mode"])])
+    for key, group in rates.items():
+        if sorted(group) != [1, 2, 3]:
+            raise ValueError(f"Missing short round {key}")
+    return {key: [r[1], r[2], r[3]] for key, r in rates.items()}
+
+
 def measurements(out, phase):
     if phase == "fixed":
         data = json.loads((out / "fixed/fixed-bs-summary.json").read_text())
@@ -26,13 +46,18 @@ def measurements(out, phase):
                 raise ValueError(f"Invalid fixed-BS measurement for BS {row['bs']}")
             yield "d-only", str(row["bs"]), row["requests"], row
     else:
+        by_case = short_rates(out) if phase == "short" else {}
         for row in rows(out / f"{phase}.csv"):
+            if phase == "short":
+                row["rates"] = by_case.pop((row["mode"], row["bs"]))
             point = (
                 row["bs"]
                 if phase == "short"
                 else f"{row['input_tokens']} / {row['rate']}"
             )
             yield row["mode"], point, int(row["n"]), row
+        if by_case:
+            raise ValueError(f"Unexpected short rounds: {list(by_case)}")
 
 
 def compare(out, phases):
@@ -51,7 +76,13 @@ def compare(out, phases):
         n, m = index.pop(key)
         if n != int(ref["requests"]):
             raise ValueError(f"Unexpected sample count {key}: {n}")
-        tps = float(m["input_tps" if ref["mode"] == "p-only" else "output_tps"])
+        tps = float(m[tps_key(ref["mode"])])
+        rates = m.get("rates", [])
+        if rates and (
+            not all(math.isfinite(v) and v > 0 for v in rates)
+            or not math.isclose(tps, statistics.mean(rates))
+        ):
+            raise ValueError(f"Throughput differs from round mean {key}")
         if not math.isfinite(tps) or tps <= 0:
             raise ValueError(f"Invalid throughput {key}")
         base, old = float(ref["tps_base2406"]), float(ref["tps_fusion"])
@@ -65,6 +96,18 @@ def compare(out, phases):
         )
         for k in ("ttft_ms", "p99_ttft_ms", "tpot_ms", "accept_length", "cache_ratio"):
             result[k] = round(float(m[k]), 5) if m.get(k) not in ("", None) else ""
+        for prefix, version in (("base", "base2406"), ("previous_fused", "fusion")):
+            for metric, column, scale in (
+                ("ttft_ms", "ttft_s", 1000),
+                ("p99_ttft_ms", "p99ttft_s", 1000),
+                ("tpot_ms", "tpot_ms", 1),
+            ):
+                value = ref[f"{column}_{version}"]
+                result[f"{prefix}_{metric}"] = (
+                    round(float(value) * scale, 5) if value else ""
+                )
+        for i in range(3):
+            result[f"round_{i + 1}_tps"] = round(rates[i], 2) if rates else ""
         results.append(result)
     if index or not results:
         raise ValueError(f"Unmatched workloads: {list(index)}")

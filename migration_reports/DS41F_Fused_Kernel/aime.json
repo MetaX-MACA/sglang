@@ -1,0 +1,45 @@
+{
+  "rounds": [
+    {
+      "round": 1,
+      "correct": 30,
+      "total": 30,
+      "truncated": 0
+    }
+  ],
+  "correct": 30,
+  "total": 30,
+  "mean_pass_at_1": 1.0,
+  "dataset_sha256": "904762d0e373e6489d1225ff5e2c4dfc94d2f87d4b06482deff268294b53a024",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "completion_tokens": {
+    "total": 227034,
+    "min": 1182,
+    "max": 36781,
+    "median": 5445.5
+  },
+  "finish": {
+    "stop": 30
+  },
+  "incorrect": [],
+  "effort": "max",
+  "samples_per_question": 1,
+  "speculative_decoding": "DSPARK 3+1, natural",
+  "loaded": {
+    "p1": {
+      "ranks": 8,
+      "flashmla": 8,
+      "moe": 0
+    },
+    "p2": {
+      "ranks": 8,
+      "flashmla": 8,
+      "moe": 0
+    },
+    "decode": {
+      "ranks": 16,
+      "ep16": 16,
+      "mxmesh": 16
+    }
+  }
+}
