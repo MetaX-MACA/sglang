@@ -71,6 +71,7 @@ from sglang.srt.speculative.spec_utils import (
     sample_simulated_acc_len,
     simulated_acc_len_generator,
 )
+from sglang.srt.layers.attention.c600u_decode import route as _c600u_mla
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
@@ -159,6 +160,9 @@ class TargetVerifyExecutor:
         self.target_worker = target_worker
         # candidate_max_seq_len_upper_bound only feeds the V4.1 candidate graphs.
         self._target_is_dsv41 = target_model_type(target_worker) == "deepseek_v41"
+        self._c600u_history = self._target_is_dsv41 and _c600u_mla.enabled_for(
+            model_runner
+        )
         self.gamma = int(gamma)
         self.verify_num_draft_tokens = verify_num_draft_tokens
         self.model_runner = model_runner
@@ -377,6 +381,10 @@ class TargetVerifyExecutor:
         verify_forward_batch, _ = verify_input.prepare_for_verify(
             batch, self.target_worker
         )
+        if self._c600u_history:
+            verify_forward_batch._mla_history = _c600u_mla.history(
+                batch.reqs, verify_forward_batch.batch_size, self.verify_num_draft_tokens
+            )
         record_stream_each((batch.input_ids, batch.out_cache_loc), fwd_stream)
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup

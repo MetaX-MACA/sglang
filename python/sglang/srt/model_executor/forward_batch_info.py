@@ -583,6 +583,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # True for synthetic capture batches; init_new snapshots real request ranges.
     # Running decode rows do not complete a prefill.
     contains_last_prefill_chunk: bool = True
+    cp8_full_window_ahead: bool = False
     # Per-request completion of an extend (including resumed/retracted prompts).
     # None for decode and synthetic capture batches. Running decode requests in
     # a mixed batch also end at a prediction boundary.
@@ -1214,6 +1215,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         ret.is_dsa = is_deepseek_dsa(model_runner.model_config.hf_config)
         ret.is_ds_compressed = is_deepseek_v4(model_runner.model_config.hf_config)
+        if (
+            ret.is_ds_compressed
+            and ret.forward_mode == ForwardMode.EXTEND
+            and not contains_last_prefill_chunk
+            and extend_is_final_cpu == [False]
+            and not return_hidden_states_before_norm
+            and get_server_return_hidden_states_mode() == CaptureHiddenMode.NULL
+        ):
+            from sglang.srt.plugins import prefill
+
+            if prefill.can_skip_tail is not None:
+                ret.cp8_full_window_ahead = prefill.can_skip_tail(
+                    batch, model_runner, get_parallel()
+                )
         ret.is_kimi_k3 = is_kimi_k3(model_runner.model_config.hf_config)
 
         if ret.forward_mode.is_idle():
@@ -2370,7 +2385,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                if logits_output.hidden_states is not None:
+                    logits_output.hidden_states = logits_output.hidden_states[:bs]
 
             if hasattr(self, "hidden_states_backup"):
                 self.spec_info.hidden_states = self.hidden_states_backup
@@ -2389,9 +2405,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if self._original_num_tokens is not None
                 else self.seq_lens_sum
             )
-            logits_output.next_token_logits = logits_output.next_token_logits[
-                :num_tokens
-            ]
+            # A middle CP8 chunk may write KV without emitting any logits.
+            # Keep the caller's row and position restoration above.
+            if logits_output.next_token_logits is not None:
+                logits_output.next_token_logits = logits_output.next_token_logits[
+                    :num_tokens
+                ]
             if logits_output.hidden_states is not None:
                 logits_output.hidden_states = logits_output.hidden_states[:num_tokens]
             if logits_output.mm_input_embeds is not None:

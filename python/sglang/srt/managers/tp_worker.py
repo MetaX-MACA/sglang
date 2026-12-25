@@ -780,7 +780,9 @@ class TpModelWorker(BaseTpWorker):
                 batch_result.delay_sample_func = sample_batch_func
                 return batch_result
 
-            if not forward_batch.is_prefill_only:
+            if not forward_batch.is_prefill_only and not getattr(
+                logits_output, "cp8_kv_only", False
+            ):
                 # For normal requests, sample the next token ids.
                 batch_result.next_token_ids = self.model_runner.sample(
                     logits_output, forward_batch

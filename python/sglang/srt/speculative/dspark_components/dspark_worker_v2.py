@@ -1008,7 +1008,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 draft_pool.set_swa_valid_from(
                     batch.req_pool_indices.index_select(0, placed_rows), valid_from
                 )
-        if getattr(logits_output, "skip_dspark_prefill_injection", False):
+        if logits_output.cp8_kv_only or logits_output.skip_dspark_prefill_injection:
             # The final chunk injects the real, recomputed SWA tail. Avoid
             # projecting or writing this intermediate chunk's placeholders.
             logits_output.hidden_states = None

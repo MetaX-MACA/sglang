@@ -1,0 +1,13 @@
+{
+  "score": {
+    "kernels/ops/attention/dsv4/index_logits.py": "5accecdd1eaf4252a07e43ed0ce3c7b1b7732e211518c091e2cdb03169268a3e",
+    "srt/layers/attention/dsv4/v41_indexer/full_topk.py": "c4fcb683806f8f3e335d8649c29faf7cbc5e9e5c5e4a6eac47d256086b9c3d82",
+    "srt/layers/attention/dsv4/v41_indexer/sparse_table.py": "f49f2461be971b018f1b65c47c8043942fa632be7701b29fdefcec83f6d67bf1"
+  },
+  "topk": {
+    "kernels/jit/csrc/deepseek_v4/topk_bf16_small.cuh": "f051e030eb544e78333d4c48776c9da338ba165d688aa0fb57c8911731d03456",
+    "kernels/jit/csrc/deepseek_v4/topk_v2.cuh": "e326e4c4b83dbce5e0eaa55256bcd796a8e6d71e80bd39a027b499a8dc84c957",
+    "kernels/jit/include/sgl_kernel/deepseek_v4/topk_impl.cuh": "1315e1c13202f2e8e3f05a3d944573d41f7a3d5136d731c8e6b26f38860ca35f",
+    "kernels/ops/attention/dsv4/topk.py": "6b8176413a57cb9a32020afa28b75507d2066cd42ef236f333c55ed83d266ab8"
+  }
+}

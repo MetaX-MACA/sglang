@@ -677,6 +677,17 @@ class DefaultModelLoader(BaseModelLoader):
             tuple(hf_weights_files),
         )
 
+        # Leave the full checkpoint list available for other users of this
+        # path, including the main model and weight reloads.
+        if (
+            use_safetensors
+            and os.getenv("DS41_DSPARK_MTP_SHARDS") == "1"
+            and self.load_config.load_format in (LoadFormat.AUTO, LoadFormat.SAFETENSORS)
+        ):
+            from sglang.srt.model_loader.dspark_shards import filter_draft_shards
+
+            hf_weights_files = filter_draft_shards(source, hf_weights_files)
+
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False

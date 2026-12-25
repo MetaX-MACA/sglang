@@ -4559,6 +4559,20 @@ class DeepseekV4Model(nn.Module):
                             positions=positions,
                             forward_batch=forward_batch,
                         )
+                        if (
+                            forward_batch.cp8_full_window_ahead
+                            and capture_dspark
+                            and not tail_in_graph
+                            and tail.cp_metadata is not None
+                            and self.late_layer_start == 20
+                            and self.end_layer == 40
+                            and not is_in_breakable_cuda_graph()
+                        ):
+                            # Keep the full last-source KV above. Only this
+                            # chunk's SWA tail, logits and auxiliary projection
+                            # have no readers. No tail state was entered.
+                            attn_backend.tail_source_kv_layer_id = None
+                            return None, None, None
                 # Decode reaches back at most SWA_WINDOW positions.
                 if tail_in_graph:
                     # Eager break: re-run at replay so the backend swaps onto the
@@ -5010,6 +5024,8 @@ class DeepseekV4Model(nn.Module):
                 capture_dspark,
                 dspark_aux_hidden_states,
             )
+            if hidden_states is None and forward_batch.cp8_full_window_ahead:
+                return None
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
             # disabled here (each layer self-contained), so no trailing hc_post.
@@ -5569,6 +5585,8 @@ class DeepseekV4ForCausalLM(
 
     def postprocess_cp_output(self, hidden_states, forward_batch):
         """Gather the model's output layout before logits and DSpark KV injection."""
+        if hidden_states is None and forward_batch.cp8_full_window_ahead:
+            return LogitsProcessorOutput(next_token_logits=None, cp8_kv_only=True)
         skip_dspark = self._should_skip_dspark_prefill_injection(forward_batch)
         if forward_batch.skip_late_layers_for_intermediate_chunk and (
             skip_dspark or not self.capture_aux_hidden_states

@@ -9,6 +9,7 @@ from typing import Any, Iterator, List, Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_budget_bytes,
     mqa_logits_needs_budget_check,
@@ -214,6 +215,16 @@ class PagedIndexerMetadata:
     )
 
     def __post_init__(self):
+        if (
+            self.compress_ratio in (1, 2)
+            and is_maca()
+            and dsv4_index_cache_kind().is_int8
+        ):
+            # MACA INT8 scores each verify token with its own causal length and
+            # page-table row. Use that layout for planning and for every layer.
+            self.rows_per_request = 1
+            self.deep_gemm_varlen = False
+
         torch_fp8_logits = (
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
             and get_dsv4_index_cache_type() != "bf16"

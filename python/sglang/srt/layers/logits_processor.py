@@ -307,6 +307,10 @@ class LogitsProcessorOutput:
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
 
+    # A CP8 intermediate chunk may publish KV only. No token or draft
+    # projection is consumed until the full SWA tail is recomputed.
+    cp8_kv_only: bool = False
+
     def own_customized_info(self) -> None:
         """Copy this forward's typed customized_info rows to the host.
 

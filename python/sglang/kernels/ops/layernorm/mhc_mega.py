@@ -120,6 +120,7 @@ def mhc_mega_boundary_maca(
     fused_quant=False,
     packed_quant=False,
     packed_size=None,
+    c600u_fp8=False,
 ):
     """MACA adapter for DeepGEMM's fused Mega-mHC pre/post boundary.
 
@@ -198,6 +199,14 @@ def mhc_mega_boundary_maca(
     if native_pack:
         optional_outputs["y_quant_pack"] = packed
 
+    if c600u_fp8:
+        from sglang.srt.layers.moe.c600u_ep16.mhc_input import allocate
+
+        handoff = allocate(normalized)
+        optional_outputs.update(y_fp8=handoff.values, y_gemm_sf=handoff.words)
+        # Preserve the v1 layer-boundary Tensor contract. The consumer can use
+        # these buffers only while it has this exact row layout.
+        normalized._c600u_fp8 = (handoff.values, handoff.words)
     deep_gemm.mega_mhc(
         x=x,
         residual=residual,

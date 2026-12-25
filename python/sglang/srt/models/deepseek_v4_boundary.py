@@ -214,6 +214,9 @@ class HcReadCall(HcRead):
             ),
             extend=mhc.is_local_extend(self.batch),
             maca_mega_ok=maca_mega_ok,
+            c600u_fp8=maca_mega_ok
+            and not self.attention
+            and getattr(self.layer.mlp, "use_c600u_megamoe", False),
         )
 
     def _after_post(self, residual, norm):

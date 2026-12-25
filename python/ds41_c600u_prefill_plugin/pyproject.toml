@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sglang-ds41-c600u-prefill"
+version = "0.3.3+s1.v1"
+description = "DeepSeek V4.1 Flash Prefill and optional Decode Indexer for C600U"
+requires-python = ">=3.10"
+dependencies = ["sglang"]
+
+[project.entry-points."sglang.srt.plugins"]
+ds41_c600u_prefill = "ds41_c600u_prefill.plugin:install"
+ds41_c600u_indexer = "ds41_c600u_prefill.indexer.plugin:install"
+
+[tool.setuptools.packages.find]
+include = ["ds41_c600u_prefill", "ds41_c600u_prefill.*"]
+
+[tool.setuptools.package-data]
+"ds41_c600u_prefill.indexer" = ["native.json", "*.cuh"]
+ds41_c600u_prefill = ["payload.json","moe/map4.json"]
+"ds41_c600u_prefill.attn.flashmla" = ["asm/*.s", "envelope.s.in", "kernels.json"]

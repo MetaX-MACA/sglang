@@ -283,6 +283,7 @@ class HcNextBoundary(NamedTuple):
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
     maca_mega_ok: bool = False
+    c600u_fp8: bool = False
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -323,6 +324,7 @@ def make_boundary(
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
     maca_mega_ok: bool = False,
+    c600u_fp8: bool = False,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -345,6 +347,7 @@ def make_boundary(
         mega_moe_input=mega_moe_input,
         extend=extend,
         maca_mega_ok=maca_mega_ok and maca_norm_ok,
+        c600u_fp8=c600u_fp8,
     )
 
 
@@ -856,6 +859,7 @@ def _post_fusion(
                 next_hc.cfg.sinkhorn_iters,
                 fused_quant=fused_quant,
                 packed_quant=packed_quant,
+                c600u_fp8=next.c600u_fp8 and not fused_quant,
                 packed_size=next_norm.packed_size if packed_quant else None,
             )
         )

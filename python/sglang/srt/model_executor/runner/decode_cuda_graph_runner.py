@@ -36,6 +36,9 @@ import torch
 import tqdm
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
+from sglang.srt.flashmla_diag import EP as _c600u_ep_probe
+from sglang.srt.flashmla_diag import ROUTES as _c600u_route_probe
+from sglang.srt.layers.attention.c600u_decode import route as _c600u_mla
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.dllm.config import DllmConfig
@@ -467,6 +470,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             ragged_verify_compact_graphs_enabled(self.model_runner.spec_algorithm)
             and (self.capture_forward_mode == ForwardMode.TARGET_VERIFY)
             and not self.model_runner.is_draft_worker
+        )
+        self._c600u_partial_graph = (
+            not self.model_runner.is_draft_worker
+            and not self.record_nolora_graph
+            and not self.ragged_verify_mode
+            and self.captured_req_width == 4
+            and _c600u_mla.enabled_for(self.model_runner)
         )
         self.capture_num_tokens: Optional[list[int]] = (
             self._build_ragged_verify_token_buckets()
@@ -1437,6 +1447,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                     variant_label,
                                     attention_variant,
                                 )
+                                # Preserve v1 attention and logits keys. A context-local
+                                # flag lets the backend specialize only the second graph.
+                                if self._c600u_partial_graph and 1 <= bs <= _c600u_mla.MAX_VERIFY_BS:
+                                    token = _c600u_mla.partial_capture.set(True)
+                                    try:
+                                        self.capture_one_shape(
+                                            bs, forward, _c600u_mla.SHORT, attention_variant
+                                        )
+                                    finally:
+                                        _c600u_mla.partial_capture.reset(token)
         _set_capture_attention_variant(None)
 
     def capture_one_shape(
@@ -2184,7 +2204,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 
-            output = self.backend.replay(self._replay_graph_key, forward_batch)
+            key = self._replay_graph_key
+            if self._c600u_partial_graph:
+                key = _c600u_mla.select(key, forward_batch)
+            output = self.backend.replay(key, forward_batch)
+            if _c600u_ep_probe:
+                from sglang.srt.layers.attention.c600u_decode.ep_observe import guard
+
+                guard(self, forward_batch)
+            if _c600u_route_probe and self._c600u_partial_graph:
+                from sglang.srt.layers.attention.c600u_decode.kernel import watch
+
+                watch()
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)

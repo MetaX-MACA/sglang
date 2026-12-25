@@ -252,9 +252,9 @@ def deep_gemm_fp4_paged_mqa_logits(
             q = q.flatten(0, 1).unsqueeze(1)
         sl = sl.reshape(-1, 1).contiguous()
         page_table = page_table.repeat_interleave(next_n, dim=0)
-        if backend == "triton":
-            # Unlike maca_c, Triton consumes the schedule. Its query cursors
-            # must refer to the flattened rows, including during graph replay.
+        if kind.is_int8 or backend == "triton":
+            # A grouped caller that changes layout also needs new row cursors.
+            # The SGLang MACA INT8 indexer already plans single-token rows.
             from deep_gemm import get_num_sms, get_paged_mqa_logits_metadata
 
             deep_gemm_metadata = get_paged_mqa_logits_metadata(

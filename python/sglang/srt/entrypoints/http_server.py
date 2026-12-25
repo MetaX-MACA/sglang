@@ -2344,6 +2344,8 @@ async def _send_disaggregation_warmup_requests(
     ssl_verify: Union[bool, str],
     timeout: int,
 ) -> List[int]:
+    from sglang.srt.plugins import prefill as _cp8_prefill
+
     ssl_context = (
         ssl_verify
         if isinstance(ssl_verify, bool)
@@ -2408,7 +2410,7 @@ async def _send_disaggregation_warmup_requests(
         codes = await asyncio.gather(
             *(send_request(session, rank) for rank in range(get_parallel().num_dp_ranks))
         )
-        if os.getenv("DS41_P_WARMUP") != "1" or any(c != 200 for c in codes):
+        if any(c != 200 for c in codes):
             return codes
         par = get_parallel()
         if (
@@ -2418,8 +2420,15 @@ async def _send_disaggregation_warmup_requests(
         ):
             return codes
         chunk = get_schedule().chunked_prefill_size
-        if chunk in (4096, 8192, 16384, 32768):
+        if _cp8_prefill.warmup_lengths is not None:
+            lengths = _cp8_prefill.warmup_lengths(
+                chunk, _global_state.tokenizer_manager.model_config.context_len
+            )
+        elif os.getenv("DS41_P_WARMUP") == "1" and chunk in (4096, 8192, 16384, 32768):
             lengths = dict.fromkeys((4096, 1024, 2051, chunk, 2 * chunk))
+        else:
+            return codes
+        if lengths:
             for seq, length in enumerate(lengths, 1):
                 status = await send_request(session, 0, length, seq)
                 if status != 200:

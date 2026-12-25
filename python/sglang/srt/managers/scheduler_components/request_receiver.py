@@ -46,6 +46,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     SchedulerStageMetricsRecorder,
     scheduler_stage_method,
 )
+from sglang.srt.plugins import prefill as _cp8_prefill
 from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_schedule
 from sglang.srt.utils import (
     broadcast_pyobj,
@@ -255,7 +256,9 @@ class SchedulerRequestReceiver:
                         break
                     recv_reqs.append(recv_req)
 
-                if _IDLE_JOIN_MS and recv_reqs:
+                if recv_reqs and _cp8_prefill.join_requests is not None:
+                    _cp8_prefill.join_requests(self, recv_reqs)
+                elif _IDLE_JOIN_MS and recv_reqs:
                     _join_idle_prefill(self, recv_reqs)
 
                 while True:

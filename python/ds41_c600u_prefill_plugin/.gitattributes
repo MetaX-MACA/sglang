@@ -1,0 +1,3 @@
+* text=auto eol=lf
+*.s -text
+*.s.in -text

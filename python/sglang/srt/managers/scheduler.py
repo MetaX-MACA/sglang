@@ -435,7 +435,7 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import async_d2h, async_h2d, is_confidential_compute, is_npu
+from sglang.srt.utils.device import async_d2h, async_h2d, is_confidential_compute, is_maca, is_npu
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import record_weight_version_events
@@ -1641,6 +1641,15 @@ class Scheduler(
         self.disagg_decode_transfer_queue = None
 
         self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
+        # Sleep on the host while waiting for the D2H result on C600U.
+        self._c600u_blocking_copy = (
+            os.environ.get("DS41_BLOCKING_COPY_DONE") == "1"
+            and self.disaggregation_mode == DisaggregationMode.DECODE
+            and is_maca()
+            and self.spec_algorithm.is_dspark()
+            and getattr(self.model_config.hf_config, "model_type", None)
+            in ("deepseek_v41", "deepseek_v41_text")
+        )
         self.transfer_backend = TransferBackend(
             get_disagg().disaggregation_transfer_backend
         )
@@ -5497,7 +5506,11 @@ class Scheduler(
                                 )
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
-                        batch_result.copy_done = self.device_module.Event()
+                        batch_result.copy_done = (
+                            self.device_module.Event(blocking=True)
+                            if self._c600u_blocking_copy
+                            else self.device_module.Event()
+                        )
                         if batch_result.delay_sample_func is None:
                             self._relay_forward_payload(
                                 batch, future_indices, batch_result

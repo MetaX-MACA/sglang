@@ -1120,33 +1120,48 @@ def invoke_fused_moe_kernel(
         and packed_mctlass_supported
     ):
         assert packed_mctlass_supported, "MXFP4 requires the MACA mctlass Python API"
-        gemm(
-            A.shape[0],
-            B.shape[1],
-            A.shape[1],
-            B.shape[0],
-            sorted_token_ids.shape[0],
-            top_k,
-            A,
-            B.view(dtype=torch.quint4x2),
-            C.view(-1, C.shape[-1]),
-            A_scale,
-            B_scale,
-            None,
-            topk_weights,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            mul_routed_weight,
-            filter_expert=filter_expert,
-            is_blockwise=True,
-            group_size=32,
-            is_scale_a_1d=is_fp4_experts,
-            is_scale_b_1d=is_fp4_experts,
-            scale_b_layout="n-major" if is_fp4_experts else "k-major",
-            is_scale_ue8m0=is_fp4_experts,
-            is_b_e2m1fp4x2=is_fp4_experts,
-        )
+        # S1 stores hierarchical W4A8 scales separately. Only this packed
+        # UE8M0 branch is compatible with the CP8 W13/W2 graph layouts.
+        from sglang.srt.plugins import prefill as _cp8_prefill
+
+        route = _cp8_prefill.projection
+        if not (
+            is_fp4_experts
+            and route is not None
+            and route.cur is not None
+            and route.launch(
+                gemm, A, B, C.view(-1, C.shape[-1]), B_scale, topk_weights, topk_ids,
+                sorted_token_ids, expert_ids, num_tokens_post_padded,
+                mul_routed_weight, top_k, config, filter_expert,
+            )
+        ):
+            gemm(
+                A.shape[0],
+                B.shape[1],
+                A.shape[1],
+                B.shape[0],
+                sorted_token_ids.shape[0],
+                top_k,
+                A,
+                B.view(dtype=torch.quint4x2),
+                C.view(-1, C.shape[-1]),
+                A_scale,
+                B_scale,
+                None,
+                topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                mul_routed_weight,
+                filter_expert=filter_expert,
+                is_blockwise=True,
+                group_size=32,
+                is_scale_a_1d=is_fp4_experts,
+                is_scale_b_1d=is_fp4_experts,
+                scale_b_layout="n-major" if is_fp4_experts else "k-major",
+                is_scale_ue8m0=is_fp4_experts,
+                is_b_e2m1fp4x2=is_fp4_experts,
+            )
     elif (
         (use_int8_w8a16 or use_int4_w4a16)
         and block_shape is not None

@@ -237,6 +237,7 @@ from sglang.srt.runtime_context import (
     LoRABatchLayout,
     attention_backends,
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_lora,
@@ -384,7 +385,7 @@ class DeepseekV2MLP(nn.Module):
         self._fused_clamp_use_fp8 = False
         self._use_mcoplib_silu_fp8 = False
         if is_maca() and envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get():
-            import mcoplib.sgl_kernel  # noqa: F401: registers torch.ops.sgl_kernel
+            import mcoplib.sgl_kernel  # noqa: F401  # registers torch.ops.sgl_kernel
 
             self._use_mcoplib_silu_fp8 = True
 
@@ -839,6 +840,31 @@ class DeepseekV2MoE(nn.Module):
         )
         self.routed_quant_stream = routed_quant_stream
         self.is_nextn = is_nextn
+        self.use_c600u_megamoe = False
+        if (
+            _is_maca
+            and is_deepseek_v4
+            and not is_nextn
+            and os.getenv("DS41_C600U_EP16") == "1"
+        ):
+            from sglang.srt.layers.moe.c600u_ep16.policy import supports_decode
+
+            self.use_c600u_megamoe = supports_decode(
+                config,
+                role=get_disagg().disaggregation_mode,
+                tp=self.tp_size,
+                dp=get_parallel().attn_dp_size,
+                ep=self.moe_ep_size,
+                is_draft=is_nextn,
+                mega_mhc=envs.MX_ENABLE_DSV41_MEGA_MHC.get(),
+                deep_ep=get_moe_a2a_backend().is_deepep(),
+                deep_gemm=get_moe_runner_backend().is_deep_gemm(),
+                fused_shared=self.num_fused_shared_experts,
+            )
+            if self.use_c600u_megamoe:
+                from sglang.srt.layers.moe.c600u_ep16.mhc_input import configure_producer
+
+                configure_producer()
         self.is_deepseek_v4 = is_deepseek_v4
         self.use_fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
 
@@ -1811,6 +1837,11 @@ class DeepseekV2MoE(nn.Module):
         forward_batch: ForwardBatch,
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if self.use_c600u_megamoe:
+            from sglang.srt.layers.moe.c600u_ep16.runtime import decode
+
+            return decode(self, hidden_states, forward_batch, input_ids_global)
+
         shared_output = None
         shared_event = None
         sbo_fusion_enabled = self._fuse_shared_experts_inside_sbo and not self.is_nextn

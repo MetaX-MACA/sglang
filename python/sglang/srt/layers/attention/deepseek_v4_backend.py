@@ -178,6 +178,9 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
+from sglang.srt.layers.attention.c600u_decode import route as _c600u_mla
+from sglang.srt.plugins import prefill as _cp8_prefill
+
 _is_cuda = is_cuda()
 _is_xpu = is_xpu()
 _is_maca = is_maca()
@@ -2040,6 +2043,9 @@ class DeepseekV4AttnBackend(
             not _is_cuda or self.online_c128_mtp.enabled()
         )
 
+        self._c600u_mla = (
+            _is_maca and self.is_dsv41 and _c600u_mla.enabled_for(model_runner)
+        )
         self.is_dspark_draft = model_runner.is_draft_worker and spec_alg.is_dspark()
         self.is_draft_runner = model_runner.is_draft_worker
         self._verify_mask = None
@@ -5503,6 +5509,22 @@ class DeepseekV4AttnBackend(
                 else:
                     flash_mla_with_kvcache = self._flash_mla_with_kvcache
 
+                if (
+                    _cp8_prefill.late_attention is not None
+                    and _is_maca
+                    and self.is_dsv41
+                    and self.forward_metadata.late_layer_tail is not None
+                    and compress_ratio == 1
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                ):
+                    result = _cp8_prefill.late_attention(
+                        self, forward_batch, compress_ratio, layer_id, q, swa_k_cache,
+                        swa_page_indices, swa_topk_lengths, extra_k_cache,
+                        extra_indices, extra_topk_lengths, attn_sink,
+                    )
+                    if result is not None:
+                        return result
+
                 flashmla_metadata = core_attn_metadata.get_flashmla_metadata(
                     compress_ratio
                 )
@@ -5522,6 +5544,12 @@ class DeepseekV4AttnBackend(
                         topk_length=swa_topk_lengths,
                         extra_indices=extra_indices,
                         extra_topk_length=extra_topk_lengths,
+                    )
+                if self._c600u_mla and forward_batch.forward_mode.is_target_verify():
+                    from sglang.srt.layers.attention.c600u_decode.kernel import bind
+
+                    flash_mla_with_kvcache = bind(
+                        self, layer_id, forward_batch, compress_ratio, flash_mla_with_kvcache
                     )
                 maca_valid_kwargs = {}
                 if (

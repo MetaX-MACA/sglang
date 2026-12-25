@@ -764,6 +764,10 @@ class ModelRunner:
                 model=self.model, model_config=self.model_config
             )
         prepare_moe_topk(model=self.model, model_config=self.model_config)
+        from sglang.srt.plugins import prefill as _cp8_prefill
+
+        if _cp8_prefill.prewarm is not None:
+            _cp8_prefill.prewarm(self)
         self.maybe_warmup_bf16_gemms()
 
         self.maybe_init_dwdp()
