@@ -21,7 +21,7 @@ bash "$kit/build.sh" "$work"
 bash "$kit/check_gpu.sh" "$work/runtime" "$work/check" all
 ```
 
-- `single` 使用逻辑 GPU 0，校验插件挂接、CP8 FlashMLA 采样结果与 FP32 参考、可选 INT8 评分和 TopK 的图回放。构建时如提供匹配的 `DECODE_ISA_ARCHIVE`，还会校验可选 Decode FlashMLA。
+- `single` 使用逻辑 GPU 0，校验插件挂接、CP8 FlashMLA 采样结果与 FP32 参考、INT8 Score4 和 Top-K 的图回放。两个 Indexer 测试进程均同时开启两项插件开关。构建时如提供匹配的 `DECODE_ISA_ARCHIVE`，还会校验可选 Decode FlashMLA。
 - `ep16` 使用部署配置的 16 个 Decode rank。加载第 20 层，在每 rank BS 1、2、4、8、16、32、64、128 下检查目标验证与单 token 路径。验证使用 4 行/请求。CPU W4A8 参考使用相同门控输入比对 128 个 rank 输出。
 - `all` 依次执行以上两组。原始张量、回放记录和设备状态只写入工作目录。请和服务分时运行。
 

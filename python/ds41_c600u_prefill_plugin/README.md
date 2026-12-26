@@ -1,19 +1,19 @@
 # DeepSeek V4.1 Flash · C600U 插件 0.3.3+s1.v1
 
 本包提供 CP8 Prefill 与可选的 Decode Indexer 两个独立入口。完整构建、2P1D 部署、
-AIME 和性能对比见[MACA 3.11 复测说明](../../migration_reports/DS41F_Fused_Kernel/README.md)。
+AIME 和性能结果见[MACA 3.11 复测说明](../../migration_reports/DS41F_Fused_Kernel/README.md)。
 设备校验见[算子测试](../../test/c600u_ep16/README.md)。
 
 ## 构建
 
 在新镜像的仓库根目录中执行。以下命令会用镜像中的 MACA 和 cu-bridge
-从源码编译四个设备库，将包安装到新目录。不要复用旧 wheel 的二进制文件。
+从源码编译 Prefill 设备库和 INT8 评分库，将包安装到新目录。不要复用旧 wheel 的二进制文件。
 
 ```bash
 pkg=python/ds41_c600u_prefill_plugin
 (cd "$pkg" && sha256sum -c plugin.sha256)
 out=$(mktemp -d)
-python3 -B "$pkg/build-wheel.py" --out "$out/wheel"
+python3 -B "$pkg/build-wheel.py" --build-int8-score --out "$out/wheel"
 python3 -B -m pip install --no-index --no-deps --no-compile --target "$out/plugin" "$out"/wheel/*.whl
 export PYTHONPATH="$out/plugin:$PWD/python"
 source "$pkg/enable-prefill.sh"
@@ -22,7 +22,7 @@ source "$pkg/enable-prefill.sh"
 在已经分配的空闲卡上可以用 `python3 "$pkg/verify-hooks.py" scheduler` 和
 `python3 "$pkg/verify-hooks.py" server` 检查插件注册。部分 MACA 依赖在
 import 时就查询设备架构。Prefill 进程只选择 `ds41_c600u_prefill`。
-默认 Decode 进程保持 `SGLANG_PLUGINS=`，不加载本包的算子。
+2406 融合测试脚本会为 Decode 进程单独选择 `ds41_c600u_indexer`。
 
 ## Decode Indexer
 
@@ -30,11 +30,12 @@ import 时就查询设备架构。Prefill 进程只选择 `ds41_c600u_prefill`�
 新算子、适配代码和 JIT 头文件统一放在 `ds41_c600u_prefill/indexer/`。
 不修改、覆盖或在启动时重写 `python/sglang` 中的实现和签名。
 
-- `build-wheel.py --build-int8-score` 将可选 INT8 评分库编译到 wheel 的
+- `build-wheel.py --build-int8-score` 将 INT8 评分库编译到 wheel 的
   `indexer/` 子目录。TopK 的两个 JIT 头文件随默认 wheel 发布。
-- 2406 主矩阵沿用原生 Decode Indexer。单独启用插件时，在 D 进程指定
-  `SGLANG_PLUGINS=ds41_c600u_indexer`，再按需设置
-  `DS41_S1_INT8_SCORE=1` 和 `DS41_S1_INDEX_TOPK=1`。两项可独立开启。
+- 2406 融合测试默认同时启用 INT8 Score4 和 Top-K。手动部署时，确保 D 进程
+  能导入已安装的 wheel，并设置 `SGLANG_PLUGINS=ds41_c600u_indexer`、
+  `SGLANG_DSV4_INDEX_CACHE_TYPE=int8`、`SGLANG_TOPK_V2_MODE=1`、
+  `DS41_S1_INT8_SCORE=1` 和 `DS41_S1_INDEX_TOPK=1`。
   切换配置前重启对应的进程，避免沿用先前捕获的计算图。
 - 评分路径只接管 MACA INT8 验证请求中满足布局条件的行。FullTopK 和
   SparseTable 共用同一个验证范围，包括分块调用。多个位置可以共享读页，

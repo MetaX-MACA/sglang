@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 KIT = ROOT / "migration_reports/DS41F_S1_v1_Prefill_MegaMoE_DP16_20261221/benchkit"
 
 
-def plan(worker, phase, *, fused=True, indexer="native"):
+def plan(worker, phase, *, fused=True, indexer=None):
     d = worker == "decode"
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -23,7 +23,6 @@ def plan(worker, phase, *, fused=True, indexer="native"):
             (base / name).mkdir()
         (base / "runtime.json").write_text(json.dumps({"role": "both", "fused": fused}))
         env = dict(BASE_PHASE=phase, MXMESH_DIR=str(base / "mesh"), MODEL_PATH="model")
-        env["DS41_BENCH_INDEXER"] = indexer
         args = [
             str(KIT / "serve.py"),
             tmp,
@@ -40,6 +39,10 @@ def plan(worker, phase, *, fused=True, indexer="native"):
             patch("subprocess.check_output", return_value="{}"),
             contextlib.redirect_stdout(stdout),
         ):
+            if indexer is None:
+                os.environ.pop("DS41_BENCH_INDEXER", None)
+            else:
+                os.environ["DS41_BENCH_INDEXER"] = indexer
             runpy.run_path(args[0], run_name="__main__")
         return json.loads(stdout.getvalue())
 
@@ -63,7 +66,7 @@ class TestProfiles(unittest.TestCase):
                     self.assertEqual(env["SGLANG_SIMULATE_ACC_LEN"], "3.25")
                 if role == "decode":
                     self.assertEqual(env["DS41_C600U_EP16"], "1")
-                    self.assertEqual(env["SGLANG_PLUGINS"], "")
+                    self.assertEqual(env["SGLANG_PLUGINS"], "ds41_c600u_indexer")
                     self.assertIn("--attn-dp-size=16", args)
                     self.assertNotIn("PYTORCH_ALLOC_CONF", env)
                     mem = {"aime": "0.65", "short": "0.72", "long": "0.85"}[phase]
@@ -76,25 +79,59 @@ class TestProfiles(unittest.TestCase):
                     self.assertIn("--max-prefill-tokens=32768", args)
             self.assertEqual(sorted(devices), list(range(32)))
 
-    def test_score4_and_topk_only_on_fused_decode(self):
+    def test_default_score4_and_topk_only_on_fused_decode(self):
         for phase in ("aime", "short", "long", "fixed"):
-            env = plan("decode", phase, indexer="score4_topk")["env"]
+            env = plan("decode", phase)["env"]
             self.assertEqual(env["SGLANG_PLUGINS"], "ds41_c600u_indexer")
             self.assertEqual(env["SGLANG_DSV4_INDEX_CACHE_TYPE"], "int8")
             self.assertEqual(env["DS41_C600U_EP16"], "1")
             self.assertEqual(env["DS41_S1_INT8_SCORE"], "1")
             self.assertEqual(env["DS41_S1_INDEX_TOPK"], "1")
             self.assertEqual(env["SGLANG_TOPK_V2_MODE"], "1")
+            self.assertEqual(env["DS41_INDEXER_AUDIT"], "1")
             self.assertEqual(
                 Path(env["PYTHONPATH"].split(os.pathsep)[1]).name, "plugin"
             )
         for worker, fused in (("p1", True), ("p2", True), ("decode", False)):
-            env = plan(worker, "short", fused=fused, indexer="score4_topk")["env"]
+            env = plan(worker, "short", fused=fused)["env"]
             self.assertNotIn("DS41_S1_INT8_SCORE", env)
             self.assertNotIn("DS41_S1_INDEX_TOPK", env)
             self.assertEqual(
                 env["SGLANG_PLUGINS"], "ds41_c600u_prefill" if fused else ""
             )
+
+    def test_report_requires_both_plugins_on_every_rank(self):
+        script = ROOT / "migration_reports/DS41F_Fused_Kernel/compare.py"
+        require_indexer = runpy.run_path(str(script))["require_indexer"]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            service = out / "service-fixed"
+            (service / "decode").mkdir(parents=True)
+            launch = service / "decode/launch.json"
+            record = service / "kernels.json"
+            counts = dict(
+                ranks=16,
+                score4_library=16,
+                score4_dispatch=16,
+                topk_paged=16,
+                topk_bf16=16,
+            )
+            record.write_text(json.dumps({"decode": counts}))
+            launch.write_text(json.dumps(plan("decode", "fixed", indexer="native")))
+            with self.assertRaises(ValueError):
+                require_indexer(out, "fixed")
+            launch.write_text(json.dumps(plan("decode", "fixed")))
+            require_indexer(out, "fixed")
+            for key in ("score4_dispatch", "topk_paged", "topk_bf16"):
+                record.write_text(json.dumps({"decode": {**counts, key: 15}}))
+                with self.assertRaises(ValueError):
+                    require_indexer(out, "fixed")
+
+    def test_explicit_native_worker(self):
+        env = plan("decode", "short", indexer="native")["env"]
+        self.assertEqual(env["SGLANG_PLUGINS"], "")
+        self.assertNotIn("DS41_S1_INT8_SCORE", env)
+        self.assertNotIn("DS41_S1_INDEX_TOPK", env)
 
     def test_base_stays_native(self):
         for role in ("decode", "p1"):

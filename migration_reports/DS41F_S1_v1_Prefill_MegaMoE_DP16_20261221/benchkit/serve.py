@@ -59,7 +59,7 @@ def main():
     if meta.get("fused"):
         if d:
             env["DS41_C600U_EP16"] = "1"
-            indexer = os.environ.get("DS41_BENCH_INDEXER", "native")
+            indexer = os.environ.get("DS41_BENCH_INDEXER", "score4_topk")
             if indexer not in ("native", "score4_topk"):
                 parser.error("DS41_BENCH_INDEXER must be native or score4_topk")
             if indexer == "score4_topk":

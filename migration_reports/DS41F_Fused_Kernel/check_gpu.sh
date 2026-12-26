@@ -30,8 +30,9 @@ if [[ $which_tests != ep16 ]]; then
     (
         export SGLANG_PLUGINS=ds41_c600u_indexer SGLANG_DSV4_INDEX_CACHE_TYPE=int8
         export SGLANG_TOPK_V2_MODE=1
-        DS41_S1_INT8_SCORE=1 DS41_S1_INDEX_TOPK=0 python3 -Bu "$kit/check_int8_score.py"
-        DS41_S1_INT8_SCORE=0 DS41_S1_INDEX_TOPK=1 python3 -Bu "$kit/check_index_topk.py"
+        export DS41_S1_INT8_SCORE=1 DS41_S1_INDEX_TOPK=1
+        python3 -Bu "$kit/check_int8_score.py"
+        python3 -Bu "$kit/check_index_topk.py"
     )
     if [[ -d $runtime/extra/ds41_c600u_isa ]]; then
         DS41_C600U_DECODE_MLA=1 python3 -Bu "$kit/check_decode_attention.py" --all-sizes

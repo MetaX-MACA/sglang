@@ -13,10 +13,10 @@
   "dataset_sha256": "904762d0e373e6489d1225ff5e2c4dfc94d2f87d4b06482deff268294b53a024",
   "model": "DeepSeek-V4.1-Flash-1214",
   "completion_tokens": {
-    "total": 227034,
-    "min": 1182,
-    "max": 36781,
-    "median": 5445.5
+    "total": 250565,
+    "min": 991,
+    "max": 66789,
+    "median": 5803.5
   },
   "finish": {
     "stop": 30
@@ -39,7 +39,15 @@
     "decode": {
       "ranks": 16,
       "ep16": 16,
-      "mxmesh": 16
+      "mxmesh": 16,
+      "topk_paged": 16,
+      "topk_bf16": 16,
+      "score4_library": 16,
+      "score4_dispatch": 16
     }
+  },
+  "max_prefill_tokens_per_batch": {
+    "p1": 2424,
+    "p2": 2202
   }
 }

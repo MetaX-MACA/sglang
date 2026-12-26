@@ -15,6 +15,8 @@ case "$phase" in
     *) exit 2 ;;
 esac
 unset DS41_C600U_EP16 DS41_PREFILL_MX_RELAY DS41_S1_INT8_SCORE DS41_S1_INDEX_TOPK
+# Set plugin flags on the Decode worker only. Keep Prefill and the router isolated.
+export DS41_BENCH_INDEXER=score4_topk
 export BASE_PHASE="$phase" PYTHONPATH="$runtime/python:$runtime/extra"
 export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 ulimit -n 65536

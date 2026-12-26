@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 import re
 
@@ -20,31 +19,27 @@ def snapshot(service, runtime, role):
         or not args["runtime"]["fused"]
     ):
         raise ValueError(f"Unexpected runtime for {role}")
-    indexer = d and os.getenv("DS41_BENCH_INDEXER", "native") == "score4_topk"
     if d:
         assert env["DS41_C600U_EP16"] == "1"
         paths = dict(
             ep16=str(runtime / "python/sglang/srt/layers/moe/c600u_ep16/_build") + "/",
             mxmesh=env["MXMESH_DIR"] + "/mxmesh_cpp.",
         )
-        if indexer:
-            expected = {
-                "SGLANG_PLUGINS": "ds41_c600u_indexer",
-                "DS41_S1_INT8_SCORE": "1",
-                "DS41_S1_INDEX_TOPK": "1",
-                "SGLANG_DSV4_INDEX_CACHE_TYPE": "int8",
-                "SGLANG_TOPK_V2_MODE": "1",
-                "DS41_INDEXER_AUDIT": "1",
-            }
-            if any(env.get(k) != v for k, v in expected.items()):
-                raise RuntimeError("Incomplete Score4 and Top-K configuration")
-            paths["topk_paged"] = (
-                "sgl_kernel_jit_ds41_c600u_indexer_paged_false_mode1.so"
-            )
-            paths["topk_bf16"] = "sgl_kernel_jit_ds41_c600u_indexer_bf16_false.so"
-            paths["score4_library"] = str(
-                runtime / "plugin/ds41_c600u_prefill/indexer/libc600u_int8_score.so"
-            )
+        expected = {
+            "SGLANG_PLUGINS": "ds41_c600u_indexer",
+            "DS41_S1_INT8_SCORE": "1",
+            "DS41_S1_INDEX_TOPK": "1",
+            "SGLANG_DSV4_INDEX_CACHE_TYPE": "int8",
+            "SGLANG_TOPK_V2_MODE": "1",
+            "DS41_INDEXER_AUDIT": "1",
+        }
+        if any(env.get(k) != v for k, v in expected.items()):
+            raise RuntimeError("Incomplete Score4 and Top-K configuration")
+        paths["topk_paged"] = "sgl_kernel_jit_ds41_c600u_indexer_paged_false_mode1.so"
+        paths["topk_bf16"] = "sgl_kernel_jit_ds41_c600u_indexer_bf16_false.so"
+        paths["score4_library"] = str(
+            runtime / "plugin/ds41_c600u_prefill/indexer/libc600u_int8_score.so"
+        )
         pattern = rb" DP(\d+) TP\d+ EP\d+ PID(\d+)\]"
     else:
         assert env["SGLANG_PLUGINS"] == "ds41_c600u_prefill"
@@ -56,7 +51,7 @@ def snapshot(service, runtime, role):
     with (service / f"{role}.log").open("rb") as stream:
         workers = set(re.findall(pattern, stream.read(16 * 1024 * 1024)))
     counts = dict.fromkeys(paths, 0)
-    if indexer:
+    if d:
         # Multiple ranks can write their markers on the same line.
         marker = re.compile(rb"C600U Score4 dispatched pid=(\d+) rows=\d+")
         with (service / "decode.log").open("rb") as stream:
@@ -71,7 +66,7 @@ def snapshot(service, runtime, role):
             raise RuntimeError(f"Duplicate rank for {role}")
         ranks.add(rank)
         maps = (proc / "maps").read_text()
-        if indexer:
+        if d:
             counts["score4_dispatch"] += int(pid in dispatched)
         for key, prefix in paths.items():
             counts[key] += int(prefix in maps)
