@@ -1,6 +1,6 @@
 # DS41F · MACA 3.11 融合算子复测
 
-[测试结果](RESULTS.md) · [46 点性能数据](comparison.csv) · [AIME 成绩](aime.json) · [进程核验](kernels.json) · [算子测试](../../test/c600u_ep16/README.md)
+[测试结果](RESULTS.md) · [46 点 Base 对照](comparison.csv) · [AIME 成绩](aime.json) · [进程核验](kernels.json) · [算子测试](../../test/c600u_ep16/README.md)
 
 **融合测试默认在 Decode 端同时启用新版 INT8 Score4 和 Top-K。** 直接运行下列命令即可。P1、P2 只加载 `ds41_c600u_prefill`。
 
@@ -36,7 +36,7 @@ bash "$kit/bench.sh" "$rt" "$work/perf" all
 | `DS41_INDEXER_AUDIT` | `1` |
 
 - [check_kernels.py](check_kernels.py) 在自动测试结束、服务退出前核验 16 个 Decode rank 的 Score4 首次成功分发及分页和 BF16 两种 Top-K 动态库映射，写入各阶段的 `service-*/kernels.json`。
-- [compare.py](compare.py) 读取本轮启动配置、核验记录和各阶段测量数据。插件配置或 rank 覆盖不完整时停止汇总。完整矩阵生成 `$work/perf/comparison-all.csv`，包含各点吞吐、延迟和分轮数据。
+- [compare.py](compare.py) 读取本轮启动配置、核验记录和各阶段测量数据。插件配置或 rank 覆盖不完整时停止汇总。完整矩阵生成 `$work/perf/comparison-all.csv`，按负载与 2406 Base 归档（快照 `0215776cc0`）配对，包含两组吞吐、延迟、变化率和逐轮数据。归档来源和统计口径见[报告](RESULTS.md#base-对照口径)。
 - [check_gpu.sh](check_gpu.sh) 在两个 Indexer 数值测试中都同时开启 Score4 和 Top-K，分别校验评分和筛选结果。
 
 ### 手工部署和依赖

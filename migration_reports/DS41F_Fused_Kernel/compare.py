@@ -1,4 +1,4 @@
-"""Summarize validated 2406 runs with both Score4 and Top-K enabled."""
+"""Compare verified Score4 + Top-K measurements with the archived 2406 Base run."""
 
 import argparse
 import csv
@@ -7,6 +7,11 @@ import math
 import statistics
 from pathlib import Path
 
+BASE = (
+    Path(__file__).resolve().parents[1]
+    / "DS41F_S1_v1_Prefill_MegaMoE_DP16_20261221"
+    / "base"
+)
 MODES = ("pd", "p-only", "d-only")
 
 
@@ -77,7 +82,7 @@ def short_rates(out):
 
 def measurements(out, phase):
     if phase == "fixed":
-        data = json.loads((out / "fixed/fixed-bs-summary.json").read_text())
+        data = json.loads((out / "fixed-bs-summary.json").read_text())
         for row in data:
             if row["errors"] or row["incomplete"] or len(row["rates"]) != 3:
                 raise ValueError(f"Invalid fixed-BS measurement for BS {row['bs']}")
@@ -97,36 +102,57 @@ def measurements(out, phase):
             raise ValueError(f"Unexpected short rounds: {list(by_case)}")
 
 
+def validated(out, phase):
+    index = {}
+    for mode, point, n, row in measurements(out, phase):
+        if (mode, point) in index:
+            raise ValueError(f"Duplicate {phase} cell {mode} {point} in {out}")
+        index[mode, point] = n, row
+    result = {}
+    for mode, point, expected, _ in workloads(phase):
+        key = phase, mode, point
+        n, row = index.pop((mode, point), (None, None))
+        if n != expected:
+            raise ValueError(f"Unexpected sample count {key} in {out}: {n}")
+        tps = float(row[tps_key(mode)])
+        rates = row.get("rates", [])
+        if rates and (
+            not all(math.isfinite(v) and v > 0 for v in rates)
+            or not math.isclose(tps, statistics.mean(rates))
+        ):
+            raise ValueError(f"Throughput differs from round mean {key} in {out}")
+        if not math.isfinite(tps) or tps <= 0:
+            raise ValueError(f"Invalid throughput {key} in {out}")
+        result[mode, point] = row
+    if index:
+        raise ValueError(f"Unmatched {phase} workloads in {out}: {list(index)}")
+    return result
+
+
+def change(current, base):
+    return round(100 * (current / base - 1), 2)
+
+
 def compare(out, phases):
     results = []
     for phase in phases:
         require_indexer(out, phase)
-        index = {}
-        for mode, point, n, row in measurements(out, phase):
-            if (mode, point) in index:
-                raise ValueError(f"Duplicate {phase} cell {mode} {point}")
-            index[mode, point] = n, row
-        for mode, point, expected, metric in workloads(phase):
-            key = phase, mode, point
-            n, m = index.pop((mode, point), (None, None))
-            if n != expected:
-                raise ValueError(f"Unexpected sample count {key}: {n}")
-            tps = float(m[tps_key(mode)])
-            rates = m.get("rates", [])
-            if rates and (
-                not all(math.isfinite(v) and v > 0 for v in rates)
-                or not math.isclose(tps, statistics.mean(rates))
-            ):
-                raise ValueError(f"Throughput differs from round mean {key}")
-            if not math.isfinite(tps) or tps <= 0:
-                raise ValueError(f"Invalid throughput {key}")
+        # The published Base summaries are flat. Live fixed-BS output has its own directory.
+        live = validated(out / "fixed" if phase == "fixed" else out, phase)
+        archive = validated(BASE, phase)
+        for mode, point, n, metric in workloads(phase):
+            current, base = live[mode, point], archive[mode, point]
+            tps = float(current[tps_key(mode)])
+            baseline = float(base[tps_key(mode)])
             result = dict(
                 size=phase,
                 mode=mode,
                 point=point,
                 requests=n,
                 metric=metric,
+                base_tps=round(baseline, 2),
                 current_tps=round(tps, 2),
+                vs_base_pct=change(tps, baseline),
             )
             for k in (
                 "ttft_ms",
@@ -135,12 +161,23 @@ def compare(out, phases):
                 "accept_length",
                 "cache_ratio",
             ):
-                result[k] = round(float(m[k]), 5) if m.get(k) not in ("", None) else ""
-            for i in range(3):
-                result[f"round_{i + 1}_tps"] = round(rates[i], 2) if rates else ""
+                for prefix, row in (("base_", base), ("", current)):
+                    value = row.get(k)
+                    result[prefix + k] = (
+                        round(float(value), 5) if value not in (None, "") else ""
+                    )
+                if k.endswith("_ms"):
+                    result[k[:-3] + "_vs_base_pct"] = (
+                        change(float(current[k]), float(base[k]))
+                        if result[k] != "" and result["base_" + k]
+                        else ""
+                    )
+            for prefix, row in (("base_", base), ("", current)):
+                for i in range(3):
+                    result[f"{prefix}round_{i + 1}_tps"] = (
+                        round(row["rates"][i], 2) if row.get("rates") else ""
+                    )
             results.append(result)
-        if index:
-            raise ValueError(f"Unmatched {phase} workloads: {list(index)}")
     return results
 
 
