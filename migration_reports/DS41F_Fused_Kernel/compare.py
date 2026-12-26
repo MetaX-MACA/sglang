@@ -114,13 +114,53 @@ def compare(out, phases):
     return results
 
 
+def add_indexer_control(results, path, phases):
+    """Pair the same MACA branch with its previously recorded native Indexer."""
+
+    def key(row):
+        return tuple(row[k] for k in ("size", "mode", "point", "requests", "metric"))
+
+    native = {}
+    for row in rows(path):
+        if row["size"] in phases:
+            if key(row) in native:
+                raise ValueError(f"Duplicate native Indexer cell {key(row)}")
+            native[key(row)] = row
+    for row in results:
+        control = native.pop(key(row))
+        baseline = float(control["current_tps"])
+        if not math.isfinite(baseline) or baseline <= 0:
+            raise ValueError(f"Invalid native Indexer throughput {key(row)}")
+        row["native_indexer_tps"] = baseline
+        row["vs_native_indexer_pct"] = round(
+            100 * (row["current_tps"] / baseline - 1), 2
+        )
+        for col in (
+            "ttft_ms",
+            "p99_ttft_ms",
+            "tpot_ms",
+            "accept_length",
+            "round_1_tps",
+            "round_2_tps",
+            "round_3_tps",
+        ):
+            row["native_indexer_" + col] = control[col]
+    if native:
+        raise ValueError(f"Unmatched native Indexer cells: {list(native)}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("phase", choices=("short", "long", "fixed", "all"))
+    parser.add_argument(
+        "--native-indexer", type=Path, help="Previous native Indexer comparison CSV"
+    )
     args = parser.parse_args()
     phases = ["short", "long", "fixed"] if args.phase == "all" else [args.phase]
     results = compare(args.out, phases)
+    if args.native_indexer:
+        add_indexer_control(results, args.native_indexer, phases)
     dest = args.out / f"comparison-{args.phase}.csv"
     with dest.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(

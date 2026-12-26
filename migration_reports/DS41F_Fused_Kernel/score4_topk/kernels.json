@@ -1,0 +1,88 @@
+{
+  "runtime_commit": "77e4f101051709996f57d19ebe20078fe34b470f",
+  "decode_env": {
+    "SGLANG_PLUGINS": "ds41_c600u_indexer",
+    "DS41_S1_INT8_SCORE": "1",
+    "DS41_S1_INDEX_TOPK": "1",
+    "SGLANG_DSV4_INDEX_CACHE_TYPE": "int8",
+    "SGLANG_TOPK_V2_MODE": "1",
+    "DS41_C600U_EP16": "1",
+    "DS41_INDEXER_AUDIT": "1"
+  },
+  "phases": {
+    "aime": {
+      "p1": {
+        "ranks": 8,
+        "flashmla": 8,
+        "moe": 0
+      },
+      "p2": {
+        "ranks": 8,
+        "flashmla": 8,
+        "moe": 0
+      },
+      "decode": {
+        "ranks": 16,
+        "ep16": 16,
+        "mxmesh": 16,
+        "topk_paged": 16,
+        "topk_bf16": 16,
+        "score4_library": 16,
+        "score4_dispatch": 16
+      }
+    },
+    "short": {
+      "p1": {
+        "ranks": 8,
+        "flashmla": 8,
+        "moe": 8
+      },
+      "p2": {
+        "ranks": 8,
+        "flashmla": 8,
+        "moe": 8
+      },
+      "decode": {
+        "ranks": 16,
+        "ep16": 16,
+        "mxmesh": 16,
+        "topk_paged": 16,
+        "topk_bf16": 16,
+        "score4_library": 16,
+        "score4_dispatch": 16
+      }
+    },
+    "long": {
+      "p1": {
+        "ranks": 8,
+        "flashmla": 8,
+        "moe": 8
+      },
+      "p2": {
+        "ranks": 8,
+        "flashmla": 8,
+        "moe": 8
+      },
+      "decode": {
+        "ranks": 16,
+        "ep16": 16,
+        "mxmesh": 16,
+        "topk_paged": 16,
+        "topk_bf16": 16,
+        "score4_library": 16,
+        "score4_dispatch": 16
+      }
+    },
+    "fixed": {
+      "decode": {
+        "ranks": 16,
+        "ep16": 16,
+        "mxmesh": 16,
+        "topk_paged": 16,
+        "topk_bf16": 16,
+        "score4_library": 16,
+        "score4_dispatch": 16
+      }
+    }
+  }
+}
