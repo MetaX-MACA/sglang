@@ -37,6 +37,7 @@ bash "$kit/bench.sh" "$rt" "$work/perf" all
 
 - [check_kernels.py](check_kernels.py) 在自动测试结束、服务退出前核验 16 个 Decode rank 的 Score4 首次成功分发及分页和 BF16 两种 Top-K 动态库映射，写入各阶段的 `service-*/kernels.json`。
 - [compare.py](compare.py) 读取本轮启动配置、核验记录和各阶段测量数据。插件配置或 rank 覆盖不完整时停止汇总。完整矩阵生成 `$work/perf/comparison-all.csv`，按负载与 2406 Base 归档（快照 `0215776cc0`）配对，包含两组吞吐、延迟、变化率和逐轮数据。归档来源和统计口径见[报告](RESULTS.md#base-对照口径)。
+- 真实 PD 另从 `client_events.jsonl` 及各轮事件文件计算在途并发，从短文本 `metadata.json` 和长文本 `matrix-result.json` 读取 Decode 采样统计。脚本将结果与 [2406 Base 逐轮记录](base-pd-concurrency.csv) 配对，输出[平均并发数和最高并发数](RESULTS.md#平均并发数和最高并发数)。只汇总已有测试时，保留 `short/pd` 和 `long/pd` 下的请求明细及元数据。
 - [check_gpu.sh](check_gpu.sh) 在两个 Indexer 数值测试中都同时开启 Score4 和 Top-K，分别校验评分和筛选结果。
 
 ### 手工部署和依赖

@@ -127,6 +127,50 @@ class TestProfiles(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     require_indexer(out, "fixed")
 
+    def test_pd_concurrency(self):
+        compare = runpy.run_path(
+            str(ROOT / "migration_reports/DS41F_Fused_Kernel/compare.py")
+        )
+        metrics = dict(
+            formal_window_seconds=3,
+            d_running_request_seconds=4,
+            d_running_peak=2,
+            d_sample_errors=0,
+            d_incomplete_rank_samples=0,
+            d_samples=6,
+        )
+        # A completion and a simultaneous start keep the peak at two.
+        events = [
+            {"event": "end", "warmup": True},
+            {"event": "start", "warmup": False},
+            *[
+                dict(event="end", warmup=False, success=True, start=a, end=b)
+                for a, b in [(0, 2), (0, 1), (1, 3)]
+            ],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            path.write_text("".join(json.dumps(e) + "\n" for e in events))
+            window = compare["pd_window"](path, metrics, 3, short=False)
+            with self.assertRaises(ValueError):
+                compare["pd_window"](path, metrics, 4, short=False)
+            metrics["d_incomplete_rank_samples"] = 1
+            with self.assertRaises(ValueError):
+                compare["pd_window"](path, metrics, 3, short=False)
+        other = dict(
+            requests=3,
+            formal_seconds=1,
+            client_request_seconds=3,
+            client_peak=3,
+            d_request_seconds=1,
+            d_peak=1,
+        )
+        self.assertEqual(window["client_peak"], 2)
+        self.assertEqual(
+            compare["pd_concurrency"]([window, other], 6),
+            dict(client_mean=2.0, client_peak=3, d_mean=1.25, d_peak=2),
+        )
+
     def test_explicit_native_worker(self):
         env = plan("decode", "short", indexer="native")["env"]
         self.assertEqual(env["SGLANG_PLUGINS"], "")

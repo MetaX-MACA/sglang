@@ -129,12 +129,100 @@ def validated(out, phase):
     return result
 
 
+def pd_window(path, metrics, expected, *, short):
+    """Summarize client overlap and sampled Decode activity over the same window."""
+    with path.open() as stream:
+        events = [json.loads(line) for line in stream]
+    if short:
+        spans = [(e["start_monotonic"], e["end_monotonic"]) for e in events]
+    else:
+        spans = [
+            (e["start"], e["end"])
+            for e in events
+            if e["event"] == "end" and not e["warmup"] and e["success"]
+        ]
+    if len(spans) != expected or any(not start < end for start, end in spans):
+        raise ValueError(f"Invalid PD request intervals in {path}")
+
+    # Half-open intervals: process completions before starts at the same time.
+    changes = [(start, 1) for start, _ in spans] + [(end, -1) for _, end in spans]
+    active = peak = 0
+    for _, delta in sorted(changes):
+        active += delta
+        peak = max(peak, active)
+    if (
+        metrics["d_sample_errors"]
+        or metrics["d_incomplete_rank_samples"]
+        or not metrics["d_samples"]
+    ):
+        raise ValueError(f"Incomplete Decode samples for {path}")
+    return dict(
+        requests=expected,
+        formal_seconds=metrics["formal_window_seconds"],
+        client_request_seconds=sum(end - start for start, end in spans),
+        client_peak=peak,
+        d_request_seconds=metrics["d_running_request_seconds"],
+        d_peak=int(metrics["d_running_peak"]),
+    )
+
+
+def pd_windows(out, phase, point):
+    if phase == "short":
+        case = out / "short/pd/results" / f"pd_bs{point}"
+        reps = json.loads((case / "metadata.json").read_bytes())["repetitions"]
+        reps.sort(key=lambda rep: rep["repeat"])
+        if [rep["repeat"] for rep in reps] != [1, 2, 3]:
+            raise ValueError(f"Invalid PD rounds in {case}")
+        for rep in reps:
+            yield pd_window(
+                case / rep["client_events_file"],
+                rep["d_concurrency"],
+                int(point),
+                short=True,
+            )
+    else:
+        length, rate = point.split(" / ")
+        case = out / "long/pd" / f"in{length}_out1024_r{rate}"
+        metrics = json.loads((case / "matrix-result.json").read_bytes())
+        yield pd_window(
+            out / "long" / metrics["raw_dir"] / "client_events.jsonl",
+            metrics,
+            384,
+            short=False,
+        )
+
+
+def pd_concurrency(windows, expected):
+    """Weight round means by formal duration and keep the largest observed peak."""
+    windows = list(windows)
+    if sum(int(w["requests"]) for w in windows) != expected:
+        raise ValueError(f"Expected PD windows covering {expected} requests")
+    seconds = sum(float(w["formal_seconds"]) for w in windows)
+    result = {}
+    for side in ("client", "d"):
+        total = sum(float(w[f"{side}_request_seconds"]) for w in windows)
+        peak = max(int(w[f"{side}_peak"]) for w in windows)
+        if not (seconds > 0 and 0 <= total <= seconds * peak and 0 < peak <= expected):
+            raise ValueError(f"Invalid {side} concurrency for {expected} requests")
+        result[f"{side}_mean"] = round(total / seconds, 5)
+        result[f"{side}_peak"] = peak
+    return result
+
+
 def change(current, base):
     return round(100 * (current / base - 1), 2)
 
 
 def compare(out, phases):
     results = []
+    base_windows = {}
+    if "short" in phases or "long" in phases:
+        for row in rows(Path(__file__).with_name("base-pd-concurrency.csv")):
+            key = row["size"], row["point"]
+            group = base_windows.setdefault(key, [])
+            if int(row["round"]) != len(group) + 1:
+                raise ValueError(f"Unexpected Base PD round for {key}")
+            group.append(row)
     for phase in phases:
         require_indexer(out, phase)
         # The published Base summaries are flat. Live fixed-BS output has its own directory.
@@ -177,6 +265,12 @@ def compare(out, phases):
                     result[f"{prefix}round_{i + 1}_tps"] = (
                         round(row["rates"][i], 2) if row.get("rates") else ""
                     )
+            if mode == "pd":
+                base.update(pd_concurrency(base_windows[phase, point], n))
+                current.update(pd_concurrency(pd_windows(out, phase, point), n))
+            for name in ("client_mean", "client_peak", "d_mean", "d_peak"):
+                result["base_" + name] = base.get(name, "")
+                result[name] = current.get(name, "")
             results.append(result)
     return results
 
