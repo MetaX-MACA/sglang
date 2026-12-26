@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 KIT = ROOT / "migration_reports/DS41F_S1_v1_Prefill_MegaMoE_DP16_20261221/benchkit"
 
 
-def plan(worker, phase, *, fused=True):
+def plan(worker, phase, *, fused=True, indexer="native"):
     d = worker == "decode"
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -23,6 +23,7 @@ def plan(worker, phase, *, fused=True):
             (base / name).mkdir()
         (base / "runtime.json").write_text(json.dumps({"role": "both", "fused": fused}))
         env = dict(BASE_PHASE=phase, MXMESH_DIR=str(base / "mesh"), MODEL_PATH="model")
+        env["DS41_BENCH_INDEXER"] = indexer
         args = [
             str(KIT / "serve.py"),
             tmp,
@@ -74,6 +75,26 @@ class TestProfiles(unittest.TestCase):
                     self.assertIn("--chunked-prefill-size=32768", args)
                     self.assertIn("--max-prefill-tokens=32768", args)
             self.assertEqual(sorted(devices), list(range(32)))
+
+    def test_score4_and_topk_only_on_fused_decode(self):
+        for phase in ("aime", "short", "long", "fixed"):
+            env = plan("decode", phase, indexer="score4_topk")["env"]
+            self.assertEqual(env["SGLANG_PLUGINS"], "ds41_c600u_indexer")
+            self.assertEqual(env["SGLANG_DSV4_INDEX_CACHE_TYPE"], "int8")
+            self.assertEqual(env["DS41_C600U_EP16"], "1")
+            self.assertEqual(env["DS41_S1_INT8_SCORE"], "1")
+            self.assertEqual(env["DS41_S1_INDEX_TOPK"], "1")
+            self.assertEqual(env["SGLANG_TOPK_V2_MODE"], "1")
+            self.assertEqual(
+                Path(env["PYTHONPATH"].split(os.pathsep)[1]).name, "plugin"
+            )
+        for worker, fused in (("p1", True), ("p2", True), ("decode", False)):
+            env = plan(worker, "short", fused=fused, indexer="score4_topk")["env"]
+            self.assertNotIn("DS41_S1_INT8_SCORE", env)
+            self.assertNotIn("DS41_S1_INDEX_TOPK", env)
+            self.assertEqual(
+                env["SGLANG_PLUGINS"], "ds41_c600u_prefill" if fused else ""
+            )
 
     def test_base_stays_native(self):
         for role in ("decode", "p1"):

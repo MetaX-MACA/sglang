@@ -59,6 +59,19 @@ def main():
     if meta.get("fused"):
         if d:
             env["DS41_C600U_EP16"] = "1"
+            indexer = os.environ.get("DS41_BENCH_INDEXER", "native")
+            if indexer not in ("native", "score4_topk"):
+                parser.error("DS41_BENCH_INDEXER must be native or score4_topk")
+            if indexer == "score4_topk":
+                paths.insert(0, root / "plugin")
+                env.update(
+                    SGLANG_PLUGINS="ds41_c600u_indexer",
+                    SGLANG_DSV4_INDEX_CACHE_TYPE="int8",
+                    SGLANG_TOPK_V2_MODE="1",
+                    DS41_S1_INT8_SCORE="1",
+                    DS41_S1_INDEX_TOPK="1",
+                    DS41_INDEXER_AUDIT="1",
+                )
         else:
             paths.insert(0, root / "plugin")
             env.update(

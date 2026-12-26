@@ -1,12 +1,14 @@
 """Keep DSPARK verification scoped to the current Decode invocation."""
 
 from contextvars import ContextVar
+import os
 
 import torch
 from sglang.kernels.ops.attention.dsv4 import index_logits as native
 
 from . import c600u_int8_score
 
+_audit_first_score = os.getenv("DS41_INDEXER_AUDIT") == "1"
 _verifying = ContextVar("ds41_c600u_indexer_verify", default=False)
 
 
@@ -80,7 +82,7 @@ def paged_logits(
                 pages = page_table
                 if group > 1:
                     pages = pages.repeat_interleave(group, dim=0)
-                return c600u_int8_score.int8_paged_mqa_logits(
+                result = c600u_int8_score.int8_paged_mqa_logits(
                     query,
                     k_cache,
                     w,
@@ -89,6 +91,15 @@ def paged_logits(
                     deep_gemm_metadata,
                     max_seq_len,
                 )
+                # This also runs at graph capture. Never count this as a replay.
+                global _audit_first_score
+                if _audit_first_score:
+                    print(
+                        f"C600U Score4 dispatched pid={os.getpid()} rows={rows}",
+                        flush=True,
+                    )
+                    _audit_first_score = False
+                return result
     return original(
         q,
         k_cache,
