@@ -81,7 +81,7 @@ async def trial(s,bs,rep,target_limit):
 
 async def main():
     cfg=json.loads((out/'service/decode.server_info.json').read_bytes());cfg=cfg.get('server_args',cfg)
-    env=json.loads((out/'service/decode.environment.json').read_bytes())
+    env=json.loads((out/'service/decode/launch.json').read_bytes())['env']
     assert (cfg['attn_dp_size'],cfg['tp_size'],cfg['ep_size'],cfg['context_length'],cfg['speculative_num_draft_tokens'],
             cfg['speculative_dspark_block_size'],cfg['disaggregation_mode'],cfg['kv_cache_dtype'])==(DP,DP,DP,131072,4,3,'decode','fp8_e4m3')
     assert env['SGLANG_SIMULATE_ACC_LEN']=='3.25' and env['SGLANG_SIMULATE_ACC_METHOD']=='match-expected' and cfg['disable_radix_cache']
@@ -99,6 +99,17 @@ async def main():
             print('START',bs,'per-rank running limit',lim,flush=True)
             for rep in ([1] if bs>lim else range(4)):
                 result=await trial(s,bs,rep,lim)
+                # Preserve incomplete windows, never select rounds by their speed.
+                if "DS41_DONLY_100K_CAP" in os.environ and bs <= lim:
+                    for attempt in (1, 2):
+                        if result["fixed"] or result["errors"]:
+                            break
+                        path = out / "results" / f"bs{bs}-r{rep}"
+                        path.rename(path.with_name(f"{path.name}-no-window-{attempt}"))
+                        print("Retrying missing plateau", bs, rep, attempt, flush=True)
+                        result = await trial(s, bs, rep, lim)
+                    if not result["fixed"]:
+                        raise RuntimeError(f"Invalid BS {bs} round {rep}: {result['reason']}")
                 if rep==0 and not result['fixed'] and not result['errors']:
                     break
                 if result['errors']:

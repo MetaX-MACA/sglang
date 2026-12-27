@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="500" viewBox="0 0 1080 500" role="img">
+  <title>100K D-only 实测与 950DT 图上参考值，每物理卡吞吐</title>
+  <desc>相同每 rank BS 的四档对照。C600U 融合版本相对 Base 提升从 18.06% 到 24.75%。</desc>
+  <rect x="0" y="0" width="1080" height="500" rx="0" fill="#ffffff" />
+  <text x="29" y="39" font-size="24" font-weight="700" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#193044">100K D-only   /   每物理卡吞吐</text>
+  <text x="375" y="39" font-size="19" font-weight="500" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#536575">tok/s</text>
+  <rect x="502" y="24" width="19" height="13" rx="2" fill="#435e88" />
+  <text x="530" y="37" font-size="17" font-weight="500" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#193044">C600U Base</text>
+  <rect x="677" y="24" width="19" height="13" rx="2" fill="#00796e" />
+  <text x="705" y="37" font-size="17" font-weight="500" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#193044">C600U 融合</text>
+  <rect x="850" y="24" width="19" height="13" rx="2" fill="#ba7126" />
+  <text x="878" y="37" font-size="17" font-weight="500" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#193044">950DT 图上参考</text>
+  <rect x="25" y="60" width="1030" height="38" rx="4" fill="#eff3f7" />
+  <text x="77" y="85" font-size="16" font-weight="600" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#536575">BS/rank</text>
+  <text x="981" y="85" font-size="16" font-weight="600" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#536575">融合较 Base</text>
+  <rect x="143.0" y="98" width="1" height="354" rx="0" fill="#dce3ea" />
+  <text x="143.0" y="85" font-size="16" font-weight="500" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#536575">0</text>
+  <rect x="307.0" y="98" width="1" height="354" rx="0" fill="#dce3ea" />
+  <text x="307.0" y="85" font-size="16" font-weight="500" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#536575">2,000</text>
+  <rect x="471.0" y="98" width="1" height="354" rx="0" fill="#dce3ea" />
+  <text x="471.0" y="85" font-size="16" font-weight="500" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#536575">4,000</text>
+  <rect x="635.0" y="98" width="1" height="354" rx="0" fill="#dce3ea" />
+  <text x="635.0" y="85" font-size="16" font-weight="500" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#536575">6,000</text>
+  <rect x="799.0" y="98" width="1" height="354" rx="0" fill="#dce3ea" />
+  <text x="799.0" y="85" font-size="16" font-weight="500" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#536575">8,000</text>
+  <text x="77" y="152" font-size="21" font-weight="700" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#193044">8</text>
+  <rect x="143" y="115" width="73.92" height="12" rx="2" fill="#435e88" />
+  <text x="226.92" y="127" font-size="17" font-weight="600" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#435e88">901.50</text>
+  <rect x="143" y="138" width="89.8" height="12" rx="2" fill="#00796e" />
+  <text x="242.8" y="150" font-size="17" font-weight="600" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#00796e">1,095.10</text>
+  <rect x="143" y="161" width="217.63" height="12" rx="2" fill="#ba7126" />
+  <text x="370.63" y="173" font-size="17" font-weight="600" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#ba7126">2,654</text>
+  <text x="981" y="152" font-size="21" font-weight="700" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#00796e">+21.48%</text>
+  <rect x="25" y="186" width="1030" height="1" rx="0" fill="#dde5eb" />
+  <text x="77" y="240" font-size="21" font-weight="700" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#193044">16</text>
+  <rect x="143" y="203" width="104.53" height="12" rx="2" fill="#435e88" />
+  <text x="257.53" y="215" font-size="17" font-weight="600" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#435e88">1,274.79</text>
+  <rect x="143" y="226" width="123.41" height="12" rx="2" fill="#00796e" />
+  <text x="276.41" y="238" font-size="17" font-weight="600" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#00796e">1,505.05</text>
+  <rect x="143" y="249" width="383.76" height="12" rx="2" fill="#ba7126" />
+  <text x="536.76" y="261" font-size="17" font-weight="600" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#ba7126">≈4,680</text>
+  <text x="981" y="240" font-size="21" font-weight="700" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#00796e">+18.06%</text>
+  <rect x="25" y="274" width="1030" height="1" rx="0" fill="#dde5eb" />
+  <text x="77" y="328" font-size="21" font-weight="700" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#193044">32</text>
+  <rect x="143" y="291" width="124.54" height="12" rx="2" fill="#435e88" />
+  <text x="277.54" y="303" font-size="17" font-weight="600" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#435e88">1,518.84</text>
+  <rect x="143" y="314" width="153.45" height="12" rx="2" fill="#00796e" />
+  <text x="306.45" y="326" font-size="17" font-weight="600" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#00796e">1,871.30</text>
+  <rect x="143" y="337" width="552.68" height="12" rx="2" fill="#ba7126" />
+  <text x="705.68" y="349" font-size="17" font-weight="600" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#ba7126">≈6,740</text>
+  <text x="981" y="328" font-size="21" font-weight="700" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#00796e">+23.21%</text>
+  <rect x="25" y="362" width="1030" height="1" rx="0" fill="#dde5eb" />
+  <text x="77" y="416" font-size="21" font-weight="700" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#193044">64</text>
+  <rect x="143" y="379" width="137.46" height="12" rx="2" fill="#435e88" />
+  <text x="290.46" y="391" font-size="17" font-weight="600" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#435e88">1,676.33</text>
+  <rect x="143" y="402" width="171.47" height="12" rx="2" fill="#00796e" />
+  <text x="324.47" y="414" font-size="17" font-weight="600" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#00796e">2,091.15</text>
+  <rect x="143" y="425" width="684.7" height="12" rx="2" fill="#ba7126" />
+  <text x="837.7" y="437" font-size="17" font-weight="600" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#ba7126">≈8,350</text>
+  <text x="981" y="416" font-size="21" font-weight="700" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#00796e">+24.75%</text>
+  <rect x="25" y="450" width="1030" height="1" rx="0" fill="#dde5eb" />
+  <text x="29" y="481" font-size="16" font-weight="500" text-anchor="start" font-family="'Segoe UI','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#536575">相同 BS/rank  ·  C600U DP16 每物理卡 2 个 rank，950DT DP64 每物理卡 1 个 rank。</text>
+</svg>

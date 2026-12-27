@@ -17,6 +17,7 @@ async def main(out):
     root = Path(__file__).resolve().parents[1]
     plan = sys.argv[2]
     assert plan in ("short", "long")
+    modes = ("pd", "d-only") if "--skip-p-only" in sys.argv[3:] else ("pd", "p-only", "d-only")
     service = out / ("service-" + plan)
     actual = json.loads((service / "decode/launch.json").read_text())["env"]
     assert actual["SGLANG_SIMULATE_ACC_METHOD"] == "match-expected" and float(actual["SGLANG_SIMULATE_ACC_LEN"]) == 3.25
@@ -45,7 +46,7 @@ async def main(out):
                 await flush_for_input_length(session,out/"flush-cache.jsonl","s1",length)
                 status["flushed"].append(length); save()
             if length == 1024:
-                for mode in ("pd","p-only","d-only"):
+                for mode in modes:
                     for warm,groups in [(True,([128,256] if mode=="d-only" else [16])),(False,[16,32,64,128,256])]:
                         for bs in groups:
                             phase="warmup" if warm else "results"
@@ -61,7 +62,7 @@ async def main(out):
                                 subprocess.run(cmd,env=dict(env,S1_LENGTH_FLUSHED="1024"),stdout=stream,stderr=subprocess.STDOUT,check=True)
                             done(key)
                 continue
-            for role in ("pd","p-only","d-only"):
+            for role in modes:
                 for rate in profile.RATES:
                     key=f"long/{length}/{role}/{rate}"
                     if key in status["completed"]: continue
@@ -73,7 +74,7 @@ async def main(out):
                     (case/"matrix-result.json").write_text(json.dumps(data,indent=2))
                     done(key)
     completed = [k for k in status["completed"] if k.startswith(plan + "/")]
-    assert len(set(completed)) == (19 if plan == "short" else 27)
+    assert len(set(completed)) == (6 * len(modes) + 1 if plan == "short" else 9 * len(modes))
     print(plan, "completed", flush=True)
 
 

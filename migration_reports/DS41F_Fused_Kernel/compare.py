@@ -1,4 +1,4 @@
-"""Compare verified Score4 + Top-K measurements with the archived 2406 Base run."""
+"""Compare verified Score4 + Top-K measurements with the matching 2406 Base workloads."""
 
 import argparse
 import csv
@@ -6,6 +6,8 @@ import json
 import math
 import statistics
 from pathlib import Path
+
+from p_only import ROUNDS, cases, prefix_size
 
 BASE = (
     Path(__file__).resolve().parents[1]
@@ -15,14 +17,19 @@ BASE = (
 MODES = ("pd", "p-only", "d-only")
 
 
-def workloads(phase):
+def workloads(phase, modes=MODES):
     """Yield mode, point, formal request count and throughput metric in report order."""
     if phase == "fixed":
         for bs in (1, 2, 4, 8):
             yield "d-only", str(bs), 16 * bs * 3, "steady_output_tok_s"
         return
-    for mode in MODES:
-        metric = "logical_input_tok_s" if mode == "p-only" else "output_tok_s"
+    for mode in modes:
+        if mode == "p-only":
+            for length, slots, count in cases(phase):
+                point = f"C{slots}" if phase == "short" else f"{length} / C{slots}"
+                yield mode, point, ROUNDS * count, "logical_input_tok_s"
+            continue
+        metric = "output_tok_s"
         if phase == "short":
             for bs in (16, 32, 64, 128, 256):
                 yield mode, str(bs), 3 * bs, metric
@@ -46,6 +53,8 @@ def require_indexer(out, phase):
             counts.get(k) != 16
             for k in (
                 "ranks",
+                "ep16",
+                "mxmesh",
                 "score4_library",
                 "score4_dispatch",
                 "topk_paged",
@@ -68,6 +77,8 @@ def tps_key(mode):
 def short_rates(out):
     rates = {}
     for row in rows(out / "short-rounds.csv"):
+        if row["mode"] == "p-only":
+            continue
         key = row["mode"], row["bs"]
         group = rates.setdefault(key, {})
         rep = int(row["round"])
@@ -90,6 +101,8 @@ def measurements(out, phase):
     else:
         by_case = short_rates(out) if phase == "short" else {}
         for row in rows(out / f"{phase}.csv"):
+            if row["mode"] == "p-only":
+                continue
             if phase == "short":
                 row["rates"] = by_case.pop((row["mode"], row["bs"]))
             point = (
@@ -109,7 +122,7 @@ def validated(out, phase):
             raise ValueError(f"Duplicate {phase} cell {mode} {point} in {out}")
         index[mode, point] = n, row
     result = {}
-    for mode, point, expected, _ in workloads(phase):
+    for mode, point, expected, _ in workloads(phase, ("pd", "d-only")):
         key = phase, mode, point
         n, row = index.pop((mode, point), (None, None))
         if n != expected:
@@ -209,26 +222,98 @@ def pd_concurrency(windows, expected):
     return result
 
 
+def prefill_rows(data, phase):
+    """Use total tokens / elapsed time, retaining the round rates for inspection."""
+    result = {}
+    for row, (length, slots, count) in zip(data, cases(phase), strict=True):
+        point = f"C{slots}" if phase == "short" else f"{length} / C{slots}"
+        rounds = row["rounds"]
+        if (
+            (row["length"], row["concurrency"], row["n"])
+            != (length, slots, ROUNDS * count)
+            or row["cached_tokens"] != prefix_size(length)
+            or len(row["input_digest"]) != 64
+            or len(rounds) != ROUNDS
+            or any(
+                r["peak"] != slots
+                or not (0 < r["request_seconds"] <= r["seconds"] * slots)
+                for r in rounds
+            )
+        ):
+            raise ValueError(f"Invalid P-only rounds for {point}")
+        seconds = sum(r["seconds"] for r in rounds)
+        mean = sum(r["request_seconds"] for r in rounds) / seconds
+        tps = length * row["n"] / seconds
+        if not math.isclose(tps * row["ttft_ms"] / 1000, length * mean):
+            raise ValueError(f"P-only TTFT and in-flight time disagree for {point}")
+        result["p-only", point] = dict(
+            input_tps=tps,
+            ttft_ms=row["ttft_ms"],
+            p99_ttft_ms=row["p99_ttft_ms"],
+            rates=[length * count / r["seconds"] for r in rounds],
+            input_digest=row["input_digest"],
+            cache_ratio=row["cached_tokens"] / length,
+            client_mean=round(mean, 5),
+            client_peak=slots,
+            uncached_tps=round((length - row["cached_tokens"]) * row["n"] / seconds, 2),
+        )
+    return result
+
+
+def prefill_pair(out, phase, base_out):
+    if base_out is None:
+        reference = json.loads(Path(__file__).with_name("p-only.json").read_bytes())[
+            "base"
+        ][phase]
+    else:
+        runtime = json.loads(
+            (base_out / "service-long/decode/launch.json").read_bytes()
+        )["runtime"]
+        if (
+            runtime.get("fused")
+            or runtime["version"] != "0215776cc0ae03e258f342a5e5b6e17706de0bc9"
+        ):
+            raise ValueError("Expected the 2406 P-only Base deployment")
+        reference = json.loads((base_out / "p-only" / f"{phase}.json").read_bytes())
+    base = prefill_rows(reference, phase)
+    live = prefill_rows(
+        json.loads((out / "p-only" / f"{phase}.json").read_bytes()), phase
+    )
+    for key in live:
+        if live[key]["input_digest"] != base[key]["input_digest"]:
+            raise ValueError(f"Different P-only input streams for {key}")
+    return base, live
+
+
 def change(current, base):
     return round(100 * (current / base - 1), 2)
 
 
-def compare(out, phases):
+def compare(out, phases, *, only_prefill=False, prefill_out=None, base_out=None):
     results = []
     base_windows = {}
-    if "short" in phases or "long" in phases:
+    if not only_prefill and ("short" in phases or "long" in phases):
         for row in rows(Path(__file__).with_name("base-pd-concurrency.csv")):
             key = row["size"], row["point"]
             group = base_windows.setdefault(key, [])
             if int(row["round"]) != len(group) + 1:
                 raise ValueError(f"Unexpected Base PD round for {key}")
             group.append(row)
+    if only_prefill or prefill_out:
+        require_indexer(prefill_out or out, "long")
     for phase in phases:
-        require_indexer(out, phase)
-        # The published Base summaries are flat. Live fixed-BS output has its own directory.
-        live = validated(out / "fixed" if phase == "fixed" else out, phase)
-        archive = validated(BASE, phase)
-        for mode, point, n, metric in workloads(phase):
+        live, archive = {}, {}
+        if not only_prefill:
+            require_indexer(out, phase)
+            live = validated(out / "fixed" if phase == "fixed" else out, phase)
+            archive = validated(BASE, phase)
+        if phase != "fixed":
+            baseline, measured = prefill_pair(prefill_out or out, phase, base_out)
+            archive.update(baseline)
+            live.update(measured)
+        for mode, point, n, metric in workloads(
+            phase, ("p-only",) if only_prefill else MODES
+        ):
             current, base = live[mode, point], archive[mode, point]
             tps = float(current[tps_key(mode)])
             baseline = float(base[tps_key(mode)])
@@ -271,6 +356,8 @@ def compare(out, phases):
             for name in ("client_mean", "client_peak", "d_mean", "d_peak"):
                 result["base_" + name] = base.get(name, "")
                 result[name] = current.get(name, "")
+            for prefix, row in (("base_", base), ("", current)):
+                result[prefix + "uncached_input_tps"] = row.get("uncached_tps", "")
             results.append(result)
     return results
 
@@ -278,10 +365,20 @@ def compare(out, phases):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
-    parser.add_argument("phase", choices=("short", "long", "fixed", "all"))
+    parser.add_argument("phase", choices=("short", "long", "fixed", "all", "p-only"))
+    parser.add_argument("--p-only-out", type=Path, help="Separate fused P-only run")
+    parser.add_argument("--p-only-base", type=Path, help="Fresh 2406 Base P-only run")
     args = parser.parse_args()
     phases = ["short", "long", "fixed"] if args.phase == "all" else [args.phase]
-    results = compare(args.out, phases)
+    if args.phase == "p-only":
+        phases = ["short", "long"]
+    results = compare(
+        args.out,
+        phases,
+        only_prefill=args.phase == "p-only",
+        prefill_out=args.p_only_out,
+        base_out=args.p_only_base,
+    )
     dest = args.out / f"comparison-{args.phase}.csv"
     with dest.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(

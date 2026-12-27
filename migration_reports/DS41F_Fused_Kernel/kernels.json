@@ -83,6 +83,49 @@
         "score4_library": 16,
         "score4_dispatch": 16
       }
+    },
+    "p-only": {
+      "p1": {
+        "ranks": 8,
+        "flashmla": 8,
+        "moe": 8
+      },
+      "p2": {
+        "ranks": 8,
+        "flashmla": 8,
+        "moe": 8
+      },
+      "decode": {
+        "ranks": 16,
+        "ep16": 16,
+        "mxmesh": 16,
+        "topk_paged": 16,
+        "topk_bf16": 16,
+        "score4_library": 16,
+        "score4_dispatch": 16
+      }
+    },
+    "d-only-100k-cap64": {
+      "decode": {
+        "ranks": 16,
+        "ep16": 16,
+        "mxmesh": 16,
+        "topk_paged": 16,
+        "topk_bf16": 16,
+        "score4_library": 16,
+        "score4_dispatch": 16
+      }
+    },
+    "d-only-100k-bs128-only": {
+      "decode": {
+        "ranks": 16,
+        "ep16": 16,
+        "mxmesh": 16,
+        "topk_paged": 16,
+        "topk_bf16": 16,
+        "score4_library": 16,
+        "score4_dispatch": 16
+      }
     }
   }
 }

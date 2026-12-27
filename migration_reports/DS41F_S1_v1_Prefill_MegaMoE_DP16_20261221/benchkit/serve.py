@@ -93,6 +93,17 @@ def main():
                                     else ("0.85", 8, 128, 128))
         if phase == "aime":
             mem, bs, limit = "0.65", 32, 512
+        if phase == "fixed" and "DS41_DONLY_100K_CAP" in os.environ:
+            bs = int(os.environ["DS41_DONLY_100K_CAP"])
+            if bs not in (64, 128):
+                parser.error("100K Decode requires a per-rank cap of 64 or 128")
+            mem = "0.65" if bs == 64 else "0.80"
+            limit, dispatch = 16 * bs, 4 * bs
+            if bs == 128 and os.environ.get("DS41_DONLY_SINGLE_GRAPH") == "1":
+                profile["args"].append("--cuda-graph-bs-decode=128")
+                mem = "0.791"
+            params = profile["args"]
+            params[params.index("--context-length=262144")] = "--context-length=131072"
         env["SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK"] = str(dispatch)
         profile["args"].extend([f"--mem-fraction-static={mem}",
                                 f"--max-running-requests={limit}",

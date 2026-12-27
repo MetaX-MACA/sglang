@@ -10,7 +10,7 @@ out=Path(sys.argv[1]).resolve()
 phase = sys.argv[2] if len(sys.argv) > 2 else "all"
 assert phase in ("short", "long", "all")
 root=Path(__file__).resolve().parents[1]
-modes=("p-only","d-only","pd")
+modes = ("d-only", "pd") if "--skip-p-only" in sys.argv[3:] else ("p-only", "d-only", "pd")
 def read(p):
     return json.loads(p.read_bytes())
 def events(p):
@@ -74,13 +74,13 @@ for mode in modes:
                 output_tps=v["output_throughput"],cache_ratio=ratio,exact_prefix_requests=ncache,
                 accept_length=v.get("measured_accept_length")))
 if phase in ("short", "all"):
-    if len(short) != 15:
-        raise SystemExit(f"Expected 15 short cells, got {len(short)}")
+    if len(short) != 5 * len(modes):
+        raise SystemExit(f"Expected {5 * len(modes)} short cells, got {len(short)}")
     write_csv("short-rounds.csv", rounds)
     write_csv("short.csv", short)
 if phase in ("long", "all"):
-    if len(long) != 27:
-        raise SystemExit(f"Expected 27 long cells, got {len(long)}")
+    if len(long) != 9 * len(modes):
+        raise SystemExit(f"Expected {9 * len(modes)} long cells, got {len(long)}")
     write_csv("long.csv", long)
 f = events(out / "flush-cache.jsonl")
 assert all(e["status"] == 200 for e in f)

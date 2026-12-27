@@ -32,6 +32,14 @@ for worker in workers:
         expected.update(chunked_prefill_size=32768, max_prefill_tokens=32768)
     else:
         expected.update(attn_dp_size=16, mem_fraction_static=0.72 if short else 0.85)
+        if os.environ["BASE_PHASE"] == "fixed" and "DS41_DONLY_100K_CAP" in os.environ:
+            cap = int(os.environ["DS41_DONLY_100K_CAP"])
+            assert int(env["SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK"]) == cap * 4
+            expected.update(max_running_requests=16 * cap, cuda_graph_max_bs_decode=cap,
+                            context_length=131072, mem_fraction_static=0.65 if cap == 64 else 0.80,
+                            kv_cache_dtype="fp8_e4m3", tp_size=16, ep_size=16)
+            if cap == 128 and os.environ.get("DS41_DONLY_SINGLE_GRAPH") == "1":
+                expected.update(mem_fraction_static=0.791, cuda_graph_bs_decode=[128])
     for name, value in expected.items():
         if args.get(name) != value:
             raise RuntimeError(f"{worker} {name} expected {value}, got {args.get(name)}")

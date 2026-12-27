@@ -110,12 +110,26 @@ def serve(runtime, out):
             time.sleep(1)
         raise TimeoutError(description)
 
+    first_ready = None
+
     def ready():
+        nonlocal first_ready
         for role in (("decode",) if fixed else ("p1", "p2", "decode")):
             if (out / f"{role}.server_info.json").is_file():
                 continue
-            if "The server is fired up" not in (out / f"{role}.log").read_text(errors="ignore"):
+            started = (out / f"{role}.log").read_text(errors="ignore").count("The server is fired up")
+            if not started:
                 return False
+            if fixed and "DS41_DONLY_100K_CAP" in os.environ:
+                # A flush during concurrent tokenizer warmups can stall Decode.
+                launch = json.loads((out / role / "launch.json").read_bytes())
+                workers = next(int(a.split("=")[1]) for a in launch["cmd"] if a.startswith("--tokenizer-worker-num="))
+                if started < workers:
+                    if first_ready is None:
+                        first_ready = time.monotonic()
+                    if time.monotonic() - first_ready > 90:
+                        raise TimeoutError(f"Only {started}/{workers} tokenizer workers ready")
+                    return False
             info = json.loads(http(PORTS[role], "server_info", timeout=40))
             (out / f"{role}.server_info.json").write_text(json.dumps(info, indent=2))
             print(time.ctime(), role, "ready", flush=True)
